@@ -1,19 +1,20 @@
 //! Structures copied and cleared a wide register at a time: the loads and stores together are one
 //! assignment in the source.
 
+use crate::abi::Abi;
 use crate::pcode::{IntOp, OpCode};
 use crate::ssa::{Id, Kind, Ssa, Text};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// An address as what it's counted from and how far past it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum From {
+pub enum From {
     Value(Id),
     Stack,
     Nothing,
 }
 
-fn apart(s: &Ssa, id: Id) -> (From, i64) {
+pub fn apart(s: &Ssa, id: Id) -> (From, i64) {
     let id = s.resolve(id);
     let n = s.node(id);
     match &n.kind {
@@ -55,8 +56,50 @@ fn run(l: &[Piece]) -> Option<i64> {
     Some(end - start)
 }
 
-/// Join them, where a register wider than any number the language has is used.
-pub fn join(s: &mut Ssa) {
+/// The runs of words that were copied as one structure, going by the order it was done in: as many
+/// loaded as there are registers for it and then stored, over and over, or one after another with
+/// every other one `through` the assembler's own register.
+fn runs(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>) -> Vec<Vec<Piece>> {
+    const ROOM: usize = 4;
+    l.sort_by_key(|p| p.store);
+    let own = |p: &Piece| p.load.is_some_and(|k| through.contains(&s.node(effects[k]).addr));
+    let mut out: Vec<Vec<Piece>> = Vec::new();
+    // How many were loaded together last, and whether another may follow.
+    let mut open = false;
+    let mut l = l.into_iter().peekable();
+    while let Some(p) = l.next() {
+        let after = |r: &Vec<Piece>, p: &Piece| r.last().is_some_and(|q| q.to.1 + q.size == p.to.1);
+        if own(&p) {
+            match out.last_mut().filter(|r| open && r.len() % 2 == 0 && after(r, &p)) {
+                Some(r) => r.push(p),
+                None => out.push(vec![p]),
+            }
+            open = true;
+            let next = l.next_if(|q| !own(q) && out.last().is_some_and(|r| after(r, q)));
+            if let (Some(r), Some(q)) = (out.last_mut(), next) {
+                r.push(q);
+            }
+            continue;
+        }
+        let first = p.store;
+        let mut group = vec![p];
+        while let Some(q) = l.next_if(|q| q.load.is_some_and(|k| k < first) && after(&group, q)) {
+            group.push(q);
+        }
+        let full = group.len() == ROOM;
+        match out.last_mut().filter(|r| open && after(r, &group[0])) {
+            Some(r) => r.extend(group),
+            None if group.len() > 1 => out.push(group),
+            None => {}
+        }
+        open = full;
+    }
+    out
+}
+
+/// Join them, where a register wider than any number the language has is used, or where the order
+/// they're done in says so.
+pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>) {
     let mut users: HashMap<Id, u32> = HashMap::new();
     let live = s.live();
     for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
@@ -96,12 +139,16 @@ pub fn join(s: &mut Ssa) {
         }
         let mut gone = vec![false; effects.len()];
         let mut new: HashMap<usize, Id> = HashMap::new();
+        let words = abi.copies < 16;
+        if words {
+            groups = groups.into_iter().filter(|l| l[0].load.is_some()).flat_map(|l| runs(s, &effects, l, through)).collect();
+        }
         for mut l in groups {
-            if !l.iter().any(|p| p.size >= 16) {
+            if !words && !l.iter().any(|p| p.size >= 16) {
                 continue;
             }
             // Smaller ones at the ends may be the source's own.
-            while run(&l).is_none() {
+            while !words && run(&l).is_none() {
                 let Some(k) = l.iter().rposition(|p| p.size < 16) else { break };
                 l.remove(k);
             }

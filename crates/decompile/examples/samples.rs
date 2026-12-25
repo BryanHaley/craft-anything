@@ -4,7 +4,7 @@
 
 use craft_anything_decompile::any::{Any, Near, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
-use craft_anything_decompile::language::{Language, PLAIN};
+use craft_anything_decompile::language::{Habits, Language, PLAIN};
 use craft_anything_decompile::maker::{Maker, Unit};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,9 @@ struct Done {
 }
 
 fn first_line(s: &str) -> String {
-    let l = s.lines().find(|l| l.contains("error") || l.contains("Error")).or_else(|| s.lines().find(|l| !l.trim().is_empty()));
+    // GCC before 3 only says where, and then what.
+    let idle = |l: &&str| l.trim().is_empty() || l.contains("In function") || l.contains("warning") || l.contains("::");
+    let l = s.lines().find(|l| l.contains("error") || l.contains("Error")).or_else(|| s.lines().find(|l| !idle(l)));
     l.unwrap_or("").chars().take(200).collect()
 }
 
@@ -45,6 +47,8 @@ fn one(maker: &Maker, original: &Laid, flags: &[String], out: &Path) -> Vec<Done
     } else {
         Language { size, never, ..PLAIN }
     };
+    let gcc = maker.id.contains("gcc") || maker.id.contains("egcs") || maker.id.starts_with("psyq") || maker.id.contains("clang");
+    let language = Language { habits: Habits { tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: maker.family == "ido" || maker.id.starts_with("ido") }, ..language };
     let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();

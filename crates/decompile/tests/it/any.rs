@@ -59,3 +59,44 @@ fn a_wide_copy_is_one_assignment() {
     assert_eq!(s.matches(" = ").count(), 1, "{s}");
     assert!(s.contains("struct S16"), "{s}");
 }
+
+fn mips(words: &[u32]) -> String {
+    source("mips", true, &words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>())
+}
+
+const RETURN: u32 = 0x03e0_0008;
+
+/// The traps around a division are the compiler's own, not something the source does.
+#[test]
+fn a_checked_division_is_a_division() {
+    // div a0, a1; bne a1, zero, over the break; nop; break 7; mflo v0; jr ra; nop
+    let s = mips(&[0x0085_001a, 0x14a0_0002, 0, 0x0007_000d, 0x0000_1012, RETURN, 0]);
+    assert!(s.contains("return a1 / a2;") && !s.contains("if"), "{s}");
+}
+
+/// Two ways to one `jr ra`, each with its own number in the result's register, are two returns.
+#[test]
+fn each_way_to_the_end_returns() {
+    // beq a0, zero, L; nop; b end; li v0, 5; L: li v0, 7; end: jr ra; nop
+    let s = mips(&[0x1080_0003, 0, 0x1000_0002, 0x2402_0005, 0x2402_0007, RETURN, 0]);
+    assert!(s.contains("return 5;") && s.contains("return 7;"), "{s}");
+}
+
+/// Words loaded together and then stored together are a structure; one after another they're not.
+#[test]
+fn words_copied_together_are_a_structure() {
+    let (load, store) = ([0x8ca2_0000, 0x8ca3_0004, 0x8ca6_0008], [0xac82_0000, 0xac83_0004, 0xac86_0008]);
+    let together = mips(&[load[0], load[1], load[2], store[0], store[1], RETURN, store[2]]);
+    assert!(together.contains("struct S12"), "{together}");
+    let apart = mips(&[load[0], store[0], load[1], store[1], load[2], RETURN, store[2]]);
+    assert!(!apart.contains("struct S"), "{apart}");
+}
+
+/// A loop whose jump back takes its first instruction along reads memory in one place.
+#[test]
+fn a_jump_that_does_its_targets_first_instruction_goes_there() {
+    // move v0, zero; L: lw v1, 0(a0); addiu a0, a0, 4; addu v0, v0, v1; bnel v1, zero, L + 4; lw v1, 0(a0); jr ra; nop
+    let s = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x5460_fffd, 0x8c83_0000, RETURN, 0]);
+    let plain = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x1460_fffc, 0, RETURN, 0]);
+    assert_eq!(s, plain);
+}

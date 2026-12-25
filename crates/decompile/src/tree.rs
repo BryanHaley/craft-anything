@@ -217,6 +217,8 @@ pub struct Call {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Loop {
+    /// Tested at the start; the last statement is done after each time round.
+    For,
     /// Tested before each time round.
     While,
     /// Tested after.

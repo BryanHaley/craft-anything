@@ -11,7 +11,8 @@ use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::score::address_in;
 use crate::shape::Shapes;
-use crate::tree::Source;
+use crate::raise::{Choices, Out, Raised};
+use crate::tree::{Bin, Expr, Loop, Source, Stmt, Un, Var};
 use crate::types::Types;
 use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,16 +59,17 @@ pub fn lifter(name: &str) -> Option<Lifter> {
 
 impl Any {
     pub fn new(laid: Laid, convention: Option<&str>, language: Language, lifter: &Lifter) -> Option<Self> {
-        let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { mode(&laid) };
-        let front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
+        let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { laid.convention.unwrap_or(mode(&laid)) };
+        let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
         let functions: BTreeMap<u32, Function> = laid
             .functions
             .iter()
             .filter(|f| laid.extent(f.at) > 0)
             .map(|f| (f.at, Function { entry: f.at, end: f.at + laid.extent(f.at), ..Function::default() }))
             .collect();
-        let wide = front.abi.word == 8;
+        let wide = front.abi.address == 8;
         let mut program = Program { image: laid.image.clone(), wide, functions, ..Program::default() };
+        program.small = laid.fixes.values().filter(|x| matches!(x.form, Form::Small(_)) && !x.slot).map(Fix::to).collect();
         // What's outside is a function when something calls it.
         let mut called = BTreeSet::new();
         for f in program.functions.values() {
@@ -77,6 +79,7 @@ impl Any {
             );
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
+        front.name(&program.names);
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
         loop {
@@ -106,10 +109,17 @@ impl Any {
         if let Some(why) = built.odd {
             return Err(why);
         }
-        let raised = raise::raise(&built.ssa, &self.program, &self.shapes, CHOICES, None);
+        let mut raised = raise::raise(&built.ssa, &self.program, &self.shapes, Choices { habits: self.language.habits, ..CHOICES }, None);
+        if self.language.habits.tails {
+            part_tails(&mut raised);
+        }
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
         shape_up(&mut source, &[]);
+        tree::each_body_mut(&mut source.body, &mut own_value);
+        tree::each_body_mut(&mut source.body, &mut whole_loops);
+        tree::each_body_mut(&mut source.body, &mut one_condition);
+        given_at_once(&mut source.body);
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         Ok(source)
@@ -141,7 +151,7 @@ impl Any {
         let mut known = true;
         for (a, x) in made.fixes.range(at..at + n) {
             let k = a - at;
-            let to = self.place(made, x, entry + k, past(&ours, *a), past(&theirs, entry + k));
+            let to = self.place(made, x, (at, entry), entry + k, past(&ours, *a), past(&theirs, entry + k));
             known &= to.is_some();
             goes.insert(k, to);
             if let Some(to) = to {
@@ -157,7 +167,7 @@ impl Any {
     }
 
     /// The place in the original that something the made code uses stands for.
-    fn place(&self, made: &Laid, x: &Fix, here: u32, ours: u32, theirs: u32) -> Option<u32> {
+    fn place(&self, made: &Laid, x: &Fix, (at, entry): (u32, u32), here: u32, ours: u32, theirs: u32) -> Option<u32> {
         if let Some(a) = x.name.as_deref().and_then(address_in) {
             return Some(a.wrapping_add(x.add as u32));
         }
@@ -173,6 +183,18 @@ impl Any {
                 _ => return None,
             },
         };
+        // The function's own code is where it is in the function, as a table of its places is.
+        let own = |a: u32| (at..at + made.extent(at)).contains(&a);
+        if own(x.to()) {
+            return (x.to() - at == to.wrapping_sub(entry)).then_some(to);
+        }
+        let entries = |l: &'_ Laid, a: u32, start: u32| -> Vec<u32> {
+            (0..1024).map_while(|n| l.fixes.get(&a.wrapping_add(4 * n)).filter(|f| matches!(f.form, Form::Whole(_)))).map(|f| f.to().wrapping_sub(start)).collect()
+        };
+        if made.fixes.get(&x.to()).is_some_and(|f| matches!(f.form, Form::Whole(_)) && own(f.to())) {
+            let (ours, theirs) = (entries(made, x.to(), at), entries(&self.laid, to, entry));
+            return theirs.starts_with(&ours).then_some(to);
+        }
         let (skip, over) = if matches!(x.form, Form::Far(..)) { (ours, theirs) } else { (0, 0) };
         self.alike(made, x.to().wrapping_add(skip), to.wrapping_add(over)).then_some(to)
     }
@@ -183,6 +205,153 @@ impl Any {
         let text = x.iter().position(|c| *c == 0).filter(|n| *n > 0 && x[..*n].iter().all(|c| (0x09..0x7f).contains(c)));
         let n = text.map_or_else(|| x.len().min(4), |n| n + 1);
         y.get(..n) == x.get(..n)
+    }
+}
+
+/// How often a function reads a variable, and how often it's set.
+fn uses(r: &Raised, v: Var) -> (usize, usize) {
+    let (mut reads, mut sets) = (0, 0);
+    let mut look = |b: &[Stmt]| {
+        tree::each_expr(b, &mut |e| reads += usize::from(matches!(e, Expr::Var(x) | Expr::Local(x, _) if *x == v)));
+        tree::each_stmt(b, &mut |s| sets += usize::from(matches!(s, Stmt::Set(x, _) if *x == v)));
+    };
+    r.edges.values().for_each(|b| look(b));
+    for b in &r.blocks {
+        look(&b.body);
+        if let Out::If(e, ..) | Out::Switch(e, _) | Out::Return(Some(e)) = &b.out {
+            look(&[Stmt::Do(e.clone())]);
+        }
+    }
+    (reads, sets)
+}
+
+/// A value each way sets, only to be stored where they meet, was stored by each of them.
+fn part_tails(r: &mut Raised) {
+    for k in 0..r.blocks.len() {
+        let Some(Stmt::Store(t, to, e, at)) = r.blocks[k].body.first().cloned() else { continue };
+        let v = match &e {
+            Expr::Var(v) => *v,
+            Expr::Cast(_, x) if let Expr::Var(v) = &**x => *v,
+            _ => continue,
+        };
+        let preds = r.blocks[k].preds.clone();
+        let each: Vec<Option<Expr>> = preds
+            .iter()
+            .map(|p| match (&r.blocks[*p].out, r.blocks[*p].body.last()) {
+                (Out::To(x), Some(Stmt::Set(w, e))) if *x == k && *w == v => Some(e.clone()),
+                _ => None,
+            })
+            .collect();
+        if preds.len() < 2 || uses(r, v) != (1, preds.len()) || each.iter().any(Option::is_none) {
+            continue;
+        }
+        r.blocks[k].body.remove(0);
+        for (p, e) in preds.into_iter().zip(each.into_iter().flatten()) {
+            let e = match e {
+                Expr::Cast(c, x) if c == t => *x,
+                e => e,
+            };
+            if let Some(s) = r.blocks[p].body.last_mut() {
+                *s = Stmt::Store(t, to.clone(), e, at);
+            }
+        }
+    }
+}
+
+/// Whether an expression is one or zero.
+fn is_truth(e: &Expr) -> bool {
+    match e {
+        Expr::Bin(o, ..) => o.compares() || matches!(o, Bin::Both | Bin::Either),
+        Expr::Un(Un::No, _) => true,
+        _ => false,
+    }
+}
+
+/// `v = 0; if (a) v = b;` with `b` a condition too is `v = a && b;`, and with one for zero `||`.
+/// Conditions one after another that lead to the same are one.
+fn one_condition(b: &mut Vec<Stmt>) {
+    let mut k = 0;
+    while k + 1 < b.len() {
+        let new = match (&b[k], &b[k + 1]) {
+            (Stmt::Set(v, Expr::Num(n @ (0 | 1), _)), Stmt::If(c, yes, no)) if no.is_empty() => match yes.as_slice() {
+                [Stmt::Set(w, e)] if w == v && is_truth(e) && !has(c, *v) && !has(e, *v) => {
+                    let (o, c) = if *n == 0 { (Bin::Both, c.clone()) } else { (Bin::Either, c.clone().opposite()) };
+                    Some(Stmt::Set(*v, Expr::bin(o, c, e.clone())))
+                }
+                _ => None,
+            },
+            (Stmt::If(c, x, y), Stmt::If(d, z, w)) if y.is_empty() && w.is_empty() && x == z && matches!(x.as_slice(), [Stmt::Return(_)]) => {
+                Some(Stmt::If(Expr::bin(Bin::Either, c.clone(), d.clone()), x.clone(), Vec::new()))
+            }
+            _ => None,
+        };
+        match new {
+            Some(s) => {
+                b[k] = s;
+                b.remove(k + 1);
+                k = k.saturating_sub(1);
+            }
+            None => k += 1,
+        }
+    }
+}
+
+fn has(e: &Expr, v: Var) -> bool {
+    let mut found = false;
+    e.each(&mut |x| found |= matches!(x, Expr::Var(w) | Expr::Local(w, _) if *w == v));
+    found
+}
+
+/// `v = a && b; return v;`
+fn given_at_once(b: &mut Vec<Stmt>) {
+    if let [.., Stmt::Set(v, e), Stmt::Return(Some(Expr::Var(w)))] = b.as_slice()
+        && v == w
+        && matches!(e, Expr::Bin(Bin::Both | Bin::Either, ..))
+    {
+        let e = e.clone();
+        b.truncate(b.len() - 2);
+        b.push(Stmt::Return(Some(e)));
+    }
+}
+
+/// A loop tested at its end, only entered when the same test holds, is tested at its start.
+fn whole_loops(b: &mut Vec<Stmt>) {
+    for s in b {
+        let Stmt::If(c, yes, no) = s else { continue };
+        let [Stmt::Loop(Loop::Do, d, body)] = yes.as_mut_slice() else { continue };
+        if !no.is_empty() || c != d {
+            continue;
+        }
+        // The step is what the test looks at.
+        let mut read = Vec::new();
+        c.each(&mut |e| {
+            if let Expr::Var(v) = e {
+                read.push(*v);
+            }
+        });
+        let kind = if matches!(body.last(), Some(Stmt::Set(v, _)) if read.contains(v)) { Loop::For } else { Loop::While };
+        *s = Stmt::Loop(kind, c.clone(), std::mem::take(body));
+    }
+}
+
+/// `v = w; if (c) v = -w;` changes the variable itself.
+fn own_value(b: &mut Vec<Stmt>) {
+    for k in 1..b.len() {
+        let (before, rest) = b.split_at_mut(k);
+        if let (Some(Stmt::Set(v, Expr::Var(w))), Some(Stmt::If(_, yes, no))) = (before.last(), rest.first_mut())
+            && let ([Stmt::Set(x, e)], []) = (yes.as_mut_slice(), no.as_slice())
+            && x == v
+        {
+            let mut own = false;
+            e.each(&mut |y| own |= *y == Expr::Var(*v));
+            if !own {
+                e.each_mut(&mut |y| {
+                    if *y == Expr::Var(*w) {
+                        *y = Expr::Var(*v);
+                    }
+                });
+            }
+        }
     }
 }
 

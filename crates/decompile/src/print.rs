@@ -249,7 +249,9 @@ impl<'a> Printer<'a> {
             );
         }
         for g in &data {
-            let _ = writeln!(o, "extern char DAT_{g:08x}[];");
+            // Eight is the most any compiler takes for small unless it's told otherwise.
+            let size = if self.p.small.contains(g) { "8" } else { "" };
+            let _ = writeln!(o, "extern char DAT_{g:08x}[{size}];");
         }
         self.named.borrow_mut().extend(self.made.values().map(|m| m.2.clone()));
         // What an object's class has besides its size and its end.
@@ -891,12 +893,16 @@ impl<'a> Printer<'a> {
         }
     }
 
+    fn set(&self, v: Var, e: &Expr) -> String {
+        let t = self.s.vars.get(v).map_or(INT, |s| s.ty);
+        let value = self.declared(v).map_or_else(|| self.as_type(e, t), |l| self.ptr(e, l, 0));
+        format!("{} = {value}", self.var(v))
+    }
+
     fn stmt(&mut self, s: &Stmt, depth: usize) {
         match s {
             Stmt::Set(v, e) => {
-                let t = self.s.vars.get(*v).map_or(INT, |s| s.ty);
-                let value = self.declared(*v).map_or_else(|| self.as_type(e, t), |l| self.ptr(e, l, 0));
-                let t = format!("{} = {value};", self.var(*v));
+                let t = format!("{};", self.set(*v, e));
                 self.line(depth, &t);
             }
             Stmt::Store(t, a, e, _) => {
@@ -929,6 +935,16 @@ impl<'a> Printer<'a> {
                 self.body(inner, depth + 1);
                 let t = format!("}} while ({});", self.e(c, 0));
                 self.line(depth, &t);
+            }
+            Stmt::Loop(Loop::For, c, inner) => {
+                let (step, inner) = match inner.split_last() {
+                    Some((Stmt::Set(v, e), rest)) => (self.set(*v, e), rest),
+                    _ => (String::new(), &inner[..]),
+                };
+                let t = format!("for (; {}; {step}) {{", self.e(c, 0));
+                self.line(depth, &t);
+                self.body(inner, depth + 1);
+                self.line(depth, "}");
             }
             Stmt::Loop(kind, c, inner) => {
                 let t = if *kind == Loop::Forever { "for (;;) {".to_string() } else { format!("while ({}) {{", self.e(c, 0)) };

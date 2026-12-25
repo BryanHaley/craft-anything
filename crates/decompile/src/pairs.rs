@@ -1,0 +1,269 @@
+//! Numbers of eight bytes kept in two registers of four: the two halves are brought together, so
+//! that they're one value with one variable.
+
+use crate::copies::apart;
+use crate::pcode::{BoolOp, IntOp, IntSign, OpCode};
+use crate::shape::Gives;
+use crate::ssa::{End, Id, Kind, Loc, Ssa};
+use std::collections::{HashMap, HashSet};
+
+/// Two halves, the upper first.
+type Halves = (Id, Id);
+
+struct Pairs<'a> {
+    s: &'a mut Ssa,
+    big: bool,
+    /// Which register each argument's register is followed by, for one of two words.
+    next: &'a [(u32, u32, bool)],
+    made: HashMap<Halves, Id>,
+}
+
+/// Bring them together everywhere. `next` pairs up the registers of arguments, and says which are
+/// surely one.
+pub fn join(s: &mut Ssa, big: bool, next: &[(u32, u32, bool)]) {
+    let live = s.live();
+    let mut p = Pairs { s, big, next, made: HashMap::new() };
+    for id in (0..live.len()).filter(|k| live[*k]).map(|k| k as Id) {
+        let n = p.s.node(id).clone();
+        if p.s.resolve(id) == id && n.kind == Kind::Op(OpCode::Piece) && n.size == 8 {
+            let pair = (n.ins[0], n.ins[1]);
+            if p.can(pair, &mut HashSet::new()).is_some() {
+                let whole = p.whole(pair, id);
+                p.s.moved[id as usize] = whole;
+            }
+        }
+    }
+    p.stores();
+    p.ends();
+    p.s.settle();
+}
+
+impl Pairs<'_> {
+    fn op(&self, id: Id) -> Option<(OpCode, Vec<Id>)> {
+        let n = self.s.node(id);
+        if let Kind::Op(o) = n.kind { Some((o, n.ins.iter().map(|i| self.s.resolve(*i)).collect())) } else { None }
+    }
+
+    /// The operation two halves are the result of, when it's done to each half by itself or with a
+    /// carry from the lower one, and the halves that go into it.
+    fn split(&self, (hi, lo): Halves) -> Option<(OpCode, Halves, Halves)> {
+        let (h, l) = (self.op(hi)?, self.op(lo)?);
+        let int = |o: &OpCode| if let OpCode::Int(i) = o { Some(*i) } else { None };
+        let (oh, ol) = (int(&h.0)?, int(&l.0)?);
+        if let (IntOp::Bitwise(a), IntOp::Bitwise(b)) = (oh, ol) {
+            return (a == b && a != BoolOp::Negate).then(|| (l.0, (h.1[0], l.1[0]), (h.1[1], l.1[1])));
+        }
+        if oh != ol || !matches!(ol, IntOp::Add | IntOp::Subtract) {
+            return None;
+        }
+        // The carry is a comparison of the lower halves, widened.
+        let carry = |id: Id| -> bool {
+            let less = match self.op(id) {
+                Some((OpCode::Int(IntOp::Extension(_)), i)) => i[0],
+                _ => id,
+            };
+            let Some((OpCode::Int(IntOp::LessThan(IntSign::Unsigned)), i)) = self.op(less) else { return false };
+            if ol == IntOp::Add { i[0] == lo && l.1.contains(&i[1]) } else { i == l.1 }
+        };
+        let within = |rest: Id| self.op(rest).filter(|r| r.0 == h.0).map(|r| r.1);
+        let (x, y) = (h.1[0], h.1[1]);
+        let upper = if carry(y) {
+            within(x)
+        } else if ol == IntOp::Add && carry(x) {
+            within(y)
+        } else if ol == IntOp::Add {
+            // `a + (b + carry)`
+            [(x, y), (y, x)].into_iter().find_map(|(a, r)| {
+                let i = within(r)?;
+                if carry(i[1]) {
+                    Some(vec![a, i[0]])
+                } else if carry(i[0]) {
+                    Some(vec![a, i[1]])
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        }?;
+        Some((l.0, (upper[0], l.1[0]), (upper[1], l.1[1])))
+    }
+
+    fn beside(&self, (hi, lo): Halves) -> bool {
+        let (h, l) = (self.s.node(hi), self.s.node(lo));
+        if h.block != l.block {
+            return false;
+        }
+        let ((a, j), (b, k)) = (apart(self.s, h.ins[0]), apart(self.s, l.ins[0]));
+        let (first, second) = if self.big { (j, k) } else { (k, j) };
+        let (from, to) = (h.at.min(l.at), h.at.max(l.at));
+        let quiet = |e: &Id| matches!(self.s.node(*e).kind, Kind::Load) || !(from..=to).contains(&self.s.node(*e).at);
+        a == b && first + 4 == second && self.s.blocks[h.block as usize].effects.iter().all(quiet)
+    }
+
+    /// Whether two halves can be one value, and whether something shows that they are.
+    fn can(&self, (hi, lo): Halves, seen: &mut HashSet<Halves>) -> Option<bool> {
+        let pair = (self.s.resolve(hi), self.s.resolve(lo));
+        let (hi, lo) = pair;
+        if self.made.contains_key(&pair) {
+            return Some(true);
+        }
+        if !seen.insert(pair) {
+            return Some(false);
+        }
+        if seen.len() > 200 {
+            return None;
+        }
+        let (h, l) = (self.s.node(hi), self.s.node(lo));
+        if h.size != 4 || l.size != 4 {
+            return None;
+        }
+        match (&h.kind, &l.kind) {
+            (Kind::Const(_), Kind::Const(_)) | (Kind::Undef, Kind::Undef) => Some(false),
+            (Kind::Op(OpCode::Subpiece), Kind::Op(OpCode::Subpiece)) => {
+                let same = self.s.resolve(h.ins[0]) == self.s.resolve(l.ins[0]) && self.s.node(h.ins[0]).size == 8;
+                (same && self.s.constant(h.ins[1]) == Some(4) && self.s.constant(l.ins[1]) == Some(0)).then_some(true)
+            }
+            (Kind::Phi, Kind::Phi) if h.block == l.block && h.ins.len() == l.ins.len() => {
+                let each: Vec<Halves> = h.ins.iter().copied().zip(l.ins.iter().copied()).collect();
+                let mut strong = false;
+                for p in each {
+                    strong |= self.can(p, seen)?;
+                }
+                Some(strong)
+            }
+            (Kind::Load, Kind::Load) => self.beside(pair).then_some(false),
+            (Kind::Entry(Loc::Reg(a)), Kind::Entry(Loc::Reg(b))) => {
+                let (a, b) = if self.big { (*a, *b) } else { (*b, *a) };
+                self.next.iter().find(|n| (n.0, n.1) == (a, b)).map(|n| n.2)
+            }
+            (Kind::Entry(Loc::Slot(a)), Kind::Entry(Loc::Slot(b))) => {
+                let (a, b) = if self.big { (*a, *b) } else { (*b, *a) };
+                (a + 4 == b && a % 8 == 4).then_some(false)
+            }
+            (Kind::Gave(a), Kind::Gave(b)) => {
+                let (up, down) = if self.big { (self.s.regs.eax, self.s.regs.edx) } else { (self.s.regs.edx, self.s.regs.eax) };
+                (h.ins == l.ins && *a == Loc::Reg(up) && *b == Loc::Reg(down)).then_some(false)
+            }
+            _ if self.signs(hi, lo) => Some(false),
+            _ => {
+                let (_, x, y) = self.split(pair)?;
+                let simple = matches!(self.op(lo), Some((OpCode::Int(IntOp::Bitwise(_)), _)));
+                let (a, b) = (self.can(x, seen)?, self.can(y, seen)?);
+                Some(!simple || a || b)
+            }
+        }
+    }
+
+    /// Whether the upper half is only the lower one's sign.
+    fn signs(&self, hi: Id, lo: Id) -> bool {
+        matches!(self.op(hi), Some((OpCode::Int(IntOp::ShiftRight(IntSign::Signed)), i)) if i[0] == lo && self.s.constant(i[1]) == Some(31))
+    }
+
+    /// One value for two halves that [`Self::can`] be one.
+    fn whole(&mut self, (hi, lo): Halves, like: Id) -> Id {
+        let pair = (self.s.resolve(hi), self.s.resolve(lo));
+        let (hi, lo) = pair;
+        if let Some(w) = self.made.get(&pair) {
+            return self.s.resolve(*w);
+        }
+        let (h, l) = (self.s.node(hi).clone(), self.s.node(lo).clone());
+        let first = if self.big { &h } else { &l };
+        let new = match (&h.kind, &l.kind) {
+            (Kind::Const(a), Kind::Const(b)) => self.s.number(a << 32 | b & 0xffff_ffff, 8, lo),
+            (Kind::Op(OpCode::Subpiece), Kind::Op(OpCode::Subpiece)) => self.s.resolve(h.ins[0]),
+            (Kind::Phi, Kind::Phi) => {
+                let new = self.s.raw(Kind::Phi, Vec::new(), 8, l.addr, l.block);
+                self.s.nodes[new as usize].at = l.at;
+                self.made.insert(pair, new);
+                let ins = h.ins.iter().zip(&l.ins).map(|(a, b)| self.whole((*a, *b), new)).collect();
+                self.s.nodes[new as usize].ins = ins;
+                self.s.blocks[l.block as usize].phis.push(new);
+                new
+            }
+            (Kind::Load, Kind::Load) => {
+                let new = self.s.raw(Kind::Load, first.ins.clone(), 8, h.addr.min(l.addr), l.block);
+                self.s.nodes[new as usize].at = h.at.min(l.at);
+                let early = if h.at < l.at { hi } else { lo };
+                let effects = &mut self.s.blocks[l.block as usize].effects;
+                if let Some(k) = effects.iter().position(|e| *e == early) {
+                    effects.insert(k, new);
+                }
+                new
+            }
+            (Kind::Entry(_), Kind::Entry(_)) | (Kind::Undef, Kind::Undef) | (Kind::Gave(_), Kind::Gave(_)) => {
+                let (kind, ins) = match first.kind {
+                    Kind::Gave(_) => (Kind::Gave(Loc::Reg(self.s.regs.eax)), first.ins.clone()),
+                    ref k => (k.clone(), Vec::new()),
+                };
+                if let Some(c) = ins.first()
+                    && let Kind::Call(c) = &mut self.s.nodes[*c as usize].kind
+                {
+                    c.proto.gives = if matches!(c.proto.gives, Gives::Real(_)) { c.proto.gives } else { Gives::Long };
+                }
+                let new = self.s.raw(kind, ins, 8, first.addr, first.block);
+                self.s.nodes[new as usize].at = h.at.max(l.at);
+                new
+            }
+            _ if self.signs(hi, lo) => self.s.derived(OpCode::Int(IntOp::Extension(IntSign::Signed)), vec![lo], 8, hi),
+            _ => {
+                let Some((op, x, y)) = self.split(pair) else { return like };
+                let (a, b) = (self.whole(x, like), self.whole(y, like));
+                self.s.derived(op, vec![a, b], 8, if h.at > l.at { hi } else { lo })
+            }
+        };
+        self.made.insert(pair, new);
+        new
+    }
+
+    /// Two halves stored next to each other are one value stored.
+    fn stores(&mut self) {
+        for b in 0..self.s.blocks.len() {
+            let mut k = 0;
+            while k + 1 < self.s.blocks[b].effects.len() {
+                let (x, y) = (self.s.blocks[b].effects[k], self.s.blocks[b].effects[k + 1]);
+                k += 1;
+                let (m, n) = (self.s.node(x).clone(), self.s.node(y).clone());
+                if m.kind != Kind::Store || n.kind != Kind::Store || self.s.node(m.ins[1]).size != 4 || self.s.node(n.ins[1]).size != 4 {
+                    continue;
+                }
+                let ((p, i), (q, j)) = (apart(self.s, m.ins[0]), apart(self.s, n.ins[0]));
+                if p != q || (i - j).abs() != 4 {
+                    continue;
+                }
+                let (first, second) = if i < j { (&m, &n) } else { (&n, &m) };
+                let pair = if self.big { (first.ins[1], second.ins[1]) } else { (second.ins[1], first.ins[1]) };
+                if self.can(pair, &mut HashSet::new()) != Some(true) {
+                    continue;
+                }
+                let v = self.whole(pair, y);
+                let to = first.ins[0];
+                self.s.nodes[y as usize].ins = vec![to, v];
+                self.s.nodes[y as usize].size = 8;
+                self.s.blocks[b].effects.remove(k - 1);
+            }
+        }
+    }
+
+    /// The same for what's given back.
+    fn ends(&mut self) {
+        let ends: Vec<(usize, Halves)> = self
+            .s
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(k, b)| if let End::Return { eax, edx, .. } = b.end { Some((k, if self.big { (eax, edx) } else { (edx, eax) })) } else { None })
+            .collect();
+        let each: Vec<Option<bool>> = ends.iter().map(|(_, p)| self.can(*p, &mut HashSet::new())).collect();
+        if each.contains(&None) || !each.contains(&Some(true)) {
+            return;
+        }
+        for (k, pair) in ends {
+            let whole = self.whole(pair, pair.1);
+            let (low, high) = (self.s.piece_of(whole, 0, 4, whole), self.s.piece_of(whole, 4, 4, whole));
+            if let End::Return { eax, edx, .. } = &mut self.s.blocks[k].end {
+                (*eax, *edx) = if self.big { (high, low) } else { (low, high) };
+            }
+        }
+    }
+}

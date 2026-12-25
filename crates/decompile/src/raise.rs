@@ -2,6 +2,7 @@
 //! variables, and which values share a variable.
 
 use crate::facts::Helper;
+use crate::language::Habits;
 use crate::guard::{Act, Guard, Place, part_of_this};
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode, signed};
 use crate::program::Program;
@@ -34,6 +35,7 @@ pub struct Choices {
     pub object: bool,
     /// Its class has virtual functions, when it looks like a constructor or destructor of one.
     pub table: bool,
+    pub habits: Habits,
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +587,13 @@ impl<'a> Raise<'a> {
                 if n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) {
                     todo.push(n.ins[0]);
                 }
+                // Where fractions go in whole numbers' registers, only what's done with one tells.
+                if self.s.apart
+                    && let Kind::Op(OpCode::Float(o)) = n.kind
+                    && o != FloatOp::IntToFloat
+                {
+                    todo.extend(n.ins.iter().copied().filter(|i| matches!(self.s.node(*i).kind, Kind::Load | Kind::Entry(_) | Kind::Phi | Kind::Gave(_) | Kind::Const(_))));
+                }
             }
         }
         while let Some(id) = todo.pop() {
@@ -624,7 +633,9 @@ impl<'a> Raise<'a> {
                 User::End(b) => out.push((b, LAST)),
                 User::Node(n) => {
                     let node = &self.s.nodes[n as usize];
-                    if self.stands(n) { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
+                    // What a call is given is worked out before it, wherever its result goes.
+                    let given = self.s.code.is_empty() && matches!(node.kind, Kind::Call(_));
+                    if given || self.stands(n) { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
                 }
             }
         }
@@ -685,6 +696,16 @@ impl<'a> Raise<'a> {
             | Kind::Assembly(..) => false,
             Kind::Phi => true,
             Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
+            // An object of the function's own is read again each time.
+            Kind::Load
+                if self.s.apart
+                    && points.len() > 1
+                    && matches!(self.s.node(n.ins[0]).kind, Kind::Stack(_))
+                    && !phi
+                    && points.iter().all(|p| self.reaches(id, n.at, n.block, &[*p])) =>
+            {
+                false
+            }
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
             Kind::Gave(_) => {
                 let c = &self.s.nodes[n.ins[0] as usize];
@@ -705,6 +726,15 @@ impl<'a> Raise<'a> {
         let plain = |k: usize| n.ins.get(k).is_some_and(|i| matches!(self.s.nodes[*i as usize].kind, Kind::Const(_)));
         match op {
             OpCode::Int(IntOp::Extension(_)) | OpCode::Subpiece | OpCode::Copy | OpCode::Float(FloatOp::FloatToFloat) => true,
+            // Each time an address is needed it's worked out in the load itself; a number that's
+            // used twice was kept.
+            OpCode::Int(IntOp::Add) if plain(1) && self.s.apart => self.users[id as usize].iter().all(|u| match u {
+                User::Node(u) => {
+                    let n = &self.s.nodes[*u as usize];
+                    matches!(n.kind, Kind::Load | Kind::Store) && n.ins[0] == id && !(n.kind == Kind::Store && n.ins[1] == id)
+                }
+                _ => false,
+            }),
             OpCode::Int(IntOp::Add) if plain(1) => !self.choices.pointers || !self.s.pointed(id),
             _ if self.choices.repeat => true,
             OpCode::Bool(BoolOp::Negate) => true,
@@ -962,6 +992,9 @@ impl<'a> Raise<'a> {
     fn expr(&self, id: Id) -> Expr {
         let n = self.node(id);
         match &n.kind {
+            Kind::Const(c) if self.s.apart && self.floats.contains(&id) => {
+                Expr::Real(if n.size == 4 { f64::from(f32::from_bits(*c as u32)) } else { f64::from_bits(*c) }, n.size)
+            }
             Kind::Const(c) => self.constant(*c, n.size),
             Kind::Undef => Expr::Num(0, Ty::Int(n.size.min(4), true)),
             Kind::Phi => Expr::num(0),
@@ -1028,7 +1061,8 @@ impl<'a> Raise<'a> {
             return None;
         }
         let b = self.p.image.read(a, size as usize)?;
-        let v = if size == 4 { f64::from(f32::from_le_bytes(b.try_into().ok()?)) } else { f64::from_le_bytes(b.try_into().ok()?) };
+        let bits = crate::field::Order { big: self.p.image.big }.get(b, 0, size as u8)?;
+        let v = if size == 4 { f64::from(f32::from_bits(bits as u32)) } else { f64::from_bits(bits) };
         v.is_finite().then_some(v)
     }
 
@@ -1069,7 +1103,7 @@ impl<'a> Raise<'a> {
         let one = |k: usize| if matches!(op, OpCode::Int(_)) { self.bits(self.arg(n, k)) } else { self.arg(n, k) };
         let a = || one(0);
         let b = || one(1);
-        let two = |o: Bin| Expr::bin(o, a(), b());
+        let two = |o: Bin| self.turned(o, a(), b());
         let int = Ty::Int(n.size.min(8), true);
         match op {
             OpCode::Copy => a(),
@@ -1116,12 +1150,12 @@ impl<'a> Raise<'a> {
                     Expr::Un(Un::Neg, Box::new(a()))
                 }
                 IntOp::Multiply => self.linear(n).unwrap_or_else(|| two(Bin::Mul)),
-                IntOp::Divide(s) => self.sided(Bin::Div, s, a(), b()),
-                IntOp::Remainder(s) => self.sided(Bin::Rem, s, a(), b()),
+                IntOp::Divide(s) => self.sided(Bin::Div, s, a(), b(), n),
+                IntOp::Remainder(s) => self.sided(Bin::Rem, s, a(), b(), n),
                 IntOp::Equal => two(Bin::Eq),
                 IntOp::NotEqual => two(Bin::Ne),
-                IntOp::LessThan(s) => self.sided(Bin::Lt, s, a(), b()),
-                IntOp::LessThanOrEqual(s) => self.sided(Bin::Le, s, a(), b()),
+                IntOp::LessThan(s) => self.sided(Bin::Lt, s, a(), b(), n),
+                IntOp::LessThanOrEqual(s) => self.sided(Bin::Le, s, a(), b(), n),
                 IntOp::Extension(s) => {
                     let x = a();
                     let t = x.ty(&self.vars);
@@ -1161,6 +1195,12 @@ impl<'a> Raise<'a> {
                     FloatOp::NotEqual => two(Bin::Ne),
                     FloatOp::LessThan | FloatOp::LessThanOrEqual => {
                         let less = o == FloatOp::LessThan;
+                        // So that the opposite is known for a fraction's.
+                        let whole = |e: Expr| match e {
+                            Expr::Var(_) if self.s.apart => Expr::Cast(Ty::Float(self.node(n.ins[0]).size), Box::new(e)),
+                            e => e,
+                        };
+                        let (a, b) = (|| whole(a()), || whole(b()));
                         // Loaded first is written first.
                         if self.node(n.ins[0]).at > self.node(n.ins[1]).at || matches!(b(), Expr::Real(..)) && false {
                             Expr::bin(if less { Bin::Gt } else { Bin::Ge }, b(), a())
@@ -1202,7 +1242,14 @@ impl<'a> Raise<'a> {
         }
     }
 
-    fn sided(&self, o: Bin, s: IntSign, a: Expr, b: Expr) -> Expr {
+    fn sided(&self, o: Bin, s: IntSign, a: Expr, b: Expr, n: &Node) -> Expr {
+        // One that was widened to be compared is widened by the language as well.
+        if self.s.code.is_empty() && s == IntSign::Signed {
+            let widened = |e: &Expr, k: usize| e.ty(&self.vars).size() < self.node(n.ins[k]).size;
+            let (x, y) = (widened(&a, 0), widened(&b, 1));
+            let (a, b) = (if x { a } else { self.signed(a) }, if y { b } else { self.signed(b) });
+            return Expr::bin(o, a, b);
+        }
         if s == IntSign::Unsigned { Expr::bin(o, self.unsigned(a), self.unsigned(b)) } else { Expr::bin(o, self.signed(a), self.signed(b)) }
     }
 
@@ -1238,7 +1285,27 @@ impl<'a> Raise<'a> {
         if let Expr::Un(Un::Neg, y) = b {
             return Expr::bin(Bin::Sub, a, *y);
         }
-        Expr::bin(Bin::Add, a, b)
+        self.turned(Bin::Add, a, b)
+    }
+
+    /// Two sides as the source had them, where the compiler doesn't keep their order.
+    fn turned(&self, o: Bin, a: Expr, b: Expr) -> Expr {
+        if !self.choices.habits.turns || !matches!(o, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor) || a.ty(&self.vars).is_float() || b.ty(&self.vars).is_float() {
+            return Expr::bin(o, a, b);
+        }
+        let leaf = |e: &Expr| matches!(e, Expr::Var(_));
+        let reads = |e: &Expr| {
+            let mut found = false;
+            e.each(&mut |x| found |= matches!(x, Expr::At(_, p) if !matches!(**p, Expr::Global(_) | Expr::Local(..))));
+            found
+        };
+        if leaf(&a) && !leaf(&b) && !matches!(b, Expr::Num(..)) {
+            // First only when something is done to it.
+            let t = a.ty(&self.vars);
+            let whole = if let Ty::Int(n, _) = t { Ty::Int(n, false) } else { t };
+            return Expr::bin(o, Expr::Cast(whole, Box::new(a)), b);
+        }
+        if reads(&a) && reads(&b) { Expr::bin(o, b, a) } else { Expr::bin(o, a, b) }
     }
 
     /// `-condition & n`: one number or none.
@@ -1368,7 +1435,11 @@ impl<'a> Raise<'a> {
                     Kind::Store => {
                         let v = n.ins[1];
                         let e = self.value(v);
-                        let t = if self.floats.contains(&v) || e.ty(&self.vars).is_float() { Ty::Float(n.size) } else { Ty::Int(n.size, true) };
+                        // A small number whose sign isn't spread above it was put in a place with none.
+                        let bare = |c: u64| n.size < 4 && c >> (8 * n.size) == 0 && signed(c, n.size) < 0;
+                        let plain = self.s.apart && matches!(self.node(v).kind, Kind::Const(c) if bare(c));
+                        let e = if let (true, Expr::Num(c, _)) = (plain, &e) { Expr::Num(c & ((1i64 << (8 * n.size)) - 1), Ty::Int(n.size, false)) } else { e };
+                        let t = if self.floats.contains(&v) || e.ty(&self.vars).is_float() { Ty::Float(n.size) } else { Ty::Int(n.size, !plain) };
                         let e = match e {
                             Expr::Cast(c, x) if c == t && x.ty(&self.vars).is_float() == t.is_float() => *x,
                             Expr::Num(v, Ty::Int(4, _)) if t == Ty::Float(4) => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),

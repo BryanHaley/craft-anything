@@ -4,6 +4,16 @@
 
 use crate::tree::Ty;
 
+/// What a compiler does with code that shows in how the source was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Habits {
+    /// The same instructions at the end of two ways that meet are put there once.
+    pub tails: bool,
+    /// Of two sides that could go either way round, a variable alone goes last, and of two that
+    /// both read memory the first does.
+    pub turns: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Language {
     /// C++: classes, functions told apart by what they take, `extern "C"`.
@@ -22,6 +32,7 @@ pub struct Language {
     pub size: &'static str,
     /// Addresses have eight bytes.
     pub wide: bool,
+    pub habits: Habits,
 }
 
 /// What Visual C++ takes as C++.
@@ -35,6 +46,7 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
+    habits: Habits { tails: false, turns: false },
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -48,6 +60,7 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
+    habits: Habits { tails: false, turns: false },
 };
 
 impl Language {

@@ -141,6 +141,8 @@ pub struct Ssa {
     /// Zeros put in slots nothing reads. The compiler does this when it hands back an object
     /// that has a destructor.
     pub zeroed: BTreeSet<i32>,
+    /// A comparison is an instruction of its own: a difference that's looked at was worked out.
+    pub apart: bool,
     /// What's been put in each slot of a function with an exception frame.
     pub kept: BTreeMap<i32, Vec<Id>>,
     pub moved: Vec<Id>,
@@ -280,6 +282,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             regs,
             guarded: false,
             zeroed: BTreeSet::new(),
+            apart: false,
             kept: BTreeMap::new(),
             moved: Vec::new(),
         };
@@ -431,7 +434,7 @@ impl Ssa {
     fn compares(&self, addr: u32) -> bool {
         // Without the instructions, a difference that's only looked at is taken for one.
         if self.code.is_empty() {
-            return true;
+            return !self.apart;
         }
         let k = self.code.partition_point(|i| i.ip32() < addr);
         self.code.get(k).is_some_and(|i| i.ip32() == addr && matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test))
@@ -510,6 +513,12 @@ impl Ssa {
         match op {
             OpCode::Copy if asize == size => Some(a),
             OpCode::Int(IntOp::Extension(_)) if asize == size => Some(a),
+            // An address is the same in a register of either width.
+            OpCode::Int(IntOp::Extension(Signed)) if size == 8 && let Kind::Stack(k) = akind => {
+                let new = self.stack(k, id);
+                self.nodes[new as usize].size = 8;
+                Some(new)
+            }
             OpCode::Int(IntOp::Extension(k)) => match akind {
                 Kind::Op(OpCode::Int(IntOp::Extension(j))) if j == k || j == Unsigned => {
                     Some(self.derived(OpCode::Int(IntOp::Extension(j)), vec![sub(self, 0)?], size, id))
@@ -561,6 +570,11 @@ impl Ssa {
                     return Some(a);
                 }
                 match akind {
+                    Kind::Stack(at) if k == 0 && size == 4 => {
+                        let new = self.stack(at, id);
+                        self.nodes[new as usize].size = 4;
+                        Some(new)
+                    }
                     Kind::Op(OpCode::Piece) => {
                         let (hi, lo) = (sub(self, 0)?, sub(self, 1)?);
                         let ls = self.nodes[lo as usize].size;
@@ -623,6 +637,12 @@ impl Ssa {
                 _ => None,
             },
             OpCode::Bool(o @ (BoolOp::And | BoolOp::Or)) => self.both(o, a, b?, id),
+            OpCode::Int(o @ (IntOp::Equal | IntOp::NotEqual | IntOp::LessThan(Signed) | IntOp::LessThanOrEqual(Signed)))
+                if let Some((o, x, not)) = self.ordered(o, &ins, &consts) =>
+            {
+                let new = self.derived(OpCode::Float(o), x, 1, id);
+                Some(if not { self.derived(OpCode::Bool(BoolOp::Negate), vec![new], 1, id) } else { new })
+            }
             OpCode::Int(IntOp::Equal | IntOp::NotEqual) => self.equality(op == OpCode::Int(IntOp::Equal), a, b?, cb, id),
             OpCode::Int(IntOp::LessThan(Signed)) if cb == Some(0) => {
                 // The sign of a comparison's difference, kept as it is: `js` after `cmp`.
@@ -668,6 +688,15 @@ impl Ssa {
                 None
             }
             OpCode::Int(IntOp::Borrow) if cb == Some(0) || Some(a) == b => Some(self.number(0, 1, id)),
+            // How a processor with no flags makes a number of a comparison for equality.
+            OpCode::Int(IntOp::LessThan(Unsigned)) if self.apart && cb == Some(1) => {
+                let (x, y) = self.differ(a, true, id);
+                Some(self.derived(OpCode::Int(IntOp::Equal), vec![x, y], 1, id))
+            }
+            OpCode::Int(IntOp::LessThan(Unsigned)) if self.apart && consts[0] == Some(0) => {
+                let (x, y) = self.differ(b?, true, id);
+                Some(self.derived(OpCode::Int(IntOp::NotEqual), vec![x, y], 1, id))
+            }
             OpCode::Int(IntOp::LessThan(_)) if Some(a) == b => Some(self.number(0, 1, id)),
             OpCode::Int(IntOp::LessThan(Unsigned)) if cb == Some(0) => Some(self.number(0, 1, id)),
             OpCode::Int(IntOp::Bitwise(o @ (BoolOp::And | BoolOp::Or | BoolOp::Xor))) => {
@@ -733,6 +762,25 @@ impl Ssa {
                 None
             }
             OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(_)) if cb == Some(0) => Some(a),
+            // Up and down again: the lower part, widened.
+            OpCode::Int(IntOp::ShiftRight(sign))
+                if self.code.is_empty()
+                    && akind == Kind::Op(OpCode::Int(IntOp::ShiftLeft))
+                    && let (Some(up), Some(down)) = (ains.get(1).and_then(|k| self.constant(*k)), cb)
+                    && let kept = (8 * u64::from(size)).saturating_sub(up)
+                    && (sign == Signed && matches!(kept, 8 | 16) || kept == 32)
+                    && kept < 8 * u64::from(size)
+                    && (up..8 * u64::from(size)).contains(&down) =>
+            {
+                let part = self.piece_of(sub(self, 0)?, 0, kept as u32 / 8, id);
+                let count = self.number(down - up, 4, id);
+                if sign == Unsigned || kept == 32 {
+                    let moved = if down == up { part } else { self.derived(op, vec![part, count], kept as u32 / 8, id) };
+                    return Some(self.derived(OpCode::Int(IntOp::Extension(sign)), vec![moved], size, id));
+                }
+                let whole = self.derived(OpCode::Int(IntOp::Extension(sign)), vec![part], size, id);
+                Some(if down == up { whole } else { self.derived(op, vec![whole, count], size, id) })
+            }
             OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(_)) => {
                 // The processor only looks at five bits of the count.
                 let n = self.nodes[b? as usize].clone();
@@ -746,6 +794,60 @@ impl Ssa {
                 Kind::Op(OpCode::Int(IntOp::Negate)) => sub(self, 0),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// What two values differ by nothing when `x` is zero: the sides of the operation that says so.
+    fn differ(&mut self, x: Id, sums: bool, like: Id) -> (Id, Id) {
+        let n = self.nodes[x as usize].clone();
+        let ins: Vec<Id> = n.ins.iter().map(|i| self.resolve(*i)).collect();
+        let c = ins.get(1).and_then(|i| self.constant(*i));
+        match (n.kind, c) {
+            (Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Xor))), _) => (ins[0], ins[1]),
+            (Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Negate))), _) => {
+                let all = self.number(u64::MAX, n.size, like);
+                (ins[0], all)
+            }
+            (Kind::Op(OpCode::Int(IntOp::Subtract)), _) if sums => (ins[0], ins[1]),
+            (Kind::Op(OpCode::Int(IntOp::Add)), Some(c)) if sums => {
+                let c = self.number(c.wrapping_neg(), n.size, like);
+                (ins[0], c)
+            }
+            _ => {
+                let zero = self.number(0, n.size, like);
+                (x, zero)
+            }
+        }
+    }
+
+    /// A comparison with zero of what a helper says two fractions compare as (see
+    /// [`crate::helpers::Does::order`]): the fractions' own, and whether it's the opposite. The
+    /// helper's answer is kept as a comparison of two bytes, widened.
+    fn ordered(&self, o: IntOp, ins: &[Id], consts: &[Option<u64>]) -> Option<(FloatOp, Vec<Id>, bool)> {
+        let order = |k: usize| -> Option<(FloatOp, Vec<Id>)> {
+            let n = self.node(ins[k]);
+            let n = if n.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) { self.node(n.ins[0]) } else { return None };
+            match n.kind {
+                Kind::Op(OpCode::Float(f)) if n.size == 2 => Some((f, n.ins.iter().map(|i| self.resolve(*i)).collect())),
+                _ => None,
+            }
+        };
+        let ((f, x), c, left) = match (order(0), order(1)) {
+            (Some(a), _) => (a, (*consts.get(1)?)?, true),
+            (_, Some(b)) => (b, (*consts.first()?)?, false),
+            _ => return None,
+        };
+        // Whether zero itself is let through.
+        let with = match (o, c, left) {
+            (IntOp::Equal | IntOp::NotEqual, 0, _) => return (f == FloatOp::Equal || f == FloatOp::NotEqual).then(|| (f, x, (o == IntOp::Equal) != (f == FloatOp::Equal))),
+            (IntOp::LessThan(_), 0, _) => false,
+            (IntOp::LessThan(_), 1, true) | (IntOp::LessThanOrEqual(_), 0, _) => true,
+            _ => return None,
+        };
+        match f {
+            FloatOp::LessThan => Some((f, x, with)),
+            FloatOp::LessThanOrEqual => Some((f, x, !with)),
             _ => None,
         }
     }

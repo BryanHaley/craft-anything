@@ -99,6 +99,7 @@ impl Code {
                     ops.clear();
                 }
                 let n = n.max(1);
+                crate::jumps::straighten(image, lifter, at, &mut ops, n);
                 // What comes after a condition inside the instruction may not be done.
                 let mut maybe = false;
                 let mut on = true;
@@ -243,7 +244,11 @@ pub fn blocks(code: &Code) -> Vec<Block> {
                 Go::Table(t) => t.clone(),
                 _ => Vec::new(),
             };
-            let start = code.ops.get(r.start).map_or(0, |o| o.addr as u32);
+            // Those in one instruction are told apart by how many of it are before each.
+            let start = code.ops.get(r.start).map_or(0, |o| {
+                let before = code.blocks.iter().filter(|b| b.0.start < r.start && code.ops.get(b.0.start).is_some_and(|x| x.addr == o.addr));
+                o.addr as u32 + before.count() as u32
+            });
             Block { start, code: 0..0, preds: Vec::new(), succs, effects: Vec::new(), phis: Vec::new(), end: End::Stop }
         })
         .collect();
