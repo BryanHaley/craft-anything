@@ -37,6 +37,8 @@ pub struct Abi {
     pub zero: Option<&'static str>,
     /// Only the assembler uses it, and the compiler for what no variable is kept in.
     pub own: Option<&'static str>,
+    /// Registers some compilers take in turn, in that order, for what no variable is kept in.
+    pub ring: &'static [&'static str],
     /// Copies a structure by loading several words and then storing them: how many bytes the
     /// smallest worth calling one has. Wide registers that no number needs say it by themselves.
     pub copies: u32,
@@ -87,6 +89,7 @@ const BASE: Abi = Abi {
     link: None,
     zero: None,
     own: None,
+    ring: &[],
     copies: 16,
     small: &[],
     word: 4,
@@ -116,6 +119,7 @@ const MIPS: Abi = Abi {
     link: Some("ra"),
     zero: Some("zero"),
     own: Some("at"),
+    ring: &["t6", "t7", "t8", "t9", "t0", "t1", "t2", "t3", "t4", "t5"],
     copies: 4,
     small: &["gp"],
     apart: true,

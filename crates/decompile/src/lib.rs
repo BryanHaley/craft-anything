@@ -30,6 +30,7 @@ pub mod linked;
 pub mod maker;
 pub mod moves;
 pub mod narrow;
+pub mod numbered;
 pub mod object;
 pub mod omf;
 pub mod pairs;

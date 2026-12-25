@@ -54,8 +54,19 @@ pub struct Habits {
     /// Memory read twice with nothing written between is read once, so one value used twice was
     /// written as read twice.
     pub rereads: bool,
-    /// After a call, a value is only ever in the result's register to be given back.
+    /// A variable is only brought back from the stack to the result's register to be given back.
     pub spares: bool,
+    /// Registers for what isn't a variable are taken in turn: see [`crate::numbered`].
+    pub numbers: bool,
+    /// Of the stores at the end through one pointer, the last, which is the last to need it, is done
+    /// at this place among them, counted from one. Zero when they keep their order.
+    pub last_store: u8,
+    /// What's worked out for addresses is found to be the same wherever it's written: `a[i]` twice
+    /// has one `i * 4`. Of two such products added in an address, the last is worked out first.
+    pub scales: bool,
+    /// Each variable is put in its place on the stack whenever it's set, so what never is was
+    /// written out where it's used, each time.
+    pub spelled: bool,
     /// A `return` in the middle goes its own way out, and what comes after doesn't wait for it.
     pub leaves: bool,
     /// A sum of two variables and a number is kept in the order it's written, the number last in
@@ -92,6 +103,10 @@ impl Habits {
         leaves: false,
         last: false,
         echoes: false,
+        numbers: false,
+        last_store: 0,
+        scales: false,
+        spelled: false,
         plain: false,
         late: Late::Never,
         strict: false,

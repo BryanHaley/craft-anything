@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::{Habits, Language, PLAIN};
+use craft_anything_decompile::language::{Habits, Language, PLAIN, Places};
 
 const AT: u32 = 0x0040_1000;
 
@@ -119,9 +119,14 @@ fn where_the_code_is_says_nothing() {
 }
 
 fn mips(words: &[u32]) -> String {
+    with(words, Habits::default())
+}
+
+fn with(words: &[u32], habits: Habits) -> String {
     let l = lifter("mips").expect("a processor");
+    let language = Language { habits, ..PLAIN };
     let code = words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
-    let any = Any::new(laid("mips", true, &code), None, PLAIN, &l).expect("a convention");
+    let any = Any::new(laid("mips", true, &code), None, language, &l).expect("a convention");
     any.decompile(&l).remove(0).text.expect("a source")
 }
 
@@ -160,6 +165,33 @@ fn a_jump_that_does_its_targets_first_instruction_goes_there() {
     let s = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x5460_fffd, 0x8c83_0000, RETURN, 0]);
     let plain = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x1460_fffc, 0, RETURN, 0]);
     assert_eq!(s, plain);
+}
+
+/// A loop that counts bytes up to so many times four is one that counts to so many.
+#[test]
+fn a_counter_the_compiler_scaled_counts_by_one() {
+    // blez a1, end; move v0, zero; sll v1, a1, 2; L: addu t6, a0, v0; addiu v0, v0, 4; slt at, v0, v1; bne at, zero, L; sw zero, 0(t6); end: jr ra; nop
+    let s = mips(&[0x18a0_0007, 0x0000_1021, 0x0005_1880, 0x0082_7021, 0x2442_0004, 0x0043_082a, 0x1420_fffc, 0xadc0_0000, RETURN, 0]);
+    assert!(s.contains("< a2") && !s.contains("a2 * 4"), "{s}");
+}
+
+/// A counter cut to a byte each time it's counted on is a byte in the source.
+#[test]
+fn a_counter_cut_to_a_byte_is_one() {
+    // move v0, zero; L: addu t6, a0, v0; addiu v0, v0, 1; andi v0, v0, 255; bne v0, a1, L; sb zero, 0(t6); jr ra; nop
+    let code = [0x0000_1021, 0x0082_7021, 0x2442_0001, 0x3042_00ff, 0x1445_fffc, 0xa1c0_0000, RETURN, 0];
+    let s = with(&code, Habits { places: Places::Up, ..Habits::default() });
+    assert!(s.contains("unsigned char c") && !s.contains("& 255"), "{s}");
+}
+
+/// Names of the functions a compiler calls for fractions end alike whether they compare or convert.
+#[test]
+fn a_conversion_is_no_comparison() {
+    use craft_anything_decompile::helpers::helper;
+    let does = |n: &str| helper(n).map(|d| (d.order, d.gives));
+    assert_eq!(does("__extendsfdf2"), Some((false, 8)));
+    assert_eq!(does("__truncdfsf2"), Some((false, 4)));
+    assert!(does("__ltdf2").is_some_and(|d| d.0));
 }
 
 /// A call's result that is only left in a register isn't given to the next call too.

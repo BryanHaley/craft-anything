@@ -67,6 +67,13 @@ pub struct Front {
     pub plain: bool,
     /// See [`crate::language::Habits::spares`].
     pub spares: bool,
+    /// See [`crate::language::Habits::numbers`].
+    pub numbers: bool,
+    ring: Vec<Reg>,
+    /// See [`crate::language::Habits::last_store`].
+    pub last_store: u8,
+    /// See [`crate::language::Habits::spelled`].
+    pub spelled: bool,
     /// See [`crate::language::Habits::echoes`].
     pub echoes: bool,
 }
@@ -96,6 +103,8 @@ pub struct Built {
     tails: BTreeSet<usize>,
     /// Blocks whose last change of the result's register only put another's value there.
     pub copied: BTreeSet<usize>,
+    /// Blocks after which the result's register has been read since it was last written.
+    read: BTreeSet<usize>,
     /// Each way back: where, to what, the stack pointer after it, and the registers callers count on.
     ends: Vec<Way>,
     /// Jumps written as something else, found and read as what they are.
@@ -151,6 +160,10 @@ impl Front {
             aligned: abi.aligned,
             plain: false,
             spares: false,
+            numbers: false,
+            last_store: 0,
+            ring: all(abi.ring),
+            spelled: false,
             echoes: false,
         })
     }
@@ -360,7 +373,7 @@ impl Front {
                     crate::pairs::join(&mut out.ssa, self.big, self.upper_first, &next);
                 }
                 if lifter.processor.delay.is_some() {
-                    into_one_way(&mut out.ssa, &code);
+                    into_one_way(&mut out.ssa, &code, (!self.numbers).then_some(self.result));
                 }
                 out.odd_ends = self.odd_ends(&out);
                 out.undone = undone;
@@ -369,18 +382,33 @@ impl Front {
                 }
                 crate::narrow::unasked(&mut out.ssa);
                 out.code = code.clone();
+                if self.last_store > 0 && !crate::numbered::together(&mut out.ssa) {
+                    crate::numbered::last_store(&mut out.ssa, usize::from(self.last_store) - 1);
+                }
+                if self.numbers {
+                    let ring: Vec<u32> = self.ring.iter().map(|r| r.0).collect();
+                    crate::numbered::order(&mut out.ssa, &code, &ring);
+                    crate::numbered::again(&mut out.ssa, &code, &ring);
+                    let own: Vec<u32> = self.ints.iter().chain(&self.upper).map(|r| r.0).collect();
+                    let homes = (0..self.ints.len()).map(|n| self.slot(n, false));
+                    out.ssa.reset = homes.filter_map(|k| Some((only(&out.ssa, k)?, k))).collect();
+                    if !self.spelled {
+                        out.ssa.variables = crate::numbered::variables(&out.ssa, &code, &own);
+                    }
+                }
                 if self.abi.apart || self.abi.flags {
                     crate::divide::undo(&mut out.ssa);
                 }
                 self.name_arguments(&mut out.ssa);
                 out.gives = self.gives_back(&out, protos);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
-                // A fraction in a whole number's register is what the function says it is.
-                let soft = self.float.is_none() && matches!(out.gives, Gives::Real(_));
-                if soft {
-                    self.as_fraction(&mut out.ssa);
+                // Its callers say it gives something, and what's there was worked out as a fraction.
+                if known == Gives::Int(4) && self.gives_fraction(&out.ssa) {
+                    out.gives = Gives::Real(4);
                 }
-                self.keep_result(&mut out.ssa, if soft { out.gives } else { wider(out.gives, known) });
+                let gives = self.wider(known, out.gives);
+                self.as_fraction(&mut out.ssa, gives);
+                self.keep_result(&mut out.ssa, gives);
                 pointed_give(&mut out.ssa);
                 self.split_returns(&mut out.ssa, &code);
                 crate::copies::join(&mut out.ssa, self.abi, &self.through(&code), &code.loose);
@@ -399,7 +427,12 @@ impl Front {
                     out.odd.get_or_insert(format!("a number that isn't at a multiple of its size at {:x}", n.addr));
                 }
                 crate::narrow::narrow(&mut out.ssa);
+                out.ssa.unfold();
                 crate::induction::index(&mut out.ssa, &code);
+                out.ssa.variables = out.ssa.variables.iter().map(|v| out.ssa.resolve(*v)).collect();
+                if out.ssa.astray() {
+                    out.odd.get_or_insert("an address on the stack where no variable is known".into());
+                }
                 crate::floats::ordered(&mut out.ssa);
                 counted(&mut out.ssa);
                 out.ssa.links();
@@ -413,11 +446,23 @@ impl Front {
 
     /// Put what's given back where fractions are looked for, where the convention has no register
     /// for them.
-    fn as_fraction(&self, s: &mut Ssa) {
-        let two = halves(s);
+    fn as_fraction(&self, s: &mut Ssa, gives: Gives) {
+        let Gives::Real(n) = gives else { return };
+        if self.float.is_some() {
+            return;
+        }
         for k in 0..s.blocks.len() {
             let End::Return { eax, edx, .. } = s.blocks[k].end else { continue };
-            let st0 = if two { s.resolve(s.node(eax).ins[0]) } else { eax };
+            let one = s.node(eax);
+            let st0 = if n != 8 || self.abi.word != 4 {
+                eax
+            } else if one.kind == Kind::Op(OpCode::Subpiece) && s.node(one.ins[0]).size == 8 {
+                s.resolve(one.ins[0])
+            } else {
+                let (high, low) = if self.big || self.upper_first { (eax, edx) } else { (edx, eax) };
+                let like = s.resolve(low);
+                s.derived(OpCode::Piece, vec![high, low], 8, like)
+            };
             s.blocks[k].end = End::Return { eax, edx, st0 };
         }
     }
@@ -483,6 +528,10 @@ impl Front {
                 top: self.base(),
                 kept: BTreeMap::new(),
                 moved: Vec::new(),
+                folds: Vec::new(),
+                parted: false,
+                variables: BTreeSet::new(),
+                reset: Vec::new(),
                 sums: BTreeSet::new(),
                 steps: Arc::clone(&steps),
             };
@@ -516,6 +565,8 @@ impl Front {
                 stops: how.stops,
                 changes: how.keeps.then_some(&p.changes),
                 passed: BTreeSet::new(),
+                placed: BTreeSet::new(),
+                spent: BTreeSet::new(),
                 odd: None,
                 goes: false,
                 fraction: false,
@@ -546,6 +597,9 @@ impl Front {
                 };
                 continue;
             }
+            if self.spelled {
+                b.weave.s.variables = b.placed.clone();
+            }
             if self.abi.processor.starts_with('x') {
                 crate::bytes::part(&mut b.weave.s);
             }
@@ -559,7 +613,8 @@ impl Front {
                     says: b.says,
                     gives: Gives::Nothing,
                     tails: b.tails,
-                    copied: b.copied,
+                    copied: self.carried(code, b.copied),
+                    read: self.read_since(code),
                     ends: b.ends,
                     undone: BTreeSet::new(),
                     odd_ends: Vec::new(),
@@ -636,15 +691,16 @@ impl Front {
         for k in 0..s.blocks.len() {
             let End::Return { eax, edx, st0 } = s.blocks[k].end else { continue };
             let low = |s: &mut Ssa, v: Id, n: u32| if s.node(v).size > n { s.piece_of(v, 0, n, v) } else { v };
+            let whole = |s: &mut Ssa, eax: Id, edx: Id| {
+                let (high, low) = if self.big { (eax, edx) } else { (edx, eax) };
+                let like = s.resolve(low);
+                s.derived(OpCode::Piece, vec![high, low], 8, like)
+            };
             let (eax, edx, st0) = match gives {
                 Gives::Nothing => (none, none, none),
                 Gives::Real(n) => (none, none, low(s, st0, n)),
                 Gives::Int(n) => (low(s, eax, n.max(4)), none, none),
-                Gives::Long if self.abi.word == 4 => {
-                    let (high, low) = if self.big { (eax, edx) } else { (edx, eax) };
-                    let like = s.resolve(low);
-                    (s.derived(OpCode::Piece, vec![high, low], 8, like), none, none)
-                }
+                Gives::Long if self.abi.word == 4 => (whole(s, eax, edx), none, none),
                 _ => (eax, edx, none),
             };
             s.blocks[k].end = End::Return { eax, edx, st0 };
@@ -735,6 +791,96 @@ impl Front {
         code.ops.iter().filter(|o| o.out.as_ref().is_some_and(own) && loads.contains(&o.addr)).map(|o| o.addr as u32).collect()
     }
 
+    /// Blocks where the result's register has what others put there only to be given back.
+    fn carried(&self, code: &Code, mut copied: BTreeSet<usize>) -> BTreeSet<usize> {
+        let mine = |v: &Varnode| v.space == Space::Register && inside(&self.result, v.offset as u32);
+        let all = blocks(code);
+        // One that's looked at again on the way on was put there for that.
+        let first = |b: usize| {
+            let ops = &code.ops[code.blocks[b].0.clone()];
+            ops.iter()
+                .find(|o| o.ins.iter().any(mine) || o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect))
+                .map(|o| o.ins.iter().any(mine))
+        };
+        let mut read: BTreeSet<usize> = (0..all.len()).filter(|b| first(*b) == Some(true)).collect();
+        for _ in 0..all.len().min(16) {
+            let more: Vec<usize> =
+                (0..all.len()).filter(|b| !read.contains(b) && first(*b).is_none() && all[*b].succs.iter().any(|t| read.contains(t))).collect();
+            if more.is_empty() {
+                break;
+            }
+            read.extend(more);
+        }
+        if self.abi.apart {
+            copied.retain(|b| !all[*b].succs.iter().any(|t| read.contains(t)));
+        }
+        for _ in 0..all.len().min(8) {
+            let more: Vec<usize> = (0..all.len())
+                .filter(|b| !copied.contains(b) && !all[*b].preds.is_empty() && all[*b].preds.iter().all(|p| copied.contains(p)))
+                .filter(|b| {
+                    !code.ops[code.blocks[*b].0.clone()]
+                        .iter()
+                        .any(|o| o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect))
+                })
+                .collect();
+            if !self.abi.apart || more.is_empty() {
+                break;
+            }
+            copied.extend(more);
+        }
+        copied
+    }
+
+    fn read_since(&self, code: &Code) -> BTreeSet<usize> {
+        let mine = |v: &Varnode| v.space == Space::Register && inside(&self.result, v.offset as u32);
+        // Whether each block reads it after the last time it writes it, and whether it writes it.
+        let each: Vec<(bool, bool)> = code
+            .blocks
+            .iter()
+            .map(|(r, _)| {
+                let ops = &code.ops[r.clone()];
+                let last = ops.iter().rposition(|o| o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect));
+                (ops[last.map_or(0, |k| k + 1)..].iter().any(|o| o.ins.iter().any(mine)), last.is_some())
+            })
+            .collect();
+        // Whether it's read on the way from a block before anything is put there.
+        let needs: Vec<bool> = code
+            .blocks
+            .iter()
+            .map(|(r, _)| {
+                let ops = &code.ops[r.clone()];
+                let first = ops
+                    .iter()
+                    .position(|o| o.ins.iter().any(mine) || o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect));
+                first.is_some_and(|k| ops[k].ins.iter().any(mine))
+            })
+            .collect();
+        let with_jump = |k: usize| {
+            let ops = &code.ops[code.blocks[k].0.clone()];
+            let jump = ops.last().map(|o| o.addr);
+            ops.iter().rfind(|o| o.out.as_ref().is_some_and(mine)).is_some_and(|o| Some(o.addr) == jump)
+        };
+        let next: Vec<Vec<usize>> = blocks(code).into_iter().map(|b| b.succs).collect();
+        let each: Vec<(bool, bool)> = each
+            .into_iter()
+            .enumerate()
+            .map(|(k, (read, wrote))| {
+                // What goes with a jump is done whichever way that goes.
+                (read || wrote && next[k].len() > 1 && with_jump(k) && next[k].iter().any(|t| needs[*t]), wrote)
+            })
+            .collect();
+        let mut out: BTreeSet<usize> = (0..each.len()).filter(|k| each[*k].0).collect();
+        let mut todo: Vec<usize> = out.iter().copied().collect();
+        while let Some(k) = todo.pop() {
+            for t in &next[k] {
+                if !each[*t].1 && out.insert(*t) {
+                    todo.push(*t);
+                }
+            }
+        }
+        out
+    }
+
     /// What a function's own code says it gives back: something it puts in the result's register
     /// that nothing else uses, or that it put there from another only for this.
     fn gives_back(&self, b: &Built, protos: &BTreeMap<u32, Proto>) -> Gives {
@@ -768,6 +914,8 @@ impl Front {
             // Each with whether it was put there on purpose on the way from where ways meet.
             let mut todo: Vec<(Id, usize, bool)> = todo.into_iter().map(|(v, k)| (v, k, false)).collect();
             let live = &lives[usize::from(float)];
+            // The code read it, though what was made of that no longer does.
+            let read = |k: &usize| self.abi.apart && !float && b.read.contains(k);
             let (mut some, mut size, mut seen) = (false, 0, BTreeSet::new());
             while let Some((id, k, put)) = todo.pop() {
                 let put = put || !float && b.copied.contains(&k);
@@ -786,12 +934,16 @@ impl Front {
                     Kind::Undef => return None,
                     Kind::Entry(_) if !put => return None,
                     Kind::Phi => {
+                        // Whatever it is of what it may be, it was put there to be given back.
+                        some |= put && !self.abi.flags && !b.read.contains(&k);
                         let on = put && self.abi.flags;
                         todo.extend(n.ins.iter().zip(&s.blocks[n.block as usize].preds).map(|(i, p)| (*i, *p, on)));
                         continue;
                     }
                     // Another way out says whether this one's is given back too.
-                    Kind::Gave(_) if matches!(&s.node(n.ins[0]).kind, Kind::Call(c) if matches!(c.target, Target::Direct(t) if protos.get(&t).is_some_and(|p| p.gives == Gives::Nothing))) =>
+                    Kind::Gave(_)
+                        if !put
+                            && matches!(&s.node(n.ins[0]).kind, Kind::Call(c) if matches!(c.target, Target::Direct(t) if protos.get(&t).is_some_and(|p| p.gives == Gives::Nothing))) =>
                     {
                         continue;
                     }
@@ -804,29 +956,30 @@ impl Front {
                         size = size.max(match known.map(|p| p.gives) {
                             None => n.size.min(if float { 8 } else { self.abi.word }),
                             Some(Gives::Int(m)) if !float => m,
-                            Some(Gives::Real(m)) if float => m,
+                            Some(Gives::Real(m)) if float || self.float.is_none() => m.min(self.abi.word),
                             Some(Gives::Long) if !float => self.abi.word,
+                            Some(Gives::Nothing) => self.abi.address,
                             Some(_) => return None,
                         });
-                        some |= b.tails.contains(&k) || put;
+                        // On MIPS going on in a function is the same whether what it gives is given back or not.
+                        some |= b.tails.contains(&k) && !self.abi.processor.starts_with("mips") || put;
                         continue;
                     }
                     Kind::Const(c) => {
-                        some |= !live[id as usize] || put && self.abi.flags;
+                        some |= !live[id as usize] && !read(&k) || put && self.abi.flags;
                         size = size.max(if n.size > 4 && *c >> 32 != 0 { 8 } else { 4 });
                     }
                     // Clearing the upper half comes with any change of the lower one.
                     Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => {
                         size = size.max(s.node(n.ins[0]).size.max(4));
                         let x = s.resolve(n.ins[0]);
-                        some |= !matches!(s.node(x).kind, Kind::Entry(_)) && !live[x as usize] || put;
+                        some |= !matches!(s.node(x).kind, Kind::Entry(_)) && !live[x as usize] && !read(&k) || put;
                         continue;
                     }
                     Kind::Op(OpCode::Piece) if float => size = size.max(s.node(n.ins[1]).size),
                     _ => size = size.max(n.size),
                 }
-                let calls = self.spares && !float && s.blocks.iter().any(|b| b.effects.iter().any(|e| matches!(s.node(*e).kind, Kind::Call(_))));
-                some |= !live[id as usize] || put || calls;
+                some |= !live[id as usize] && !read(&k) || put;
             }
             some.then_some(size)
         };
@@ -838,9 +991,9 @@ impl Front {
         let whole = whole.or(b.says.map(|_| self.abi.word));
         // Both halves of one number.
         if whole.is_some() && self.in_pairs() && halves(s) {
-            return if self.float.is_none() && ends_in_fraction(s) { Gives::Real(8) } else { Gives::Long };
+            return if self.gives_fraction(s) { Gives::Real(8) } else { Gives::Long };
         }
-        if whole.is_some() && self.float.is_none() && self.in_pairs() && ends_in_fraction(s) {
+        if whole == Some(4) && self.gives_fraction(s) {
             return Gives::Real(4);
         }
         if let Some(n) = whole {
@@ -850,6 +1003,21 @@ impl Front {
             return Gives::Nothing;
         }
         look(real, true).map_or(Gives::Nothing, |n| Gives::Real(n.clamp(4, 8)))
+    }
+
+    /// What two readings of a function say it gives back. Where fractions go in the registers for
+    /// whole numbers, one that says fraction knows more.
+    fn wider(&self, a: Gives, b: Gives) -> Gives {
+        match (a, b) {
+            (_, Gives::Real(_)) if self.float.is_none() => b,
+            (Gives::Real(_), _) if self.float.is_none() => a,
+            _ => wider(a, b),
+        }
+    }
+
+    /// Whether what's given back in registers for whole numbers was worked out as a fraction.
+    fn gives_fraction(&self, s: &Ssa) -> bool {
+        self.float.is_none() && self.in_pairs() && ends_in_fraction(s)
     }
 
     /// What a function reads that its caller must have put there, in order.
@@ -884,6 +1052,12 @@ impl Front {
                 continue;
             }
             let size = sizes.get(&ints[n]).copied().unwrap_or(self.abi.address);
+            // One that takes two registers starts at an even one: what's left out isn't an argument.
+            let whole = |k: usize| ints.get(k).and_then(|s| sizes.get(s)).is_some_and(|w| *w == 2 * word);
+            if self.abi.pushes == 0 && word == 4 && n % 2 == 1 && !sizes.contains_key(&ints[n]) && whole(n + 1) {
+                n += 1;
+                continue;
+            }
             out.push(Param { slot: ints[n], size, float: false });
             n += if size > word { 2 } else { 1 };
         }
@@ -899,7 +1073,7 @@ impl Front {
         let mut at = self.past();
         for (k, size) in sizes.range(at..ARGUMENTS) {
             // Ones it never looks at still take their room.
-            while at < *k {
+            while at < *k && !(self.abi.pushes == 0 && word == 4 && *size == 8 && at + 4 == *k && (k - self.past()) % 8 == 0) {
                 out.push(Param { slot: at, size: self.abi.address, float: false });
                 at += word as i32;
             }
@@ -1008,7 +1182,15 @@ impl Front {
                 }
                 for (t, g) in taken(&b.ssa) {
                     if let Some(pr) = out.get_mut(&t).filter(|p| p.name.is_none()) {
-                        pr.gives = wider(pr.gives, g);
+                        pr.gives = self.wider(pr.gives, g);
+                    }
+                }
+                for n in &b.ssa.nodes {
+                    let Kind::Call(c) = &n.kind else { continue };
+                    if let Target::Direct(t) = c.target
+                        && let Some(pr) = out.get_mut(&t).filter(|p| p.open)
+                    {
+                        pr.fewest = Some(pr.fewest.map_or(n.ins.len() - 1, |m| m.min(n.ins.len() - 1)));
                     }
                 }
                 if let Some(pr) = out.get_mut(e) {
@@ -1016,7 +1198,7 @@ impl Front {
                     pr.rest = rest;
                     pr.varargs = rest.is_some();
                     pr.open = rest.is_some();
-                    pr.gives = if self.float.is_none() && matches!(b.gives, Gives::Real(_)) { b.gives } else { wider(pr.gives, b.gives) };
+                    pr.gives = self.wider(pr.gives, b.gives);
                 }
             }
             if out == before && agreed {
@@ -1154,7 +1336,7 @@ fn counted(s: &mut Ssa) {
 
 /// What's worked out along with a jump that may not be taken, and needed only one way, belongs to
 /// that way: the assembler or the compiler's last pass moved it up.
-fn into_one_way(s: &mut Ssa, code: &Code) {
+fn into_one_way(s: &mut Ssa, code: &Code, result: Option<Reg>) {
     let live = s.live();
     let mut used: Vec<Vec<usize>> = vec![Vec::new(); s.nodes.len()];
     for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
@@ -1176,8 +1358,56 @@ fn into_one_way(s: &mut Ssa, code: &Code) {
         ends.into_iter().for_each(|i| used[s.resolve(i) as usize].push(b));
     }
     for b in 0..code.blocks.len() {
-        let End::If { yes, no, .. } = s.blocks[b].end else { continue };
+        let End::If { cond, yes, no } = s.blocks[b].end else { continue };
         let Some(jump) = code.ops.get(code.blocks[b].0.end - 1).map(|o| o.addr as u32) else { continue };
+        // What's only done when a jump is taken is on the way there, not in front of what comes next.
+        let first = |k: usize| code.blocks.get(k).and_then(|x| code.ops.get(x.0.start)).map(|o| o.addr as u32);
+        let returns = match s.blocks[no].end {
+            End::To(t) => matches!(s.blocks[t].end, End::Return { .. }) && s.blocks[t].effects.is_empty(),
+            End::Return { .. } => true,
+            _ => false,
+        };
+        if first(no) == Some(jump) && first(yes) != Some(jump) && yes != b && !returns {
+            let not = s.derived(OpCode::Bool(BoolOp::Negate), vec![cond], 1, cond);
+            s.blocks[b].end = End::If { cond: not, yes: no, no: yes };
+        }
+        // A jump to a bare `return` that goes with what's given back was in front of what follows:
+        // the compiler turned it round when nothing was left between.
+        let gives = |r: &std::ops::Range<usize>, at: Option<u32>| {
+            code.ops[r.clone()].iter().any(|o| {
+                at.is_none_or(|a| o.addr as u32 == a)
+                    && o.out.is_some_and(|v| v.space == Space::Register && result.is_some_and(|r| inside(&r, v.offset as u32)))
+            })
+        };
+        let (from, to, past) = (&code.blocks[b].0, &code.blocks[yes].0, &code.blocks[no].0);
+        let bare = |k: usize| matches!(s.blocks[k].end, End::Return { .. }) && s.blocks[k].effects.is_empty();
+        // What's given back on the way from one block to a `return`.
+        let given = |k: usize, by: usize| {
+            let End::Return { eax, .. } = s.blocks[k].end else { return None };
+            let n = s.node(eax);
+            let v = if n.kind == Kind::Phi && n.block as usize == k {
+                s.blocks[k].preds.iter().position(|p| *p == by).and_then(|p| n.ins.get(p).copied())
+            } else {
+                Some(eax)
+            };
+            v.and_then(|v| s.constant(v))
+        };
+        let after = match s.blocks[no].end {
+            End::To(t) if t == yes => given(yes, no),
+            End::Return { .. } => given(no, b),
+            _ => None,
+        };
+        let same = after.is_some() && given(yes, b) == after || matches!(s.blocks[no].end, End::To(t) if t == yes) && s.blocks[no].preds.len() > 1;
+        if yes > no
+            && !same
+            && bare(yes)
+            && !gives(to, None)
+            && gives(from, Some(jump))
+            && (matches!(s.blocks[no].end, End::Return { .. }) && gives(past, None) || given(yes, b).is_some())
+        {
+            let not = s.derived(OpCode::Bool(BoolOp::Negate), vec![cond], 1, cond);
+            s.blocks[b].end = End::If { cond: not, yes: no, no: yes };
+        }
         for way in [yes, no] {
             if s.blocks[way].preds != [b] {
                 continue;
@@ -1190,7 +1420,7 @@ fn into_one_way(s: &mut Ssa, code: &Code) {
                 }
             }
             let first = s.nodes.iter().filter(|n| n.block as usize == way && !matches!(n.kind, Kind::Phi)).map(|n| n.at).min();
-            for id in 0..s.nodes.len() {
+            for id in 0..live.len() {
                 let n = &s.nodes[id];
                 let mine = live[id] && n.addr == jump && n.block as usize == b && s.resolve(id as Id) == id as Id && matches!(n.kind, Kind::Op(_));
                 if mine && !used[id].is_empty() && used[id].iter().all(|k| !other.contains(k)) {
@@ -1200,6 +1430,13 @@ fn into_one_way(s: &mut Ssa, code: &Code) {
             }
         }
     }
+}
+
+/// The one value a place on the stack is ever given that isn't what it had.
+fn only(s: &Ssa, k: i32) -> Option<Id> {
+    let there: BTreeSet<Id> = s.at_end.iter().filter_map(|m| m.get(&Loc::Slot(k))).map(|v| s.resolve(*v)).collect();
+    let mut own = there.into_iter().filter(|v| !matches!(s.node(*v).kind, Kind::Entry(_) | Kind::Undef | Kind::Const(_) | Kind::Stack(_)));
+    own.next().filter(|_| own.next().is_none())
 }
 
 /// Whether every way out leaves two halves of one number in the result's registers.
@@ -1473,6 +1710,10 @@ struct Build<'a> {
     /// Slots that keep a register's old value.
     saves: BTreeSet<i32>,
     /// Slots written since the last call: arguments, if they're where those go.
+    /// Values put in a place of the function's own on the stack.
+    placed: BTreeSet<Id>,
+    /// Registers of arguments something has read since they were set: variables' own.
+    spent: BTreeSet<u32>,
     fresh: BTreeMap<i32, u32>,
     lost: Option<usize>,
     /// Functions that don't come back from here.
@@ -1495,10 +1736,15 @@ struct Build<'a> {
 impl Build<'_> {
     fn block(&mut self, b: usize, code: &Code) {
         let (range, go) = &code.blocks[b];
-        if let [p] = self.weave.s.blocks[b].preds[..] {
-            self.temps[b] = self.temps[p].clone();
+        let preds = self.weave.s.blocks[b].preds.clone();
+        if let Some((p, more)) = preds.split_first() {
+            // Where ways inside an instruction meet again, what was the same on all of them still is.
+            let mut kept = self.temps[*p].clone();
+            kept.retain(|a, t| more.iter().all(|q| self.temps[*q].get(a) == Some(t)));
+            self.temps[b] = kept;
         }
         self.fresh.clear();
+        self.spent.clear();
         self.put.clear();
         for k in range.clone() {
             let from = code.ops[k].addr;
@@ -1527,7 +1773,20 @@ impl Build<'_> {
                 self.op(o);
             }
         }
-        if self.only_copies(&code.ops[range.clone()]) {
+        let brought = |ops: &[Op]| {
+            let sets = |o: &&Op| o.out.is_some_and(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
+            let mine = |v: &Varnode| v.space == Space::Register && inside(&self.front.result, v.offset as u32);
+            let Some(k) = ops.iter().rposition(|o| sets(&o)).filter(|_| self.front.spares || self.front.abi.apart && self.front.abi.pushes == 0) else {
+                return false;
+            };
+            let Some(from) = crate::numbered::reloads(code, ops[k].addr as u32, self.front.sp.0) else { return false };
+            // One that's used here too is only brought to the result's register when it was made in
+            // one of the two variables have first.
+            let used = ops[k + 1..].iter().any(|o| o.ins.iter().any(mine));
+            let first = |r: &u32| [Some(self.front.result), self.front.upper].iter().flatten().any(|x| inside(x, *r));
+            !used || self.front.spares && crate::numbered::saved(code, from, self.front.sp.0).is_none_or(|r| first(&r))
+        };
+        if self.only_copies(&code.ops, range) || brought(&code.ops[range.clone()]) {
             self.copied.insert(b);
         }
         let last = &code.ops[range.end - 1];
@@ -1667,12 +1926,13 @@ impl Build<'_> {
     }
 
     /// Whether the last instruction here that changes the result only copies another register.
-    fn only_copies(&self, ops: &[Op]) -> bool {
+    fn only_copies(&self, all: &[Op], range: &std::ops::Range<usize>) -> bool {
+        let ops = &all[range.clone()];
         let sets = |o: &&Op| o.out.is_some_and(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
         let Some(k) = ops.iter().rposition(|o| sets(&o)) else { return false };
         let last = &ops[k];
         // What's put there for a call isn't given back.
-        if self.front.abi.flags && ops[k..].iter().any(|o| matches!(o.code, OpCode::Call | OpCode::CallIndirect)) {
+        if ops[k..].iter().any(|o| matches!(o.code, OpCode::Call | OpCode::CallIndirect)) {
             return false;
         }
         // An argument read from the stack, with nothing looking at the register after.
@@ -1684,7 +1944,7 @@ impl Build<'_> {
         let nothing =
             |v: &Varnode| v.space == Space::Const && v.offset == 0 || self.front.zero.is_some_and(|z| v.space == Space::Register && z.0 == v.offset as u32);
         // Back to a register through what the instruction does on the way.
-        let mine: Vec<&Op> = ops.iter().take_while(|o| !std::ptr::eq(*o, last)).filter(|o| o.addr == last.addr).collect();
+        let mine: Vec<&Op> = all[..range.end].iter().rev().skip_while(|o| !std::ptr::eq(*o, last)).skip(1).take_while(|o| o.addr == last.addr).collect();
         let mut o = last;
         for _ in 0..8 {
             let from: Vec<&Varnode> = match o.code {
@@ -1714,6 +1974,10 @@ impl Build<'_> {
 
     fn op(&mut self, o: &Op) {
         let addr = o.addr as u32;
+        self.spent.extend(o.ins.iter().filter(|v| v.space == Space::Register).map(|v| v.offset as u32));
+        if let Some(v) = o.out.filter(|v| v.space == Space::Register) {
+            self.spent.remove(&(v.offset as u32));
+        }
         match o.code {
             OpCode::Branch | OpCode::BranchConditional | OpCode::BranchIndirect | OpCode::Return => return,
             OpCode::Call => {
@@ -1960,6 +2224,9 @@ impl Build<'_> {
                 self.loosely.insert(k);
             }
             self.stored.insert(k);
+            if k < self.front.base() {
+                self.placed.insert(v);
+            }
             if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) {
                 self.fresh.insert(k, size);
             }
@@ -2153,7 +2420,7 @@ impl Build<'_> {
 
     /// The arguments a call seems to have: registers something was put in, and the stack's places
     /// after them.
-    fn guess(&mut self, to: Option<Id>, addr: u32, depth: i32) -> Vec<Param> {
+    fn guess(&mut self, to: Option<Id>, addr: u32, depth: i32, fewest: Option<usize>) -> Vec<Param> {
         let f = self.front;
         let mut ints: Vec<Option<u32>> = f.ints.iter().map(|r| self.given(*r, addr)).collect();
         if f.abi.spares {
@@ -2170,6 +2437,13 @@ impl Build<'_> {
             self.only_given(&f.floats, &mut floats, to, addr);
         }
         let last = |l: &[Option<u32>]| l.iter().rposition(Option::is_some).map_or(0, |n| n + 1);
+        // One that's only a variable's own register comes after those that are arguments.
+        if f.numbers || f.abi.processor.starts_with("mips") && fewest.is_some() {
+            let least = if f.numbers { 0 } else { fewest.unwrap_or(0) };
+            while let Some(k) = ints.iter().rposition(Option::is_some).filter(|k| *k >= least && f.ints.get(*k).is_some_and(|r| self.spent.contains(&r.0))) {
+                ints[k] = None;
+            }
+        }
         let mut out: Vec<Param> = Vec::new();
         for (n, w) in ints.iter().take(last(&ints)).enumerate().filter(|(_, w)| **w != Some(0)) {
             out.push(Param { slot: f.slot(n, false), size: w.unwrap_or(f.abi.address), float: false });
@@ -2367,7 +2641,8 @@ impl Build<'_> {
         };
         let mut proto = known.unwrap_or_else(|| Proto { returns: true, open: true, ..Proto::default() });
         if proto.open && !proto.agreed {
-            let named = std::mem::replace(&mut proto.params, self.guess(to, addr, depth));
+            let fewest = proto.fewest;
+            let named = std::mem::replace(&mut proto.params, self.guess(to, addr, depth, fewest));
             let have = proto.params.len();
             proto.params.extend(named.into_iter().skip(have));
             if f.abi.flags {
@@ -2450,7 +2725,9 @@ impl Build<'_> {
                 continue;
             }
             // One something has the address of may be an array, up to the next.
-            let next = list.get(n + 1).map_or(if *k < top { top } else { k + 4 }, |x| x.0);
+            // What's set and never looked at after it is a part of it: only the address leads there.
+            let own = |x: &&(i32, i32)| !taken.contains(k) || taken.contains(&x.0) || self.looked_at.contains(&x.0) || !self.stored.contains(&x.0);
+            let next = list[n + 1..].iter().find(own).map_or(if *k < top { top } else { k + 4 }, |x| x.0);
             let next = self.saves.range(k + 1..next).next().copied().unwrap_or(next);
             out.push((*k, if taken.contains(k) { next.max(*end) } else { *end }));
         }
@@ -2490,9 +2767,6 @@ impl Build<'_> {
             }
         }
         list.extend(runs.keys());
-        if self.front.plain && self.front.abi.apart {
-            return self.each_apart(&list);
-        }
         for (_, n) in s.nodes.iter().enumerate().filter(|(id, _)| live[*id]) {
             for (k, i) in n.ins.iter().enumerate() {
                 if let Kind::Stack(o) = s.node(*i).kind
@@ -2506,6 +2780,10 @@ impl Build<'_> {
                 }
             }
         }
+        if self.front.plain && self.front.abi.apart {
+            return self.each_apart(&list);
+        }
+        list.extend(crate::induction::arrays(s).into_iter().filter(|k| self.touched.contains_key(k)));
         // A pointer that goes down starts at the last of what it's for.
         let down = |o: i32| {
             s.nodes.iter().enumerate().any(|(id, n)| {

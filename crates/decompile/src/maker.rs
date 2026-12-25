@@ -104,21 +104,31 @@ impl Maker {
         let x86 = processor == "x86";
         let places = match processor {
             _ if ido => Places::All,
-            "mips" | "mipsel" if gcc => Places::Up,
+            "mips" | "mipsel" | "mipsee" if gcc => Places::Up,
             // Seen by compiling two variables that have their addresses taken.
             _ if gcc && level != "0" && since(if clang { [3, 4] } else { [4, 6] }) => Places::Up,
             _ if gcc => Places::Down,
             _ => Places::Unknown,
         };
+        // Compiled small samples say so for each: GCC's later scheduler, as Sony had it.
+        let last_store = match () {
+            () if !(has("-O2") || has("-O3")) || !(self.id.starts_with("ee-gcc") || self.id.starts_with("psp-gcc")) => 0,
+            () if self.id.starts_with("ee-gcc3") => 2,
+            () => 1,
+        };
         Habits {
             rereads: ido || !visual && !processor.starts_with("mips"),
             spares: ido,
+            numbers: ido,
+            last_store,
+            turns: ido && !has("-O0") && !has("-O1") && flags.iter().any(|f| optimises(f)),
+            spelled: ido && has("-O1"),
             leaves: !processor.starts_with("mips"),
             last: !gcc || clang || since([3, 0]),
             echoes: visual || clang,
-            turns: ido,
             counts: ido,
             places,
+            scales: gcc && !is("clang") && places == Places::Up && !has("-O0"),
             plain: !flags.iter().any(|f| optimises(f)),
             tails: gcc && !has("-O0"),
             reverses: gcc && !clang && !has("-O0") && !has("-O1") && (processor.starts_with("mips") || !since([4, 0])),

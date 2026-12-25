@@ -129,6 +129,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("memcpy", "void *memcpy(void *, const void *, unsigned int)"),
     ("memcmp", "int memcmp(const void *, const void *, unsigned int)"),
     ("strlen", "unsigned int strlen(const char *)"),
+    ("abs", "int abs(int)"),
 ];
 
 /// Every list of statements of a function's own.
@@ -213,8 +214,8 @@ impl<'a> Printer<'a> {
                     if let Stmt::CopyAll(n, ..) = s {
                         copies.insert(*n);
                     }
-                    if let Stmt::CopyBytes(n, ..) = s {
-                        loose.insert(*n);
+                    if let Stmt::CopySteps(k, n, ..) = s {
+                        loose.insert((*k, *n));
                     }
                 });
             }
@@ -283,8 +284,9 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(o, "#pragma intrinsic({n})");
             }
         }
-        for n in &loose {
-            let _ = writeln!(o, "{}struct B{n} {{ char b[{n}]; }};", self.named_apart(&format!("B{n}")));
+        for (k, n) in &loose {
+            let (name, of) = if *k == 1 { (format!("B{n}"), "char") } else { (format!("D{n}"), self.l.long) };
+            let _ = writeln!(o, "{}struct {name} {{ {of} w[{}]; }};", self.named_apart(&name), n / k);
         }
         for n in &copies {
             let _ = writeln!(
@@ -337,7 +339,7 @@ impl<'a> Printer<'a> {
                 // One that never comes back has to say so where the compiler doesn't know it.
                 let never = decls.iter().any(|d| !d.1.returns && self.p.known.get(&d.0.0) == Some(k));
                 let (before, after) = if never { self.l.never } else { ("", "") };
-                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, !self.l.visual));
+                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, self.l.never.1.contains("__attribute__")));
             }
         }
         let several = |k: u32| decls.keys().filter(|d| d.0 == k).count() > 1;
@@ -1063,8 +1065,9 @@ impl<'a> Printer<'a> {
                 };
                 self.line(depth, &t);
             }
-            Stmt::CopyBytes(n, a, b) => {
-                let t = format!("*(B{n} *){} = *(B{n} *){};", self.tight(a), self.tight(b));
+            Stmt::CopySteps(k, n, a, b) => {
+                let c = if *k == 1 { 'B' } else { 'D' };
+                let t = format!("*({c}{n} *){} = *({c}{n} *){};", self.tight(a), self.tight(b));
                 self.line(depth, &t);
             }
             Stmt::CopyAll(n, a, b) => {
