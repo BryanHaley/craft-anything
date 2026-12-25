@@ -636,9 +636,7 @@ impl<'a> Raise<'a> {
                 User::End(b) => out.push((b, LAST)),
                 User::Node(n) => {
                     let node = &self.s.nodes[n as usize];
-                    // What a call is given is worked out before it, wherever its result goes.
-                    let given = self.s.code.is_empty() && matches!(node.kind, Kind::Call(_));
-                    if given || self.stands(n) { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
+                    if self.stands(n) { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
                 }
             }
         }
@@ -709,6 +707,11 @@ impl<'a> Raise<'a> {
             {
                 false
             }
+            Kind::Load
+                if self.choices.habits.rereads && points.len() > 1 && !phi && !matches!(self.s.node(n.ins[0]).kind, Kind::Stack(_)) && points.iter().all(|p| self.quiet(id, *p)) =>
+            {
+                false
+            }
             Kind::Load if self.s.apart => phi || points.len() != 1 || !self.quiet(id, points[0]),
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
             Kind::Gave(_) => {
@@ -747,6 +750,11 @@ impl<'a> Raise<'a> {
         }
     }
 
+    /// Whether a value is worked out from another.
+    fn needs(&self, x: Id, from: Id, depth: u32) -> bool {
+        x == from || depth < 12 && self.s.nodes[x as usize].kind != Kind::Phi && self.s.nodes[x as usize].ins.iter().any(|i| self.needs(*i, from, depth + 1))
+    }
+
     /// Whether a value picks a `switch`'s case: what's taken off it first is the compiler's.
     fn picks(&self, id: Id) -> bool {
         let ends = |b: &u32| matches!(self.s.blocks[*b as usize].end, End::Switch { value, .. } if self.s.resolve(value) == id);
@@ -766,6 +774,8 @@ impl<'a> Raise<'a> {
                     let (base, at) = place_of(self.s, x.ins[0]);
                     base != from || at < low + i64::from(n.size) && low < at + i64::from(x.size)
                 }
+                // A call it's worked out for comes after it, wherever that is written.
+                Kind::Call(_) => !self.needs(*e, id, 0),
                 _ => true,
             }
         };
@@ -1235,7 +1245,8 @@ impl<'a> Raise<'a> {
                         BoolOp::Or => Bin::Or,
                         _ => Bin::Xor,
                     };
-                    self.chosen(o, a(), b()).unwrap_or_else(|| two(o))
+                    let turned = || if self.s.apart { self.chosen(o, b(), a()) } else { None };
+                    self.chosen(o, a(), b()).or_else(turned).unwrap_or_else(|| two(o))
                 }
             },
             OpCode::Float(o) => {
@@ -1268,7 +1279,7 @@ impl<'a> Raise<'a> {
                     FloatOp::Negate => Expr::Un(Un::Neg, Box::new(a())),
                     FloatOp::AbsoluteValue => call("fabs"),
                     FloatOp::SquareRoot => call("sqrt"),
-                    FloatOp::IntToFloat => Expr::cast(Ty::Float(4), a()),
+                    FloatOp::IntToFloat => Expr::cast(Ty::Float(if self.s.apart { n.size } else { 4 }), a()),
                     FloatOp::FloatToFloat => {
                         let x = a();
                         if n.size >= 10 {
@@ -1553,6 +1564,7 @@ impl<'a> Raise<'a> {
             let mut body: Vec<Stmt> = list.into_iter().map(|l| l.1).collect();
             join_texts(&mut body);
             // What the blocks after this one expect in their variables.
+            let mut both: Vec<(Var, Expr)> = Vec::new();
             for t in &block.succs {
                 let next = &self.s.blocks[*t];
                 let Some(k) = next.preds.iter().position(|p| *p == b) else { continue };
@@ -1577,11 +1589,19 @@ impl<'a> Raise<'a> {
                 if sets.is_empty() {
                     continue;
                 }
+                // Where neither way minds what the other one sets, all are set together.
+                let agrees = |v: &Var, e: &Expr| both.iter().all(|(w, x)| w != v || x == e);
+                if self.s.apart && !sets.iter().any(|(v, _)| block.succs.len() > 1 && self.needed(*v, b, *t)) && sets.iter().all(|(v, e)| agrees(v, e)) {
+                    let new: Vec<_> = sets.into_iter().filter(|s| !both.contains(s)).collect();
+                    both.extend(new);
+                    continue;
+                }
                 let sets = one_at_a_time(sets);
                 let busy = block.succs.len() > 1 && sets.iter().any(|(v, _)| self.needed(*v, b, *t));
                 let stmts: Vec<Stmt> = sets.into_iter().map(|(v, e)| Stmt::Set(v, e)).collect();
                 if busy { edges.entry((b, *t)).or_default().extend(stmts) } else { body.extend(stmts) }
             }
+            body.extend(one_at_a_time(both).into_iter().map(|(v, e)| Stmt::Set(v, e)));
             let end = match &block.end {
                 End::To(t) => Out::To(*t),
                 End::If { cond, yes, no } => Out::If(self.value(*cond), *yes, *no),

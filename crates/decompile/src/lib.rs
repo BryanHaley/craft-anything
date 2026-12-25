@@ -6,6 +6,7 @@ pub mod any;
 pub mod asm;
 pub mod compiler;
 pub mod copies;
+pub mod divide;
 pub mod facts;
 pub mod field;
 pub mod first;

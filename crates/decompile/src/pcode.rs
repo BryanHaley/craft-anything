@@ -6,7 +6,7 @@
 
 use libsla::{Address, GhidraSleigh, InstructionLoader, Sleigh, VarnodeData};
 pub use libsla::{AnalysisOp, BoolOp, FloatOp, IntOp, IntSign, OpCode, PseudoOp};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// Where a value is kept.
@@ -114,6 +114,9 @@ pub struct Lifter {
     pub processor: &'static Processor,
     sleigh: GhidraSleigh,
     known: RefCell<Known>,
+    /// The compiler puts the same end of two ways there once, so that two that are the same say its
+    /// assembler copied one.
+    pub shares: Cell<bool>,
 }
 
 impl std::fmt::Debug for Lifter {
@@ -129,7 +132,7 @@ impl Lifter {
             .map_err(|e| format!("{e:?}"))?
             .build(processor.definition)
             .map_err(|e| format!("{e:?}"))?;
-        Ok(Self { processor, sleigh, known: RefCell::default() })
+        Ok(Self { processor, sleigh, known: RefCell::default(), shares: Cell::new(true) })
     }
 
     /// The register of that name.

@@ -7,7 +7,7 @@ mod running;
 
 use craft_anything_decompile::any::{Any, Near, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
-use craft_anything_decompile::language::{Habits, Language, PLAIN};
+use craft_anything_decompile::language::{Habits, Language, PLAIN, Places};
 use craft_anything_decompile::maker::{Maker, Unit};
 use craft_anything_decompile::rest;
 use rayon::prelude::*;
@@ -54,9 +54,27 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     } else {
         Language { size, never, ..PLAIN }
     };
+    let plain = !flags.iter().any(|f| f.starts_with("-O") && f != "-O0");
+    let any_mips = original.processor.starts_with("mips");
     let ido = maker.family == "ido" || maker.id.starts_with("ido");
     let gcc = maker.id.contains("gcc") || maker.id.contains("egcs") || maker.id.starts_with("psyq") || maker.id.contains("clang");
-    let language = Language { habits: Habits { tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: ido, counts: ido, places: ido, reverses: gcc && !maker.id.contains("clang") && !flags.iter().any(|f| f == "-O0" || f == "-O1") }, ..language };
+    let language = Language { habits: Habits { rereads: ido, spares: ido, tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: ido, counts: ido, plain, places: if ido { Places::Down } else if gcc && any_mips { Places::Up } else { Places::Unknown }, reverses: gcc && !maker.id.contains("clang") && !flags.iter().any(|f| f == "-O0" || f == "-O1") }, ..language };
+    // To see what each is worth: `HABITS=-tails,+rereads`.
+    let mut language = language;
+    for h in std::env::var("HABITS").unwrap_or_default().split(',') {
+        let on = h.starts_with('+');
+        let place = match h.trim_start_matches(['+', '-']) {
+            "tails" => &mut language.habits.tails,
+            "turns" => &mut language.habits.turns,
+            "counts" => &mut language.habits.counts,
+            "reverses" => &mut language.habits.reverses,
+            "rereads" => &mut language.habits.rereads,
+            "spares" => &mut language.habits.spares,
+            "plain" => &mut language.habits.plain,
+            _ => continue,
+        };
+        *place = on;
+    }
     let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();

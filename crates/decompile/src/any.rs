@@ -6,7 +6,7 @@ use crate::field::{Form, Order};
 use crate::flow::Code;
 use crate::front::Front;
 use crate::laid::{Fix, Laid};
-use crate::language::Language;
+use crate::language::{Language, Places};
 use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::score::address_in;
@@ -14,7 +14,7 @@ use crate::raise::{Choices, Out, Raised};
 use crate::shape::{Gives, Shapes};
 use crate::signs::{self, Signs};
 use crate::ssa::{Kind, Node};
-use crate::tree::{Bin, Expr, Loop, Source, Stmt, Un, Var};
+use crate::tree::{Bin, Expr, Loop, Role, Source, Stmt, Ty, Un, Var};
 use crate::types::Types;
 use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +82,9 @@ impl Any {
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
         front.name(&program.names);
+        front.plain = language.habits.plain && front.abi.apart;
+        front.spares = language.habits.spares;
+        lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
         loop {
@@ -124,12 +127,17 @@ impl Any {
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
         shape_up(&mut source, &[]);
+        if self.language.habits.places != Places::Unknown {
+            scalars(&mut source);
+        }
         tree::each_body_mut(&mut source.body, &mut own_value);
         tree::each_body_mut(&mut source.body, &mut tested_last);
+        steps_last(&mut source.body);
         if self.language.habits.reverses {
             tree::each_body_mut(&mut source.body, &mut turned_round);
         }
         tree::each_body_mut(&mut source.body, &mut whole_loops);
+        tree::each_body_mut(&mut source.body, &mut |b| b.retain(|s| !matches!(s, Stmt::Do(e) if !reads_memory(e))));
         if self.language.habits.counts {
             tree::each_body_mut(&mut source.body, &mut counted);
         }
@@ -269,6 +277,69 @@ impl Any {
     }
 }
 
+/// An object on the stack that's always read and written whole is a variable that something has the
+/// address of.
+fn scalars(s: &mut Source) {
+    let mut kinds: BTreeMap<Var, Option<Ty>> = BTreeMap::new();
+    let mut seen = |v: Var, t: Option<Ty>| {
+        kinds.entry(v).and_modify(|k| if *k != t { *k = None }).or_insert(t);
+    };
+    tree::each_expr(&s.body, &mut |e| {
+        if let Expr::At(t, a) = e
+            && let Expr::Local(v, k) = &**a
+        {
+            seen(*v, (*k == 0).then_some(*t));
+        }
+    });
+    tree::each_stmt(&s.body, &mut |x| match x {
+        Stmt::Store(t, Expr::Local(v, k), ..) => seen(*v, (*k == 0).then_some(*t)),
+        Stmt::CopyAll(_, a, b) | Stmt::CopyBytes(_, a, b) => {
+            for e in [a, b] {
+                e.each(&mut |e| {
+                    if let Expr::Local(v, _) = e {
+                        seen(*v, None);
+                    }
+                });
+            }
+        }
+        _ => {}
+    });
+    // Another place in one, as something may go by.
+    tree::each_expr(&s.body, &mut |e| {
+        if let Expr::Local(v, k) = e
+            && *k != 0
+        {
+            seen(*v, None);
+        }
+    });
+    let own: BTreeMap<Var, Ty> = kinds
+        .into_iter()
+        .filter_map(|(v, t)| Some((v, t?)))
+        .filter(|(v, t)| matches!(s.vars.get(*v).map(|s| &s.role), Some(Role::Object(n)) if *n == t.size() || t.size() < 4 && *n == 4))
+        .collect();
+    for (v, t) in &own {
+        s.vars[*v] = tree::Slot { role: Role::Local, ty: *t };
+    }
+    let whole = |e: &mut Expr| {
+        if let Expr::At(_, a) = e
+            && let Expr::Local(v, 0) = **a
+            && own.contains_key(&v)
+        {
+            *e = Expr::Var(v);
+        }
+    };
+    tree::each_expr_mut(&mut s.body, &mut |e| whole(e));
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        for x in b {
+            if let Stmt::Store(_, Expr::Local(v, 0), e, _) = x
+                && own.contains_key(v)
+            {
+                *x = Stmt::Set(*v, e.clone());
+            }
+        }
+    });
+}
+
 /// How often a function reads a variable, and how often it's set.
 fn uses(r: &Raised, v: Var) -> (usize, usize) {
     let (mut reads, mut sets) = (0, 0);
@@ -331,7 +402,8 @@ fn tail(r: &Raised, k: usize) -> Option<BTreeSet<Var>> {
     let b = &r.blocks[k];
     let first = b.body.first().filter(|s| matches!(s, Stmt::Store(..) | Stmt::Do(_) | Stmt::Set(..)))?;
     // Two ways that only make a number to pass on may well be a variable with that number.
-    let least = if matches!(first, Stmt::Store(..)) { 2 } else { 3 };
+    let halves = b.preds.len() == 2 && r.blocks[b.preds[0]].preds == r.blocks[b.preds[1]].preds;
+    let least = if matches!(first, Stmt::Store(..)) || !halves { 2 } else { 3 };
     if b.preds.len() < least || b.preds.contains(&k) {
         return None;
     }
@@ -363,6 +435,57 @@ fn reads_memory(e: &Expr) -> bool {
     let mut found = false;
     e.each(&mut |x| found |= matches!(x, Expr::At(..) | Expr::Call(_)));
     found
+}
+
+/// `do { w = v + 1; ...v...; v = w; } while (w < n);` with `w` for nothing else counts at its end:
+/// the compiler only worked out the next value early.
+fn steps_last(body: &mut Vec<Stmt>) {
+    let mut reads: BTreeMap<Var, usize> = BTreeMap::new();
+    tree::each_expr(body, &mut |e| {
+        if let Expr::Var(v) | Expr::Local(v, _) = e {
+            *reads.entry(*v).or_default() += 1;
+        }
+    });
+    tree::each_body_mut(body, &mut |b| {
+        for s in b {
+            let Stmt::Loop(kind, test, body) = s else { continue };
+            // The steps may also be in front of a way back that isn't at the end.
+            let mut k = body.len();
+            while k > 0 && matches!(body[k - 1], Stmt::Set(_, Expr::Var(_))) {
+                k -= 1;
+                let Stmt::Set(v, Expr::Var(w)) = body[k].clone() else { break };
+                let Some(early) = body[..k].iter().position(|s| matches!(s, Stmt::Set(x, _) if *x == w)) else { continue };
+                let Stmt::Set(_, next) = body[early].clone() else { continue };
+                let moves = matches!(&next, Expr::Bin(Bin::Add | Bin::Sub, x, n) if **x == Expr::Var(v) && matches!(**n, Expr::Num(..)))
+                    || matches!(&next, Expr::Cast(_, x) if matches!(&**x, Expr::Bin(Bin::Add | Bin::Sub, x, n) if has(x, v) && matches!(**n, Expr::Num(..))));
+                let looked = usize::from(*kind == Loop::Do) * count(test, w);
+                let sets = |l: &[Stmt], v: Var| {
+                    let mut n = 0;
+                    tree::each_stmt(l, &mut |s| n += usize::from(matches!(s, Stmt::Set(x, _) if *x == v)));
+                    n
+                };
+                if !moves || reads.get(&w).copied().unwrap_or(0) != 1 + looked || sets(body, w) != 1 || sets(body, v) != 1 {
+                    continue;
+                }
+                body[k] = Stmt::Set(v, next);
+                body.remove(early);
+                k -= 1;
+                if *kind == Loop::Do {
+                    test.each_mut(&mut |e| {
+                        if *e == Expr::Var(w) {
+                            *e = Expr::Var(v);
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn count(e: &Expr, v: Var) -> usize {
+    let mut n = 0;
+    e.each(&mut |x| n += usize::from(matches!(x, Expr::Var(w) | Expr::Local(w, _) if *w == v)));
+    n
 }
 
 /// `for (;;) { ...; w = v - 1; if (v == 0) break; v = w; }` has its test at the end, once the
@@ -550,6 +673,15 @@ fn whole_loops(b: &mut Vec<Stmt>) {
             *kind = Loop::For;
         }
         let Some(Stmt::If(c, yes, no)) = rest.first_mut() else { continue };
+        // Set once more to what it is.
+        while let [Stmt::Set(v, Expr::Num(n, _)), _, ..] = yes.as_slice() {
+            let again = before.iter().rev().find_map(|s| if let Stmt::Set(w, e) = s { (w == v).then(|| matches!(e, Expr::Num(m, _) if m == n)) } else { None });
+            let more = yes.iter().filter(|s| matches!(s, Stmt::Set(..))).count() > 1;
+            if again != Some(true) || !more {
+                break;
+            }
+            yes.remove(0);
+        }
         // What sets the counter may be past the test that skips the loop.
         let (inner, mut set) = match yes.as_mut_slice() {
             [l @ Stmt::Loop(Loop::Do, ..)] => (l, None),

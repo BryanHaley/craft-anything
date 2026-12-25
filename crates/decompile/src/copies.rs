@@ -63,7 +63,7 @@ fn runs(mut l: Vec<Piece>) -> Vec<(Vec<Piece>, i64)> {
 /// The runs of words that were copied as one structure, going by the order it was done in: as many
 /// loaded as there are registers for it and then stored, over and over, or one after another with
 /// every other one `through` the assembler's own register.
-fn grouped(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>) -> Vec<Vec<Piece>> {
+fn grouped(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>, loose: &BTreeSet<u32>) -> Vec<Vec<Piece>> {
     const ROOM: usize = 4;
     l.sort_by_key(|p| p.store);
     let own = |p: &Piece| p.load.is_some_and(|k| through.contains(&s.node(effects[k]).addr));
@@ -73,6 +73,12 @@ fn grouped(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>) 
     let mut l = l.into_iter().peekable();
     while let Some(p) = l.next() {
         let after = |r: &Vec<Piece>, p: &Piece| r.last().is_some_and(|q| q.to.1 + q.size == p.to.1);
+        // Bytes are only the end of something wider, unless it can start anywhere.
+        let wide = p.size >= 4 || out.last().is_some_and(|r| open && after(r, &p));
+        if !wide {
+            open = false;
+            continue;
+        }
         if own(&p) {
             match out.last_mut().filter(|r| open && r.len() % 2 == 0 && after(r, &p)) {
                 Some(r) => r.push(p),
@@ -93,7 +99,7 @@ fn grouped(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>) 
         let full = group.len() == ROOM;
         match out.last_mut().filter(|r| open && after(r, &group[0])) {
             Some(r) => r.extend(group),
-            None if group.len() > 1 => out.push(group),
+            None if group.len() > 1 || group[0].load.is_some_and(|k| loose.contains(&s.node(effects[k]).addr)) => out.push(group),
             None => {}
         }
         open = full;
@@ -145,7 +151,7 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
         let mut new: HashMap<usize, Id> = HashMap::new();
         let words = abi.copies < 16;
         if words {
-            groups = groups.into_iter().filter(|l| l[0].load.is_some()).flat_map(|l| grouped(s, &effects, l, through)).collect();
+            groups = groups.into_iter().filter(|l| l[0].load.is_some()).flat_map(|l| grouped(s, &effects, l, through, loose)).collect();
         }
         for (l, bytes) in groups.into_iter().flat_map(runs) {
             if !words && !l.iter().any(|p| p.size >= 16) {

@@ -4,6 +4,16 @@
 
 use crate::tree::Ty;
 
+/// Which way a function's variables go on the stack, in the order they're declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Places {
+    #[default]
+    Unknown,
+    Up,
+    /// The same for those kept in registers: each has its place all the same.
+    Down,
+}
+
 /// What a compiler does with code that shows in how the source was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Habits {
@@ -17,8 +27,14 @@ pub struct Habits {
     pub counts: bool,
     /// A loop whose counter nothing looks at counts down to nothing.
     pub reverses: bool,
-    /// Every variable has a place on the stack in the order they're declared, used or not.
-    pub places: bool,
+    pub places: Places,
+    /// Memory read twice with nothing written between is read once, so one value used twice was
+    /// written as read twice.
+    pub rereads: bool,
+    /// After a call, a value is only ever in the result's register to be given back.
+    pub spares: bool,
+    /// Nothing was optimised: each variable stays in memory.
+    pub plain: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +69,7 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: false },
+    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, plain: false },
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -67,7 +83,7 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: false },
+    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, plain: false },
 };
 
 impl Language {

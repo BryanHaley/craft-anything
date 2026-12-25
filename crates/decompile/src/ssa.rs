@@ -664,6 +664,16 @@ impl Ssa {
                     let k = k.wrapping_add(signed(c, size) as i32);
                     return Some(self.stack(k, id));
                 }
+                // A place in an array on the stack: how far in is part of where it starts.
+                if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c), true) = (&akind, cb, self.apart) {
+                    let (x, y) = (sub(self, 0)?, sub(self, 1)?);
+                    for (at, by) in [(x, y), (y, x)] {
+                        if let Kind::Stack(k) = self.node(at).kind {
+                            let new = self.stack(k.wrapping_add(signed(c, size) as i32), at);
+                            return Some(self.derived(op, vec![new, by], size, id));
+                        }
+                    }
+                }
                 // One constant, not two.
                 if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c), false) = (&akind, cb, self.pointed(a))
                     && let (x, Some(d)) = (sub(self, 0)?, self.constant(*ains.get(1)?))

@@ -1,6 +1,6 @@
 //! The source tree as C++ text, each function a file of its own with what it uses declared.
 
-use crate::language::{Language, VISUAL};
+use crate::language::{Language, Places, VISUAL};
 use crate::program::Program;
 use crate::scope::{NEW, assigned};
 use crate::tree::{Bin, Call, Expr, INT, Loop, RETURNED, Role, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole, each_expr, each_stmt};
@@ -875,11 +875,13 @@ impl<'a> Printer<'a> {
             _ => slot(v).map_or(4, |s| s.ty.size() as i32).max(4),
         };
         let mut objects: Vec<(i32, Var)> = used.iter().filter_map(|v| Some((*self.s.places.get(v)?, *v))).filter(|o| o.0 < 0).collect();
-        if !self.l.habits.places || objects.is_empty() {
-            return used.iter().map(|v| Some(*v)).collect();
-        }
         objects.sort_unstable();
         let mut rest = used.iter().copied().filter(|v| !objects.iter().any(|o| o.1 == *v)).peekable();
+        match self.l.habits.places {
+            Places::Down if !objects.is_empty() => {}
+            Places::Up if !objects.is_empty() => return objects.iter().map(|o| Some(o.1)).chain(rest.map(Some)).collect(),
+            _ => return used.iter().map(|v| Some(*v)).collect(),
+        }
         let (mut out, mut at) = (Vec::new(), objects.last().map_or(0, |_| self.s.top));
         for (k, v) in objects.iter().copied().rev() {
             while at - k > size(&v) && out.len() < 64 {

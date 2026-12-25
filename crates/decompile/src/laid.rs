@@ -280,7 +280,14 @@ fn mips_end(l: &Laid, at: u32, end: u32) -> Option<u32> {
             0x11 if w >> 21 & 0x1f == 8 => far = far.max(near),
             2 => far = far.max((a & 0xf000_0000) | (w & 0x3ff_ffff) << 2).min(end),
             0xb => most = w & 0xffff,
-            0 if w & 0x3f == 8 && w >> 21 & 0x1f == 31 && a + 8 > far => return Some(a + 8),
+            0 if w & 0x3f == 8 && w >> 21 & 0x1f == 31 && a + 8 > far => {
+                // Without optimisation a last return is there that nothing gets to.
+                let (mut last, called) = (a + 8, |a: u32| l.fixes.values().any(|x| x.to() == a));
+                while last + 8 <= end && l.image.u32(last) == Some(0x03e0_0008) && l.image.u32(last + 4) == Some(0) && !called(last) {
+                    last += 8;
+                }
+                return Some(last);
+            }
             0 if w & 0x3f == 8 && w >> 21 & 0x1f != 31 => {
                 let to = (0..most).filter_map(|n| l.fixes.get(&(table? + 4 * n))).map(Fix::to).filter(|t| (at..end).contains(t));
                 far = to.max().map_or(far, |t| far.max(t));

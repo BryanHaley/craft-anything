@@ -83,7 +83,7 @@ pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n:
         OpCode::Branch if test == last => (0, false),
         _ => return,
     };
-    if moved(to) && from < last {
+    if moved(to) && from < last && (likely || lifter.shares.get() || to < at) {
         ops.drain(from..last);
         if let Some(v) = ops.last_mut().and_then(|o| o.ins.first_mut()) {
             v.offset = u64::from(to - delay);
