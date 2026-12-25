@@ -235,6 +235,15 @@ fn record(folder: &Path, next: &sm::Next, attempts: u32, outcome: &str, best: Op
     craft_anything_platform::fs::write_atomic(&folder.join(smm::RECORD), &bytes)
 }
 
+/// The function's `names` with the one it has in `code` too, when that is another: written as a
+/// constructor it goes by its class's, and the permuter found no such function to rewrite in
+/// FDNY's sub_465b90 and made none of its 1000 rewrites.
+fn names_in(code: &str, names: &[String]) -> Vec<String> {
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let own = sm::parse_answer(code, &wanted).ok().map(|a| a.symbol).filter(|s| !names.contains(s));
+    names.iter().cloned().chain(own).collect()
+}
+
 /// The function at `entry` as the split has it now, while it still has turns to come.
 fn pending(folder: &Path, entry: u64) -> Result<Option<sm::Next>, ToolError> {
     sm::next_function(folder, &|e| e != entry)
@@ -567,7 +576,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             let (from, code) = best.borrow().clone().filter(|_| !exact(&best) && passes > 0)?;
             say(format!("Swarm mode: {}, {}: the permuter takes {passes} passes from {} of {}.", who(lane), label(&next), from.0, from.1));
             let mut rng = permuter::Rng::new(next.entry ^ u64::from(again));
-            let names: Vec<String> = job.names.to_vec();
+            let names = names_in(&code, &job.names);
             let stopping = || quiet.load(Ordering::SeqCst) || cancel.is_cancelled();
             let mut kept = |t: &permuter::Tried| {
                 if let Some((m, o)) = t.score {
@@ -1103,6 +1112,18 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A function written as its class's constructor still has rewrites to try.
+    #[test]
+    fn a_function_written_as_a_constructor_is_rewritten() {
+        let code =
+            "struct Box { int a; int b; Box(int n); };\nBox::Box(int n) : a(n)\n{\n    int i;\n    int j;\n    i = n;\n    j = n + 1;\n    b = n + 2;\n}\n";
+        let names = ["sub_1000".to_string(), String::new(), "sub_1000".to_string()];
+        let moves = craft_anything_decompile::rewrite::moves;
+        assert!(moves(code, &names).is_empty() && !moves(code, &names_in(code, &names)).is_empty());
+        let plain = "int sub_1000(int n) { return n; }";
+        assert_eq!(names_in(plain, &names), names, "its own name is there already");
+    }
 
     /// A lane's copy builds its own files: hybrid.json's paths into the split point into the copy,
     /// a later round brings the copy up to the split again, and the decompiler's C stays out.
