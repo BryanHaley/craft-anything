@@ -14,7 +14,7 @@ use crate::raise::{Choices, Out, Raised};
 use crate::shape::{Gives, Shapes};
 use crate::signs::{self, Signs};
 use crate::ssa::{Kind, Node};
-use crate::tree::{Bin, Expr, Loop, Role, Source, Stmt, Ty, Un, Var};
+use crate::tree::{Bin, Call, Expr, Loop, Role, Source, Stmt, Ty, Un, Var, Who};
 use crate::types::Types;
 use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +84,8 @@ impl Any {
         front.name(&program.names);
         front.plain = language.habits.plain && front.abi.apart;
         front.spares = language.habits.spares;
+        front.last_store = language.habits.last_store;
+        front.numbers = language.habits.numbers;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
@@ -131,6 +133,9 @@ impl Any {
             scalars(&mut source);
         }
         tree::each_body_mut(&mut source.body, &mut own_value);
+        if self.language.habits.tails {
+            without_sign(&mut source.body);
+        }
         tree::each_body_mut(&mut source.body, &mut tested_last);
         steps_last(&mut source.body);
         if self.language.habits.reverses {
@@ -303,7 +308,7 @@ fn scalars(s: &mut Source) {
     });
     tree::each_stmt(&s.body, &mut |x| match x {
         Stmt::Store(t, Expr::Local(v, k), ..) => seen(*v, (*k == 0).then_some(*t)),
-        Stmt::CopyAll(_, a, b) | Stmt::CopyBytes(_, a, b) => {
+        Stmt::CopyAll(_, a, b) | Stmt::CopySteps(_, _, a, b) => {
             for e in [a, b] {
                 e.each(&mut |e| {
                     if let Expr::Local(v, _) = e {
@@ -400,7 +405,8 @@ fn part_tails(r: &mut Raised) {
                 *e = (**x).clone();
             }
             // What's set for the things after it stays last.
-            let last = body.len() - body.iter().rev().take_while(|s| matches!(s, Stmt::Set(..))).count();
+            let reads = |v: Var| own.exprs().iter().any(|e| has(e, v));
+            let last = body.len() - body.iter().rev().take_while(|s| matches!(s, Stmt::Set(v, _) if !reads(*v))).count();
             body.insert(last, own);
         }
     }
@@ -412,7 +418,10 @@ fn tail(r: &Raised, k: usize) -> Option<BTreeSet<Var>> {
     let b = &r.blocks[k];
     let first = b.body.first().filter(|s| matches!(s, Stmt::Store(..) | Stmt::Do(_) | Stmt::Set(..)))?;
     // Two ways that only make a number to pass on may well be a variable with that number.
-    let halves = b.preds.len() == 2 && r.blocks[b.preds[0]].preds == r.blocks[b.preds[1]].preds;
+    let halves = match b.preds[..] {
+        [x, y] => r.blocks[x].preds == r.blocks[y].preds && r.blocks[x].preds.iter().all(|p| matches!(r.blocks[*p].out, Out::If(..))),
+        _ => false,
+    };
     let least = if matches!(first, Stmt::Store(..)) || !halves { 2 } else { 3 };
     if b.preds.len() < least || b.preds.contains(&k) {
         return None;
@@ -750,6 +759,60 @@ fn alike(a: &Expr, b: &Expr) -> bool {
         _ => None,
     };
     a == b || turned(a).as_ref() == Some(b)
+}
+
+/// `v = w; if (w < 0) v = -v;` is `v = abs(w);`, which GCC does itself; it's written where it's
+/// used when that's once.
+fn without_sign(body: &mut Vec<Stmt>) {
+    let mut found: Vec<(Var, Expr)> = Vec::new();
+    tree::each_body_mut(body, &mut |b| {
+        let mut k = 0;
+        while k + 1 < b.len() {
+            let new = match (&b[k], &b[k + 1]) {
+                (Stmt::Set(v, w @ Expr::Var(_)), Stmt::If(c, yes, no)) if no.is_empty() => {
+                    let below = match c {
+                        Expr::Bin(Bin::Gt, z, x) => **z == Expr::num(0) && **x == *w,
+                        Expr::Bin(Bin::Lt, x, z) => **z == Expr::num(0) && (**x == *w || **x == Expr::Var(*v)),
+                        _ => false,
+                    };
+                    match yes.as_slice() {
+                        [Stmt::Set(x, Expr::Un(Un::Neg, y))] if below && x == v && (**y == Expr::Var(*v) || **y == *w) => {
+                            let args = vec![w.clone()];
+                            let c = Call { who: Who::Named("abs"), args, gives: tree::INT, varargs: false, returns: true, addr: 0 };
+                            Some((*v, Expr::Call(Box::new(c))))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((v, e)) = new {
+                found.push((v, e.clone()));
+                b[k] = Stmt::Set(v, e);
+                b.remove(k + 1);
+            }
+            k += 1;
+        }
+    });
+    for (v, e) in found {
+        let Expr::Call(c) = &e else { continue };
+        let Some(Expr::Var(w)) = c.args.first() else { continue };
+        let (mut reads, mut sets, mut others) = (0, 0, 0);
+        tree::each_expr(body, &mut |e| reads += usize::from(matches!(e, Expr::Var(x) | Expr::Local(x, _) if *x == v)));
+        tree::each_stmt(body, &mut |s| {
+            sets += usize::from(matches!(s, Stmt::Set(x, _) if *x == v));
+            others += usize::from(matches!(s, Stmt::Set(x, _) if x == w));
+        });
+        if (reads, sets, others) != (1, 1, 0) {
+            continue;
+        }
+        tree::each_body_mut(body, &mut |b| b.retain(|s| !matches!(s, Stmt::Set(x, _) if *x == v)));
+        tree::each_expr_mut(body, &mut |x| {
+            if *x == Expr::Var(v) {
+                *x = e.clone();
+            }
+        });
+    }
 }
 
 /// `v = w; if (c) v = -w;` changes the variable itself.

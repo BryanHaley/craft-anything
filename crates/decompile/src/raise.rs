@@ -1556,7 +1556,7 @@ impl<'a> Raise<'a> {
                         list.push((
                             n.at,
                             match size {
-                                Expr::Num(c, _) if n.size == 1 => Stmt::CopyBytes(c as u32, to, from),
+                                Expr::Num(c, _) if n.size > 0 => Stmt::CopySteps(n.size, c as u32, to, from),
                                 Expr::Num(c, _) => Stmt::CopyAll(c as u32, to, from),
                                 _ => Stmt::Do(self.expr(*e)),
                             },

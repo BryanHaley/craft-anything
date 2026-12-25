@@ -31,8 +31,13 @@ pub struct Habits {
     /// Memory read twice with nothing written between is read once, so one value used twice was
     /// written as read twice.
     pub rereads: bool,
-    /// After a call, a value is only ever in the result's register to be given back.
+    /// A variable is only brought back from the stack to the result's register to be given back.
     pub spares: bool,
+    /// Registers for what isn't a variable are taken in turn: see [`crate::numbered`].
+    pub numbers: bool,
+    /// Of the stores at the end through one pointer, the last, which is the last to need it, is done
+    /// at this place among them, counted from one. Zero when they keep their order.
+    pub last_store: u8,
     /// Nothing was optimised: each variable stays in memory.
     pub plain: bool,
 }
@@ -69,7 +74,7 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, plain: false },
+    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, numbers: false, last_store: 0, plain: false },
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -83,7 +88,7 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, plain: false },
+    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, numbers: false, last_store: 0, plain: false },
 };
 
 impl Language {

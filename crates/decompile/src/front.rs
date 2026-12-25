@@ -53,6 +53,11 @@ pub struct Front {
     pub plain: bool,
     /// See [`crate::language::Habits::spares`].
     pub spares: bool,
+    /// See [`crate::language::Habits::numbers`].
+    pub numbers: bool,
+    ring: Vec<Reg>,
+    /// See [`crate::language::Habits::last_store`].
+    pub last_store: u8,
     /// How many arguments the C library's own functions take, by address.
     library: BTreeMap<u32, usize>,
 }
@@ -113,6 +118,9 @@ impl Front {
             library: BTreeMap::new(),
             plain: false,
             spares: false,
+            numbers: false,
+            last_store: 0,
+            ring: all(abi.ring),
         })
     }
 
@@ -244,6 +252,13 @@ impl Front {
                 }
                 out.odd_ends = self.odd_ends(&out);
                 out.undone = undone;
+                if self.last_store > 0 {
+                    crate::numbered::last_store(&mut out.ssa, usize::from(self.last_store) - 1);
+                }
+                if self.numbers {
+                    let ring: Vec<u32> = self.ring.iter().map(|r| r.0).collect();
+                    crate::numbered::order(&mut out.ssa, &code, &ring);
+                }
                 if self.abi.apart {
                     crate::divide::undo(&mut out.ssa);
                 }
@@ -363,6 +378,7 @@ impl Front {
                     gives: Gives::Nothing,
                     tails: b.tails,
                     copied: b.copied,
+                    read: self.read_since(code),
                     ends: b.ends,
                     undone: BTreeSet::new(),
                     odd_ends: Vec::new(),
@@ -483,6 +499,31 @@ impl Front {
         code.ops.iter().filter(|o| o.out.as_ref().is_some_and(own) && loads.contains(&o.addr)).map(|o| o.addr as u32).collect()
     }
 
+    fn read_since(&self, code: &Code) -> BTreeSet<usize> {
+        let mine = |v: &Varnode| v.space == Space::Register && inside(&self.result, v.offset as u32);
+        // Whether each block reads it after the last time it writes it, and whether it writes it.
+        let each: Vec<(bool, bool)> = code
+            .blocks
+            .iter()
+            .map(|(r, _)| {
+                let ops = &code.ops[r.clone()];
+                let last = ops.iter().rposition(|o| o.out.as_ref().is_some_and(mine));
+                (ops[last.map_or(0, |k| k + 1)..].iter().any(|o| o.ins.iter().any(mine)), last.is_some())
+            })
+            .collect();
+        let next: Vec<Vec<usize>> = blocks(code).into_iter().map(|b| b.succs).collect();
+        let mut out: BTreeSet<usize> = (0..each.len()).filter(|k| each[*k].0).collect();
+        let mut todo: Vec<usize> = out.iter().copied().collect();
+        while let Some(k) = todo.pop() {
+            for t in &next[k] {
+                if !each[*t].1 && out.insert(*t) {
+                    todo.push(*t);
+                }
+            }
+        }
+        out
+    }
+
     /// What a function's own code says it gives back: something it puts in the result's register
     /// that nothing else uses, or that it put there from another only for this.
     fn gives_back(&self, b: &Built, protos: &BTreeMap<u32, Proto>) -> Gives {
@@ -515,6 +556,8 @@ impl Front {
         let look = |mut todo: Vec<(Id, usize)>, float: bool| -> Option<u32> {
             let copied = |k: &usize| !float && b.copied.contains(k);
             let live = &lives[usize::from(float)];
+            // The code read it, though what was made of that no longer does.
+            let read = |k: &usize| self.abi.apart && !float && b.read.contains(k);
             let (mut some, mut size, mut seen) = (false, 0, BTreeSet::new());
             while let Some((id, k)) = todo.pop() {
                 let id = s.resolve(id);
@@ -531,7 +574,7 @@ impl Front {
                         continue;
                     }
                     // Another way out says whether this one's is given back too.
-                    Kind::Gave(_) if matches!(&s.node(n.ins[0]).kind, Kind::Call(c) if matches!(c.target, Target::Direct(t) if protos.get(&t).is_some_and(|p| p.gives == Gives::Nothing))) => {
+                    Kind::Gave(_) if !copied(&k) && matches!(&s.node(n.ins[0]).kind, Kind::Call(c) if matches!(c.target, Target::Direct(t) if protos.get(&t).is_some_and(|p| p.gives == Gives::Nothing))) => {
                         continue;
                     }
                     Kind::Gave(_) => {
@@ -542,27 +585,28 @@ impl Front {
                             Some(Gives::Int(m)) if !float => m,
                             Some(Gives::Real(m)) if float => m,
                             Some(Gives::Long) if !float => self.abi.word,
+                            Some(Gives::Nothing) => self.abi.address,
                             Some(_) => return None,
                         });
-                        some |= b.tails.contains(&k) || b.copied.contains(&k);
+                        // Going on in a function is the same whether what it gives is given back or not.
+                        some |= b.tails.contains(&k) && !self.abi.apart || copied(&k);
                         continue;
                     }
                     Kind::Const(c) => {
-                        some |= !live[id as usize];
+                        some |= !live[id as usize] && !read(&k);
                         size = size.max(if n.size > 4 && *c >> 32 != 0 { 8 } else { 4 });
                     }
                     // Clearing the upper half comes with any change of the lower one.
                     Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => {
                         size = size.max(s.node(n.ins[0]).size.max(4));
                         let x = s.resolve(n.ins[0]);
-                        some |= !matches!(s.node(x).kind, Kind::Entry(_)) && !live[x as usize] || copied(&k);
+                        some |= !matches!(s.node(x).kind, Kind::Entry(_)) && !live[x as usize] && !read(&k) || copied(&k);
                         continue;
                     }
                     Kind::Op(OpCode::Piece) if float => size = size.max(s.node(n.ins[1]).size),
                     _ => size = size.max(n.size),
                 }
-                let calls = self.spares && !float && s.blocks.iter().any(|b| b.effects.iter().any(|e| matches!(s.node(*e).kind, Kind::Call(_))));
-                some |= !live[id as usize] || copied(&k) || calls;
+                some |= !live[id as usize] && !read(&k) || copied(&k);
             }
             some.then_some(size)
         };
@@ -911,8 +955,12 @@ struct Build<'a> {
 impl Build<'_> {
     fn block(&mut self, b: usize, code: &Code) {
         let (range, go) = &code.blocks[b];
-        if let [p] = self.weave.s.blocks[b].preds[..] {
-            self.temps[b] = self.temps[p].clone();
+        let preds = self.weave.s.blocks[b].preds.clone();
+        if let Some((p, more)) = preds.split_first() {
+            // Where ways inside an instruction meet again, what was the same on all of them still is.
+            let mut kept = self.temps[*p].clone();
+            kept.retain(|a, t| more.iter().all(|q| self.temps[*q].get(a) == Some(t)));
+            self.temps[b] = kept;
         }
         self.fresh.clear();
         for k in range.clone() {
@@ -933,7 +981,11 @@ impl Build<'_> {
                 self.op(o);
             }
         }
-        if self.only_copies(&code.ops[range.clone()]) {
+        let brought = |ops: &[Op]| {
+            let sets = |o: &&Op| o.out.is_some_and(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
+            self.front.spares && ops.iter().rfind(sets).is_some_and(|o| crate::numbered::reloads(code, o.addr as u32, self.front.sp.0))
+        };
+        if self.only_copies(&code.ops, range) || brought(&code.ops[range.clone()]) {
             self.copied.insert(b);
         }
         let last = &code.ops[range.end - 1];
@@ -1020,13 +1072,14 @@ impl Build<'_> {
     }
 
     /// Whether the last instruction here that changes the result only copies another register.
-    fn only_copies(&self, ops: &[Op]) -> bool {
+    fn only_copies(&self, all: &[Op], range: &std::ops::Range<usize>) -> bool {
+        let ops = &all[range.clone()];
         let sets = |o: &&Op| o.out.is_some_and(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
         let Some(last) = ops.iter().rfind(sets) else { return false };
         // Some processors copy by adding nothing.
         let nothing = |v: &Varnode| v.space == Space::Const && v.offset == 0 || self.front.zero.is_some_and(|z| v.space == Space::Register && z.0 == v.offset as u32);
         // Back to a register through what the instruction does on the way.
-        let mine: Vec<&Op> = ops.iter().take_while(|o| !std::ptr::eq(*o, last)).filter(|o| o.addr == last.addr).collect();
+        let mine: Vec<&Op> = all[..range.end].iter().rev().skip_while(|o| !std::ptr::eq(*o, last)).skip(1).take_while(|o| o.addr == last.addr).collect();
         let mut o = last;
         for _ in 0..8 {
             let from: Vec<&Varnode> = match o.code {
@@ -1040,7 +1093,7 @@ impl Build<'_> {
                 Space::Unique => {}
                 _ => return false,
             }
-            let Some(before) = mine.iter().rev().find(|x| x.out == Some(*v)) else { return false };
+            let Some(before) = mine.iter().find(|x| x.out == Some(*v)) else { return false };
             o = before;
         }
         false

@@ -56,9 +56,16 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     };
     let plain = !flags.iter().any(|f| f.starts_with("-O") && f != "-O0");
     let any_mips = original.processor.starts_with("mips");
+    // Compiled small samples say so for each (GCC's later instruction scheduler).
+    let scheduled = flags.iter().any(|f| f == "-O2" || f == "-O3");
+    let last_store = match maker.id.as_str() {
+        i if !scheduled || !(i.starts_with("ee-gcc") || i.starts_with("psp-gcc")) => 0,
+        i if i.starts_with("ee-gcc3") => 2,
+        _ => 1,
+    };
     let ido = maker.family == "ido" || maker.id.starts_with("ido");
     let gcc = maker.id.contains("gcc") || maker.id.contains("egcs") || maker.id.starts_with("psyq") || maker.id.contains("clang");
-    let language = Language { habits: Habits { rereads: ido, spares: ido, tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: ido, counts: ido, plain, places: if ido { Places::Down } else if gcc && any_mips { Places::Up } else { Places::Unknown }, reverses: gcc && !maker.id.contains("clang") && !flags.iter().any(|f| f == "-O0" || f == "-O1") }, ..language };
+    let language = Language { habits: Habits { last_store, rereads: ido, spares: ido, numbers: ido, tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: ido, counts: ido, plain, places: if ido { Places::Down } else if gcc && any_mips { Places::Up } else { Places::Unknown }, reverses: gcc && !maker.id.contains("clang") && !flags.iter().any(|f| f == "-O0" || f == "-O1") }, ..language };
     // To see what each is worth: `HABITS=-tails,+rereads`.
     let mut language = language;
     for h in std::env::var("HABITS").unwrap_or_default().split(',') {
@@ -69,6 +76,7 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
             "counts" => &mut language.habits.counts,
             "reverses" => &mut language.habits.reverses,
             "rereads" => &mut language.habits.rereads,
+            "numbers" => &mut language.habits.numbers,
             "spares" => &mut language.habits.spares,
             "plain" => &mut language.habits.plain,
             _ => continue,

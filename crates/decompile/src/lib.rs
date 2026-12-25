@@ -22,6 +22,7 @@ pub mod language;
 pub mod maker;
 pub mod moves;
 pub mod narrow;
+pub mod numbered;
 pub mod object;
 pub mod pairs;
 pub mod pcode;
