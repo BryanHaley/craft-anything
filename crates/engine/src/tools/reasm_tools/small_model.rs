@@ -294,9 +294,33 @@ fn pragma_pack(directive: &str) -> Option<Pack> {
     }
 }
 
+/// `text` without its `__declspec(…)` and `__attribute__((…))`, whose brackets aren't a function's.
+fn without_attributes(text: &str) -> String {
+    let mut out = text.to_string();
+    for word in ["__declspec", "__attribute__"] {
+        while let Some(at) = out.find(word) {
+            let after = at + word.len();
+            let rest = &out[after..];
+            let open = rest.len() - rest.trim_start().len();
+            let mut depth = 0;
+            let close = rest[open..].char_indices().find(|(_, c)| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth <= 0
+            });
+            let end = close.filter(|(_, c)| *c == ')').map_or(after, |(i, _)| after + open + i + 1);
+            out.replace_range(at..end, "");
+        }
+    }
+    out
+}
+
 /// What a piece is and its name.
 fn key_of(piece: &str, braced: bool) -> (Kind, String) {
-    let text = strip_comments(piece);
+    let text = without_attributes(&strip_comments(piece));
     let t = text.trim().trim_end_matches(';').trim();
     let t = t.strip_prefix("extern \"C\"").map_or(t, str::trim_start);
     if let Some(d) = t.strip_prefix('#') {
@@ -346,7 +370,7 @@ fn key_of(piece: &str, braced: bool) -> (Kind, String) {
             return (Kind::Declaration, format!("decl {name}"));
         }
         let name = name_before(before_init, open);
-        if !name.is_empty() && !["__declspec", "__attribute__"].contains(&name.as_str()) {
+        if !name.is_empty() {
             return (Kind::Declaration, format!("decl {}", name.rsplit("::").next().unwrap_or(&name)));
         }
     }
@@ -1339,11 +1363,21 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     if defs.is_empty() {
         defs = defined().collect();
     }
+    // The program's other functions, by the addresses their names carry: it has them, so written
+    // out beside the one asked for they are left out, and what is left is that one, under any name
+    // of its own (a constructor's). FDNY's model gave sub_435510 with four it calls, again and
+    // again, and was only told to declare them.
+    let ours: BTreeSet<u64> = wanted.iter().filter_map(|w| address_in_name(w)).collect();
+    let at = |i: &Item| address_in_name(&bare(&i.key));
+    let others: BTreeSet<usize> = defs.iter().filter(|i| at(i).is_some_and(|a| !ours.is_empty() && !ours.contains(&a))).map(|i| i.start).collect();
+    if defs.len() > others.len() {
+        defs.retain(|i| !others.contains(&i.start));
+    }
     let def = match defs.as_slice() {
         [] => return Err("It holds no function definition (a body in braces). Answer with the whole function: its declarations, then its definition.".into()),
         [one] => *one,
         many => {
-            let named: Vec<&&Item> = many.iter().filter(|d| wanted.iter().any(|w| bare(&d.key) == *w)).collect();
+            let named: Vec<&&Item> = many.iter().filter(|d| wanted.iter().any(|w| bare(&d.key) == *w) || at(d).is_some_and(|a| ours.contains(&a))).collect();
             let [one] = named.as_slice() else {
                 let names: Vec<String> = many.iter().map(|d| d.key.clone()).collect();
                 return Err(format!(
@@ -1367,8 +1401,16 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     // and a pragma line of its own would lose its place.
     let mut packs: Vec<Option<u32>> = Vec::new();
     let mut pack: Option<u32> = None;
-    for i in all.iter().filter(|i| i.kind != Kind::Definition || (helper(i) && i.start != def.start)) {
+    // One left out is declared, unless its class does.
+    let left_out = |i: &Item| others.contains(&i.start) && i.start != def.start;
+    for i in all.iter().filter(|i| i.kind != Kind::Definition || (helper(i) && i.start != def.start) || left_out(i)) {
         let text = &c[i.start..i.end];
+        if left_out(i) {
+            if !i.key.contains("::") {
+                declarations.push((format!("decl {}", i.key), prototype_of(text)));
+            }
+            continue;
+        }
         if i.kind == Kind::Definition {
             if let Some((_, word)) = super::hybrid::assembly_in(text).into_iter().next() {
                 return Err(format!("Its helper {} has {word}: answer with C only.", i.key));
@@ -3570,6 +3612,15 @@ mod tests {
         assert_eq!(with("class R { public: bool sub_1000(const char *a); };\nbool R::sub_1000(const char *a) { return a != 0; }\n"), header);
     }
 
+    /// A function imported from a library goes by its own name, not by its first parameter's type:
+    /// four of FDNY's engine calls were each `decl int`, so one was kept, and `int` had a copy.
+    #[test]
+    fn an_imported_function_goes_by_its_name() {
+        let c = "extern \"C\" __declspec(dllimport) void Add(int, ...);\nextern \"C\" __declspec(dllimport) int __fastcall Make(int);\n__declspec( dllimport ) int count;\n__declspec(noinline) static int Help(int a) { return a; }\nint odd __attribute__((aligned(4)));\n__declspec\n";
+        let keys: Vec<String> = items(c).into_iter().map(|i| i.key).collect();
+        assert_eq!(keys[..5], ["decl Add", "decl Make", "decl count", "Help", "decl odd"], "{keys:?}");
+    }
+
     /// A list of declarations cut short ends in words that aren't C, and with a character of more
     /// than one byte before a bracket: reading a brief's stopped an FDNY run.
     #[test]
@@ -3593,6 +3644,21 @@ mod tests {
         assert_eq!(h.matches("inline S::S(").count(), 3, "{h}");
         let (again, _) = merge_header(&h, &parse_answer(&answer("text"), &["sub_1000"]).unwrap().declarations);
         assert!(again.matches("inline S::S(").count() == 3 && again.contains("(char *)text"), "{again}");
+    }
+
+    /// The program's other functions written out beside the one asked for are left out, a plain one
+    /// declared; without an address in its name another function is still refused.
+    #[test]
+    fn the_programs_other_functions_in_an_answer_are_left_out() {
+        let class = "class R { public: void sub_2000(int a); R(int n); int n; };\n";
+        let c = format!("{class}void R::sub_2000(int a) {{ n = a; }}\nint sub_00003000(int a) {{ return a; }}\nR::R(int a) {{ sub_2000(sub_00003000(a)); }}\n");
+        let a = parse_answer(&c, &["sub_1000"]).unwrap();
+        assert_eq!((a.symbol.as_str(), a.definition.contains("sub_2000(sub_00003000(a))")), ("R", true));
+        let kept: Vec<&str> = a.declarations.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(kept.contains(&"int sub_00003000(int a);") && !kept.iter().any(|t| t.contains("n = a")), "{kept:?}");
+        assert!(parse_answer("int help(int a) { return a; }\nint sub_1000(int a) { return help(a); }\n", &["f"]).is_err());
+        // Its own address spelled in full is its own.
+        assert_eq!(parse_answer("int f(void) { return 1; }\nint sub_00001000(void) { return 0; }", &["sub_1000"]).unwrap().symbol, "sub_00001000");
     }
 
     /// An answer is its function's definition and the declarations it needs; another function
