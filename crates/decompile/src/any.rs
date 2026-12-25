@@ -116,6 +116,7 @@ impl Any {
         source.body = structure::structure(&self.program, &raised);
         shape_up(&mut source, &[]);
         plain::empties(&mut source.body);
+        plain::loops(&mut source.body);
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         Ok(source)

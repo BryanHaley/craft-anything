@@ -221,6 +221,8 @@ pub enum Loop {
     While,
     /// Tested after.
     Do,
+    /// Tested before each time round; so many statements at the body's end are its step.
+    For(usize),
     Forever,
 }
 

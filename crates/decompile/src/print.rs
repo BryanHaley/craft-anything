@@ -920,11 +920,9 @@ impl<'a> Printer<'a> {
 
     fn stmt(&mut self, s: &Stmt, depth: usize) {
         match s {
-            Stmt::Set(v, e) => {
-                let t = self.s.vars.get(*v).map_or(INT, |s| s.ty);
-                let value = self.declared(*v).map_or_else(|| self.as_type(e, t), |l| self.ptr(e, l, 0));
-                let t = format!("{} = {value};", self.var(*v));
-                self.line(depth, &t);
+            Stmt::Set(..) => {
+                let t = self.set(s).unwrap_or_default();
+                self.line(depth, &format!("{t};"));
             }
             Stmt::Store(t, a, e, _) => {
                 let t = match self.lvalue(a) {
@@ -956,6 +954,14 @@ impl<'a> Printer<'a> {
                 self.body(inner, depth + 1);
                 let t = format!("}} while ({});", self.e(c, 0));
                 self.line(depth, &t);
+            }
+            Stmt::Loop(Loop::For(n), c, inner) => {
+                let (rest, steps) = inner.split_at(inner.len().saturating_sub(*n));
+                let steps: Vec<String> = steps.iter().filter_map(|s| self.set(s)).collect();
+                let t = format!("for (; {}; {}) {{", self.e(c, 0), steps.join(", "));
+                self.line(depth, &t);
+                self.body(rest, depth + 1);
+                self.line(depth, "}");
             }
             Stmt::Loop(kind, c, inner) => {
                 let t = if *kind == Loop::Forever { "for (;;) {".to_string() } else { format!("while ({}) {{", self.e(c, 0)) };
@@ -1011,6 +1017,14 @@ impl<'a> Printer<'a> {
             Stmt::Break => self.line(depth, "break;"),
             Stmt::Continue => self.line(depth, "continue;"),
         }
+    }
+
+    /// A variable given a value, without the semicolon.
+    fn set(&self, s: &Stmt) -> Option<String> {
+        let Stmt::Set(v, e) = s else { return None };
+        let t = self.s.vars.get(*v).map_or(INT, |s| s.ty);
+        let value = self.declared(*v).map_or_else(|| self.as_type(e, t), |l| self.ptr(e, l, 0));
+        Some(format!("{} = {value}", self.var(*v)))
     }
 
     /// An expression where a type is wanted: bits that are a number of the other kind are read so.
