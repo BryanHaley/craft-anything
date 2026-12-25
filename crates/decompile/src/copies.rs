@@ -63,10 +63,21 @@ fn runs(mut l: Vec<Piece>) -> Vec<(Vec<Piece>, i64)> {
 /// The runs of words that were copied as one structure, going by the order it was done in: as many
 /// loaded as there are registers for it and then stored, over and over, or one after another with
 /// every other one `through` the assembler's own register.
-fn grouped(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>, loose: &BTreeSet<u32>) -> Vec<Vec<Piece>> {
+fn grouped(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>, loose: &BTreeSet<u32>, eight: bool) -> Vec<Vec<Piece>> {
     const ROOM: usize = 4;
     l.sort_by_key(|p| p.store);
     let own = |p: &Piece| p.load.is_some_and(|k| through.contains(&s.node(effects[k]).addr));
+    // Eight bytes at once, where that's more than a number has: each is copied by itself.
+    if l.iter().all(|p| p.size == 8) && eight {
+        let mut out: Vec<Vec<Piece>> = Vec::new();
+        for p in l {
+            match out.last_mut().filter(|r| r.last().is_some_and(|q| q.to.1 + 8 == p.to.1)) {
+                Some(r) => r.push(p),
+                None => out.push(vec![p]),
+            }
+        }
+        return out;
+    }
     let mut out: Vec<Vec<Piece>> = Vec::new();
     // How many were loaded together last, and whether another may follow.
     let mut open = false;
@@ -151,7 +162,7 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
         let mut new: HashMap<usize, Id> = HashMap::new();
         let words = abi.copies < 16;
         if words {
-            groups = groups.into_iter().filter(|l| l[0].load.is_some()).flat_map(|l| grouped(s, &effects, l, through, loose)).collect();
+            groups = groups.into_iter().filter(|l| l[0].load.is_some()).flat_map(|l| grouped(s, &effects, l, through, loose, abi.address < abi.word)).collect();
         }
         for (l, bytes) in groups.into_iter().flat_map(runs) {
             if !words && !l.iter().any(|p| p.size >= 16) {
@@ -177,7 +188,9 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
             let id = s.raw(Kind::Text(text), vec![to, mid, size], 0, n.addr, n.block);
             s.nodes[id as usize].at = n.at;
             if l.iter().any(|p| loose.contains(&s.node(effects[p.store]).addr)) {
-                s.nodes[id as usize].size = 1;
+                s.nodes[id as usize].size = if abi.address < abi.word { 0 } else { 1 };
+            } else if abi.address < abi.word && l.iter().any(|p| p.size == 8) {
+                s.nodes[id as usize].size = 8;
             }
             for p in &l {
                 gone[p.store] = true;

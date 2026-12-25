@@ -11,6 +11,7 @@ use super::program_facts_tools::{RawLoad, analyse_side};
 use crate::accuracy::{self, TrialCandidate, TrialRecord};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::{flag_shape, insn_match};
+use craft_anything_decompile::report::When;
 use craft_anything_evidence::{Confidence, Coverage, ErrorCode, Limitation, Subject, ToolError};
 use craft_anything_formats::{debuginfo, toolchain};
 use craft_anything_platform::process::{Process, printable_command};
@@ -73,6 +74,11 @@ pub struct Params {
     /// with those it's most like, for total_seconds at most.
     #[serde(default)]
     pub known_compilers: Option<String>,
+    /// With known_compilers: when the program was made, if that's known better than the file says
+    /// it (`1998`, `1998-06` or `1998-06-17`). Compilers that came out later are ruled out. Left
+    /// out, the linker's date in the file is used, or else the file's own times.
+    #[serde(default)]
+    pub made: Option<String>,
     /// The compiler's program and arguments, with {flags}, {source} and {output}. Left out: the
     /// compiler set up for the build (toolchain.json, or the program native_compiler_probe saved),
     /// with its usual compile arguments.
@@ -263,7 +269,8 @@ fn trial_of_known(ctx: &mut Ctx<'_>, p: &Params, params: Value, folder: &str) ->
     let orig = super::static_input::load_path(&p.original, MAX_FILE)?;
     ctx.report(None, "Trying the compilers the code is most like".to_string());
     let cancel = ctx.cancel.clone();
-    let r = super::known_compilers::look(&orig.bytes, folder, Some(p.total_seconds), &move || cancel.is_cancelled())?;
+    let when = When { stated: p.made.clone(), ..When::of(Path::new(&p.original)) };
+    let r = super::known_compilers::look(&orig.bytes, folder, &when, Some(p.total_seconds), &move || cancel.is_cancelled())?;
     ctx.cancel.check()?;
     let summary = match r.tried.first() {
         Some(b) => format!(

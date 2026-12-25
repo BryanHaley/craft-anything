@@ -58,7 +58,9 @@ pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n:
     // reads nothing it writes. So a jump past its target's first may go to that.
     let along = |a: u32| image.from(a).and_then(|b| b.get(..delay as usize));
     // Whether what's in front of a target is the instruction that goes with this jump.
-    let moved = |to: u32| to != at + n && to.checked_sub(delay).is_some_and(|t| t != at + delay && along(t) == along(at + delay));
+    // Giving the stack back belongs to the way out, whatever else does the same somewhere.
+    let leaves_frame = delay == 4 && image.u32(at + delay).is_some_and(|w| w >> 16 == 0x27bd);
+    let moved = |to: u32| !leaves_frame && to != at + n && to.checked_sub(delay).is_some_and(|t| t != at + delay && along(t) == along(at + delay));
     if n == 2 * delay
         && let Some(o) = ops.last_mut().filter(|o| o.code == OpCode::BranchConditional)
         && let Some(to) = target(o).filter(|t| moved(*t))
@@ -82,7 +84,14 @@ pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n:
         OpCode::Branch if test == last => (0, false),
         _ => return,
     };
-    if moved(to) && from < last && (likely || lifter.shares.get() || to < at) {
+    // Nor is there a reason to compare fractions there but that the test after the target needs it.
+    let compares = delay == 4 && image.u32(at + delay).is_some_and(|w| w >> 26 == 0x11 && w & 0x30 == 0x30);
+    // A compiler that doesn't share endings has nothing else to put after a jump that comes right after another's.
+    let bare = || {
+        let before = at.checked_sub(2 * delay).and_then(|b| Some((b, image.from(b)?)));
+        before.is_some_and(|(b, bytes)| lifter.lift(bytes, u64::from(b)).is_ok_and(|(o, _)| o.iter().any(leaves)))
+    };
+    if moved(to) && from < last && (likely || lifter.shares.get() || to < at || bare() || compares) {
         ops.drain(from..last);
         if let Some(v) = ops.last_mut().and_then(|o| o.ins.first_mut()) {
             v.offset = u64::from(to - delay);
@@ -106,6 +115,16 @@ pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n:
     if let Some(o) = ops.last_mut() {
         o.ins = vec![there, cond];
     }
+}
+
+/// Where a jump goes that's right behind another and does nothing else: nothing gets to it, but a
+/// compiler that optimises nothing leaves it there.
+pub fn left_over(image: &Image, lifter: &Lifter, at: u32) -> Option<u32> {
+    if lifter.processor.delay != Some(4) || image.u32(at)? >> 16 != 0x1000 || image.u32(at + 12)? != 0 {
+        return None;
+    }
+    let w = image.u32(at + 8)?;
+    (w >> 16 == 0x1000).then(|| (at + 12).wrapping_add_signed(i32::from(w as u16 as i16) * 4))
 }
 
 /// A MIPS register by its number.

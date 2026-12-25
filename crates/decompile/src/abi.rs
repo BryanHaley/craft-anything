@@ -37,6 +37,8 @@ pub struct Abi {
     pub zero: Option<&'static str>,
     /// Only the assembler uses it, and the compiler for what no variable is kept in.
     pub own: Option<&'static str>,
+    /// Registers some compilers take in turn, in that order, for what no variable is kept in.
+    pub ring: &'static [&'static str],
     /// Copies a structure by loading several words and then storing them: how many bytes the
     /// smallest worth calling one has. Wide registers that no number needs say it by themselves.
     pub copies: u32,
@@ -69,6 +71,9 @@ pub struct Abi {
     pub whole: bool,
     /// Bits of a code address that say something else (Thumb code).
     pub odd: u32,
+    /// Its words have two bytes and are read as four ([`crate::short`]). Those of four are worked
+    /// on in halves, and every variable on the stack is there each time it's used.
+    pub short: bool,
 }
 
 const BASE: Abi = Abi {
@@ -90,6 +95,7 @@ const BASE: Abi = Abi {
     link: None,
     zero: None,
     own: None,
+    ring: &[],
     copies: 16,
     small: &[],
     word: 4,
@@ -104,6 +110,7 @@ const BASE: Abi = Abi {
     whole: false,
     halves: false,
     apart: false,
+    short: false,
 };
 
 const MIPS: Abi = Abi {
@@ -120,6 +127,7 @@ const MIPS: Abi = Abi {
     link: Some("ra"),
     zero: Some("zero"),
     own: Some("at"),
+    ring: &["t6", "t7", "t8", "t9", "t0", "t1", "t2", "t3", "t4", "t5"],
     copies: 4,
     small: &["gp"],
     apart: true,
@@ -239,6 +247,8 @@ pub const ABIS: &[Abi] = &[
     POWERPC,
     POWERPC64,
     // Registers of eight bytes and addresses of four.
+    // The Mac's: room for every argument in a register, and data by way of a table r2 points into.
+    Abi { name: "ppc-mac", floats: POWERPC64.floats, homes: true, first: 24, aligned: false, small: &["r2"], ..POWERPC },
     Abi { name: "xbox360", first: 16, small: &[], address: 4, described: false, whole: true, ..POWERPC64 },
     ARM,
     Abi { name: "thumb", processor: "thumb", ..ARM },
@@ -283,6 +293,9 @@ pub const ABIS: &[Abi] = &[
         ..BASE
     },
     X86,
+    // Every compiler for DOS, but Watcom's.
+    Abi { name: "x86-16-cdecl", processor: crate::short::NAME, kept: &["ESI", "EDI", "EBP"], short: true, ..X86 },
+    Abi { name: "x86-16-far", processor: crate::short::NAME, first: 8, pushes: 8, kept: &["ESI", "EDI", "EBP"], short: true, ..X86 },
     // GCC since 3.4, as with `regparm(3)`.
     Abi { name: "x86-gcc", frame: 16, inner: &["EAX", "EDX", "ECX"], ..X86 },
     // Clang, as with `fastcall` while everything fits.

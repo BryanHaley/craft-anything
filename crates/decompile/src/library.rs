@@ -33,11 +33,15 @@ setjmp ip;_setjmp ip;__sigsetjmp ipi;longjmp vpi;_longjmp vpi;siglongjmp vpi;__i
 pub struct Known {
     pub name: &'static str,
     signature: &'static str,
+    /// A `long` has two words ([`crate::short`]).
+    short: bool,
 }
 
 /// A function by the name a program's symbol table has for it.
 pub fn known(name: &str) -> Option<Known> {
-    let of = |n: &str| TABLE.split([';', '\n']).filter_map(|e| e.split_once(' ')).find(|e| e.0 == n).map(|(name, signature)| Known { name, signature });
+    let of = |n: &str| {
+        TABLE.split([';', '\n']).filter_map(|e| e.split_once(' ')).find(|e| e.0 == n).map(|(name, signature)| Known { name, signature, short: false })
+    };
     of(name).or_else(|| of(name.strip_prefix('_')?))
 }
 
@@ -56,6 +60,11 @@ pub fn echoes(name: &str) -> bool {
 }
 
 impl Known {
+    /// The same where a `long` has two words, or not.
+    pub fn with_words(self, short: bool) -> Self {
+        Self { short, ..self }
+    }
+
     /// It takes any number of arguments after those named.
     pub fn varargs(self) -> bool {
         self.signature.contains('.')
@@ -67,11 +76,11 @@ impl Known {
 
     /// Each named argument's type, where a word has so many bytes.
     pub fn takes(self, word: u32) -> Vec<Ty> {
-        self.letters().skip(1).map(|c| ty(c, word)).collect()
+        self.letters().skip(1).map(|c| ty(c, word, self.short)).collect()
     }
 
     pub fn gives(self, word: u32) -> Gives {
-        match self.letters().next().map(|c| ty(c, word)) {
+        match self.letters().next().map(|c| ty(c, word, self.short)) {
             Some(Ty::Float(n)) => Gives::Real(n),
             Some(Ty::Int(8, _)) if word == 4 => Gives::Long,
             Some(Ty::Int(n, _)) => Gives::Int(n),
@@ -161,8 +170,9 @@ fn asked(format: &str, scans: bool, long: u32, word: u32) -> Option<Vec<Ty>> {
     Some(out)
 }
 
-fn ty(c: char, word: u32) -> Ty {
+fn ty(c: char, word: u32, short: bool) -> Ty {
     match c {
+        'l' if short => Ty::Int(8, true),
         'v' => Ty::Void,
         'i' => Ty::Int(4, true),
         'q' => Ty::Int(8, true),

@@ -96,6 +96,9 @@ fn canon(e: &Expr) -> Expr {
             Expr::Num(v, Ty::Int(4, false)) => Expr::Num(v, INT),
             Expr::Bin(o @ (Bin::Gt | Bin::Ge), a, b) => Expr::Bin(o.swapped(), b, a),
             Expr::Bin(o @ (Bin::Eq | Bin::Ne), a, b) if matches!(*a, Expr::Num(..)) => Expr::Bin(o, b, a),
+            Expr::Bin(Bin::Add, a, b) if matches!(*b, Expr::Num(0, _)) => *a,
+            Expr::Bin(Bin::Add, a, b) if matches!(*a, Expr::Num(0, _)) => *b,
+            Expr::Bin(Bin::Mul, a, _) if matches!(*a, Expr::Num(0, _)) => *a,
             x => x,
         };
     });
@@ -187,8 +190,8 @@ fn continues(body: &[Stmt]) -> bool {
     })
 }
 
-/// Loops tested before each time round.
-pub fn loops(body: &mut Vec<Stmt>) {
+/// Loops tested before each time round; `steps` when it doesn't show which of them were a `for`.
+pub fn loops(body: &mut Vec<Stmt>, steps: bool) {
     each_body_mut(body, &mut |b| {
         let mut k = 0;
         while k < b.len() {
@@ -221,7 +224,7 @@ pub fn loops(body: &mut Vec<Stmt>) {
             }
             k += 1;
         }
-        for s in b.iter_mut() {
+        for s in b.iter_mut().filter(|_| steps) {
             let Stmt::Loop(kind @ Loop::While, c, inner) = s else { continue };
             // The step of what the test looks at, last or before others' steps.
             let step = |s: &Stmt| matches!(s, Stmt::Set(v, e) if uses(e, *v));
@@ -244,19 +247,21 @@ pub fn loops(body: &mut Vec<Stmt>) {
 
 /// Values that go up in step with a loop's counter are places in an array: `v[i]`, which a compiler
 /// turns into a pointer of its own.
-pub fn arrays(body: &mut Vec<Stmt>) {
+///
+/// `any` when a counter may start anywhere, as compilers for DOS leave it.
+pub fn arrays(body: &mut Vec<Stmt>, any: bool) {
     each_body_mut(body, &mut |b| {
         let mut k = 0;
         while k < b.len() {
-            if in_step(b, k).is_none()
+            if in_step(b, k, any).is_none()
                 && let Some(later) = counted_last(&b[k])
             {
                 let before = std::mem::replace(&mut b[k], later);
-                if in_step(b, k).is_none() {
+                if in_step(b, k, any).is_none() {
                     b[k] = before;
                 }
             }
-            while let Some((at, v, e)) = in_step(b, k) {
+            while let Some((at, v, e)) = in_step(b, k, any) {
                 let Stmt::Loop(_, c, inner) = &mut b[k] else { break };
                 let last = inner.iter().rposition(|s| matches!(s, Stmt::Set(x, _) if *x == v));
                 if let Some(j) = last {
@@ -319,7 +324,7 @@ fn slope(e: &Expr, v: Var) -> Option<i64> {
 
 /// A variable set before the loop at `k` that goes up with its counter: where it's set, which it
 /// is, and what it is at each time round.
-fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
+fn in_step(b: &[Stmt], k: usize, any: bool) -> Option<(usize, Var, Expr)> {
     let Stmt::Loop(_, c, inner) = &b[k] else { return None };
     if continues(inner) {
         return None;
@@ -349,7 +354,7 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
             let (v, e) = start(j)?;
             let (at, by) = step(v).filter(|s| s.1.abs() == 1 && uses(c, v))?;
             match e {
-                Expr::Num(n, _) => (known && (*n == 0 || by == -1)).then_some((v, at, Some(*n), by)),
+                Expr::Num(n, _) => (known && (*n == 0 || by == -1 || any)).then_some((v, at, Some(*n), by)),
                 _ => (!known).then_some((v, at, None, by)),
             }
         })
