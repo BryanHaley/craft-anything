@@ -1343,6 +1343,8 @@ fn past(c: &Code, a: u32) -> u32 {
 
 /// Whether bytes are only what fills the room between functions.
 fn padding(b: &[u8]) -> bool {
+    // Some assemblers begin with one-byte instructions that do nothing.
+    let b = &b[b.iter().take_while(|x| **x == 0x90).count()..];
     b.iter().all(|x| matches!(x, 0 | 0x90 | 0xcc)) || b.starts_with(&[0x66]) || b.starts_with(&[0x0f, 0x1f]) || b.starts_with(&[0x2e]) || b.starts_with(&[0x8d])
 }
 
