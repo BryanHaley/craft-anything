@@ -20,6 +20,7 @@ use craft_anything_evidence::{Environment, EvidenceBuilder, ToolError};
 
 pub mod investigation_tools;
 // Readable Markdown/HTML investigation reports from findings + evidence.
+mod known_compilers;
 pub mod native_annotate;
 pub mod native_common;
 pub mod native_debuginfo;

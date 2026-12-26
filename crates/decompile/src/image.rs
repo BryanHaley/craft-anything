@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The section a linker puts addresses in for code that finds them there.
+pub const SLOTS: &str = "addresses";
+
 /// One mapped section.
 #[derive(Debug, Clone)]
 pub struct Section {
@@ -21,7 +24,8 @@ pub struct Import {
     pub name: String,
 }
 
-/// A 32-bit Windows program.
+/// A program laid out in memory: a 32-bit Windows one, or an object file's sections at addresses
+/// made up for them ([`crate::laid`]).
 #[derive(Debug, Clone, Default)]
 pub struct Image {
     pub data: Vec<u8>,
@@ -33,6 +37,12 @@ pub struct Image {
     pub exports: BTreeMap<u32, String>,
     /// Places holding an address, where the file still says so.
     pub relocs: BTreeSet<u32>,
+    /// Numbers are kept highest byte first.
+    pub big: bool,
+    /// Its code is for 16-bit x86, and read as [`crate::short`] says.
+    pub short: bool,
+    /// Whole addresses, by the places that have room only for their lower halves.
+    pub near: BTreeMap<u32, u32>,
 }
 
 pub(crate) fn u16_at(b: &[u8], o: usize) -> Option<u16> {
@@ -159,7 +169,8 @@ impl Image {
     }
 
     pub fn u32(&self, va: u32) -> Option<u32> {
-        u32_at(self.read(va, 4)?, 0)
+        let v = u32_at(self.read(va, 4)?, 0)?;
+        Some(if self.big { v.swap_bytes() } else { v })
     }
 
     pub fn cstr(&self, va: u32) -> Option<String> {
@@ -170,6 +181,16 @@ impl Image {
 
     pub fn mapped(&self, va: u32) -> bool {
         self.section(va).is_some()
+    }
+
+    /// Whether what's there is the same for good: among the code, or put there by a linker.
+    pub fn is_fixed(&self, va: u32) -> bool {
+        self.section(va).is_some_and(|s| s.code || [SLOTS, ".toc", ".got", crate::pool::TABLE].contains(&s.name.as_str()))
+    }
+
+    /// Whether a program can only look at what's there.
+    pub fn is_constant(&self, va: u32) -> bool {
+        self.section(va).is_some_and(|s| !s.writable && !s.code)
     }
 
     pub fn is_code(&self, va: u32) -> bool {

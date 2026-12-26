@@ -3,6 +3,7 @@
 //! pieces a jump leads back into joined up and the tables between functions left out.
 
 use crate::image::Image;
+use crate::library::Known;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,18 +16,59 @@ pub struct Function {
     pub tables: BTreeMap<u32, u32>,
     /// Blocks an exception table reaches: `catch` bodies.
     pub handlers: BTreeSet<u32>,
+    /// Code of its own somewhere else: where each piece starts and ends. GCC puts what's unlikely
+    /// to run apart.
+    pub pieces: Vec<(u32, u32)>,
+}
+
+impl Function {
+    /// Whether its code goes to an address.
+    pub fn holds(&self, a: u32) -> bool {
+        (self.entry..self.end).contains(&a) || self.pieces.iter().any(|p| (p.0..p.1).contains(&a))
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Program {
     pub image: Image,
+    /// Addresses have eight bytes.
+    pub wide: bool,
+    /// Data found without the table of addresses, as only a file's own is where there may be one.
+    pub near: BTreeSet<u32>,
+    /// A fraction's upper half is first in memory, whatever the order of bytes.
+    pub upper_first: bool,
+    /// Functions that never come back.
+    pub never: BTreeSet<u32>,
+    /// Functions outside whose arguments aren't known.
+    pub open: BTreeSet<u32>,
     pub functions: BTreeMap<u32, Function>,
+    /// Data reached from the small-data register: the compiler was told how few bytes it has.
+    pub small: BTreeSet<u32>,
     /// Places in code that something calls or keeps a pointer to.
     pub called: BTreeSet<u32>,
     /// What a library's function at an address is called, as its symbol table spells it.
     pub names: BTreeMap<u32, String>,
+    /// Functions of the C library, called by their names in the source.
+    pub known: BTreeMap<u32, Known>,
+    /// How many registers a function only its own file calls takes arguments in, and whether it
+    /// takes more on the stack.
+    pub own: BTreeMap<u32, (u32, bool)>,
+    /// The places a linker fills in, where the file says.
+    pub fixed: BTreeSet<u32>,
+    /// The registers a function may change, by the byte, where all it calls is known: a compiler
+    /// that looks keeps values in the others across a call of it.
+    pub changes: BTreeMap<u32, BTreeSet<u32>>,
+    /// Its compiler sends every `return` to one place ([`crate::plain`]).
+    pub plain: bool,
     /// Exception tables, by the address of the handler that names them.
     pub exceptions: BTreeMap<u32, ExceptionTable>,
+    /// It's made from C, which has no `this`.
+    pub c: bool,
+    /// It's an object file, not a linked program. What is done only for these came after the
+    /// sources written for linked programs were fixed, and changes some of them.
+    pub object: bool,
+    /// Nothing was optimised: each variable is always in its place in the frame.
+    pub kept: bool,
 }
 
 /// Visual C++'s table of what to destroy, and what to catch, in one function.
@@ -72,7 +114,12 @@ pub fn table_of(i: &Instruction) -> Option<u32> {
 impl Program {
     /// Work out the functions from where a split says code starts.
     pub fn new(image: Image, starts: &BTreeSet<u32>, names: BTreeMap<u32, String>) -> Self {
-        let mut p = Self { image, names, ..Self::default() };
+        Self::among(image, starts, names, BTreeSet::new(), false)
+    }
+
+    /// The same, where `open` are functions outside and `c` says it's made from C.
+    pub fn among(image: Image, starts: &BTreeSet<u32>, names: BTreeMap<u32, String>, open: BTreeSet<u32>, c: bool) -> Self {
+        let mut p = Self { image, names, open, c, ..Self::default() };
         p.read_exceptions();
         let handlers: BTreeSet<u32> = p.exceptions.values().flat_map(|t| t.tries.iter().flat_map(|t| t.catches.iter().map(|c| c.code))).collect();
         let list: Vec<u32> = starts.iter().copied().collect();

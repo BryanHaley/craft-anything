@@ -91,12 +91,23 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
                 out.push('\n');
             }
         }
-        out.push_str("__declspec(noinline) ");
+        if !body.trim_start().starts_with("__declspec(noinline)") {
+            out.push_str("__declspec(noinline) ");
+        }
         out.push_str(&renamed(body));
         out.push('\n');
         given.extend(own);
     }
     let mut top = String::new();
+    // C's short names for structures come before any use of them.
+    let named = |t: &str| t.lines().filter(|l| l.starts_with("typedef struct ")).map(str::to_string).collect::<Vec<_>>();
+    for l in named(&out).into_iter().chain(named(caller)).collect::<BTreeSet<_>>() {
+        top.push_str(&l);
+        top.push('\n');
+    }
+    let without = |t: &str| t.split_inclusive('\n').filter(|l| !l.starts_with("typedef struct ")).collect::<String>();
+    out = without(&out);
+    let caller = &without(caller);
     // The caller's own definition is the first line that isn't a declaration.
     let defined = caller
         .lines()
@@ -177,6 +188,76 @@ fn gathered(l: &str, classes: &mut BTreeMap<String, Vec<String>>, given: &BTreeS
         }
     }
     true
+}
+
+/// The lines before a C function's definition, and the definition.
+fn halved(text: &str) -> Option<(Vec<&str>, &str)> {
+    let (mut at, mut lines) = (0, Vec::new());
+    for l in text.split_inclusive('\n') {
+        let line = l.trim_end();
+        if !line.is_empty() && !line.ends_with(';') {
+            return Some((lines, &text[at..]));
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        at += l.len();
+    }
+    None
+}
+
+/// The same in C, for functions only their own file calls: the compiler knows of each how it uses
+/// the stack and the registers. `before` goes before each callee's definition.
+pub fn in_front(caller: &str, callees: &[(u32, &str)], before: &str) -> Option<String> {
+    let (own_lines, body) = halved(caller)?;
+    let named = |l: &str, n: &str| words(l).any(|w| w.0 && w.1 == n);
+    let given: Vec<String> = callees.iter().map(|c| format!("sub_{:08x}", c.0)).collect();
+    let mut structs: BTreeMap<String, String> = BTreeMap::new();
+    let (mut names, mut rest, mut bodies): (Vec<String>, Vec<String>, String) = (Vec::new(), Vec::new(), String::new());
+    let mut put = |l: String, structs: &mut BTreeMap<String, String>| -> Option<()> {
+        if l.starts_with("typedef ") {
+            if !names.contains(&l) {
+                names.push(l);
+            }
+            return Some(());
+        }
+        if let Some((n, _)) = l.strip_prefix("struct ").and_then(|x| x.split_once(" {")) {
+            // Two that aren't the same can't be in one file.
+            return match structs.insert(n.to_string(), l.clone()) {
+                Some(old) if old != l => None,
+                _ => Some(()),
+            };
+        }
+        if !rest.contains(&l) {
+            rest.push(l);
+        }
+        Some(())
+    };
+    for ((e, text), me) in callees.iter().zip(&given) {
+        let (lines, body) = halved(text)?;
+        // What it calls may be declared another way in the caller.
+        let own = |t: &str| -> String {
+            words(t)
+                .flat_map(|(is, w)| {
+                    let other = is && w.starts_with("sub_") && w != me;
+                    [if other { OF.to_string() } else { String::new() }, w.to_string(), if other { format!("_{e:08x}") } else { String::new() }]
+                })
+                .collect()
+        };
+        for l in lines {
+            put(own(l), &mut structs)?;
+        }
+        if !body.starts_with("static ") {
+            bodies.push_str(before);
+        }
+        bodies.push_str(&own(body));
+        bodies.push('\n');
+    }
+    for l in own_lines.iter().filter(|l| l.starts_with("typedef ") || l.starts_with("struct ") || !given.iter().any(|g| named(l, g))) {
+        put((*l).to_string(), &mut structs)?;
+    }
+    let lines: Vec<String> = names.into_iter().chain(structs.into_values()).chain(rest).collect();
+    Some(format!("{}\n\n{bodies}{body}", lines.join("\n")))
 }
 
 #[cfg(test)]

@@ -1,0 +1,64 @@
+# The PlayStation 2's main processor: MIPS III with 32-bit addresses, and the instructions of its
+# own that compilers use. The files it includes are Ghidra 12.2's (Apache-2.0) with the changes in
+# mipsee.patch; what follows them is Craft Anything's own work.
+
+@define ENDIAN "little"
+@define MIPS64 ""
+@define MIPS64_32ADDRS ""
+
+@include "mips.sinc"
+@include "mips32Instructions.sinc"
+@include "mips64Instructions.sinc"
+
+define register offset=0x3800 size=4 [ ACC ];
+define pcodeop quad;
+
+macro product(d, l, h, a, b) {
+    p:8 = a * b;
+    l = sext(p:4);
+    p = p >> 32;
+    h = sext(p:4);
+    d = l;
+}
+
+# A product also goes to a register. Those named by ones the others take for accumulators' numbers.
+:mult RD, RS32src, RT32src      is prime=0 & fct=0x18 & zero5=0 & RD & RS32src & RT32src { a:8 = sext(RS32src); b:8 = sext(RT32src); product(RD, lo, hi, a, b); }
+:mult RD, RS32src, RT32src      is prime=0 & fct=0x18 & zero5=0 & (rd=1 | rd=2 | rd=3) & RD & RS32src & RT32src { a:8 = sext(RS32src); b:8 = sext(RT32src); product(RD, lo, hi, a, b); }
+:multu RD, RS32src, RT32src     is prime=0 & fct=0x19 & zero5=0 & RD & RS32src & RT32src { a:8 = zext(RS32src); b:8 = zext(RT32src); product(RD, lo, hi, a, b); }
+:multu RD, RS32src, RT32src     is prime=0 & fct=0x19 & zero5=0 & (rd=1 | rd=2 | rd=3) & RD & RS32src & RT32src { a:8 = zext(RS32src); b:8 = zext(RT32src); product(RD, lo, hi, a, b); }
+:mult1 RD, RS32src, RT32src     is prime=0x1C & fct=0x18 & zero5=0 & RD & RS32src & RT32src { a:8 = sext(RS32src); b:8 = sext(RT32src); product(RD, lo1, hi1, a, b); }
+:mult1 RS32src, RT32src         is prime=0x1C & fct=0x18 & zero5=0 & rd=0 & RS32src & RT32src { a:8 = sext(RS32src); b:8 = sext(RT32src); d:8 = 0; product(d, lo1, hi1, a, b); }
+:multu1 RD, RS32src, RT32src    is prime=0x1C & fct=0x19 & zero5=0 & RD & RS32src & RT32src { a:8 = zext(RS32src); b:8 = zext(RT32src); product(RD, lo1, hi1, a, b); }
+:multu1 RS32src, RT32src        is prime=0x1C & fct=0x19 & zero5=0 & rd=0 & RS32src & RT32src { a:8 = zext(RS32src); b:8 = zext(RT32src); d:8 = 0; product(d, lo1, hi1, a, b); }
+:madd RD, RS32src, RT32src      is prime=0x1C & fct=0 & zero5=0 & RD & RS32src & RT32src {
+    a:8 = sext(RS32src); b:8 = sext(RT32src);
+    s:8 = ((zext(hi:4) << 32) | zext(lo:4)) + a * b;
+    lo = sext(s:4); s = s >> 32; hi = sext(s:4); RD = lo;
+}
+:maddu RD, RS32src, RT32src     is prime=0x1C & fct=1 & zero5=0 & RD & RS32src & RT32src {
+    a:8 = zext(RS32src); b:8 = zext(RT32src);
+    s:8 = ((zext(hi:4) << 32) | zext(lo:4)) + a * b;
+    lo = sext(s:4); s = s >> 32; hi = sext(s:4); RD = lo;
+}
+:div1 RS32src, RT32src          is prime=0x1C & fct=0x1A & RS32src & RT32src { lo1 = sext(RS32src s/ RT32src); hi1 = sext(RS32src s% RT32src); }
+:divu1 RS32src, RT32src         is prime=0x1C & fct=0x1B & RS32src & RT32src { lo1 = sext(RS32src / RT32src); hi1 = sext(RS32src % RT32src); }
+:mfhi1 RD                       is prime=0x1C & fct=0x10 & RD { RD = hi1; }
+:mflo1 RD                       is prime=0x1C & fct=0x12 & RD { RD = lo1; }
+:mthi1 RSsrc                    is prime=0x1C & fct=0x11 & RSsrc { hi1 = RSsrc; }
+:mtlo1 RSsrc                    is prime=0x1C & fct=0x13 & RSsrc { lo1 = RSsrc; }
+
+# Registers have 128 bits. On the stack they're saved whole; the upper half matters to nobody else.
+:lq RT, OFF_BASE                is prime=0x1E & (base=29 | base=30) & OFF_BASE & RT { RT = *:8 OFF_BASE; }
+:lq RT, OFF_BASE                is prime=0x1E & OFF_BASE & RT { RT = quad(OFF_BASE); }
+:sq RTsrc, OFF_BASE             is prime=0x1F & (fct=0 | fct=0x10 | fct=0x20 | fct=0x30) & (base=29 | base=30) & OFF_BASE & RTsrc { *:8 OFF_BASE = RTsrc; }
+
+# Single precision only, with an accumulator; a conversion to a whole number cuts off.
+:cvt.w.S fd, fs                 is prime=0x11 & format=0x10 & ft=0 & fct=0x24 & (bit10=0 | bit10=1) & fd & fs { r:4 = trunc(fs:4); fd = zext(r); }
+:adda.S fs, ft                  is prime=0x11 & format=0x10 & fct=0x18 & fs & ft { ACC = fs:4 f+ ft:4; }
+:suba.S fs, ft                  is prime=0x11 & format=0x10 & fct=0x19 & fs & ft { ACC = fs:4 f- ft:4; }
+:mula.S fs, ft                  is prime=0x11 & format=0x10 & fct=0x1A & fs & ft { ACC = fs:4 f* ft:4; }
+:madd.S fd, fs, ft              is prime=0x11 & format=0x10 & fct=0x1C & fd & fs & ft { r:4 = ACC f+ fs:4 f* ft:4; fd = zext(r); }
+:msub.S fd, fs, ft              is prime=0x11 & format=0x10 & fct=0x1D & fd & fs & ft { r:4 = ACC f- fs:4 f* ft:4; fd = zext(r); }
+:madda.S fs, ft                 is prime=0x11 & format=0x10 & fct=0x1E & fs & ft { ACC = ACC f+ fs:4 f* ft:4; }
+:msuba.S fs, ft                 is prime=0x11 & format=0x10 & fct=0x1F & fs & ft { ACC = ACC f- fs:4 f* ft:4; }
+:sqrt.S fd, ft                  is prime=0x11 & format=0x10 & fct=4 & fs=0 & fd & ft { r:4 = sqrt(ft:4); fd = zext(r); }

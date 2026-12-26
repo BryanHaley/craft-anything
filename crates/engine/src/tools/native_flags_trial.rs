@@ -11,6 +11,7 @@ use super::program_facts_tools::{RawLoad, analyse_side};
 use crate::accuracy::{self, TrialCandidate, TrialRecord};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::{flag_shape, insn_match};
+use craft_anything_decompile::report::When;
 use craft_anything_evidence::{Confidence, Coverage, ErrorCode, Limitation, Subject, ToolError};
 use craft_anything_formats::{debuginfo, toolchain};
 use craft_anything_platform::process::{Process, printable_command};
@@ -44,7 +45,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         TRIAL_TOOL,
         "Find the flags by trial",
-        "Find the compile flags that reproduce a program's own instructions by trial and error: compile a source file holding a few of its functions with each candidate flag set, score each object against the original instruction by instruction (the same score native_instructions_compare gives), and keep the best. command is the compiler's program and arguments with {flags} (each flag as its own argument; put after the program when left out), {source} and {output} placeholders (path_style wsl writes those paths /mnt/d/… for a compiler run through wsl). candidates are flag sets; left out, they come from the original's tells (its compiler's optimisation levels, the frame pointer each way). Each compile has compile_seconds and all of them total_seconds; at most max_candidates (16) are tried. A compiler that is missing, fails or runs out of time is reported in words with its output, never scored. The result lists every candidate's command line and score, the best, and the other flag sets that give the same instructions. save writes the chosen command line and every score into app/accuracy/toolchain.json (while a build is running). Runs the compiler you name; reads the original's code (Deep mode).",
+        "Find the compile flags that reproduce a program's own instructions by trial and error: compile a source file holding a few of its functions with each candidate flag set, score each object against the original instruction by instruction (the same score native_instructions_compare gives), and keep the best. command is the compiler's program and arguments with {flags} (each flag as its own argument; put after the program when left out), {source} and {output} placeholders (path_style wsl writes those paths /mnt/d/… for a compiler run through wsl). candidates are flag sets; left out, they come from the original's tells (its compiler's optimisation levels, the frame pointer each way). Each compile has compile_seconds and all of them total_seconds; at most max_candidates (16) are tried. A compiler that is missing, fails or runs out of time is reported in words with its output, never scored. known_compilers, a folder of learned compilers, needs neither functions nor a source: the original's own functions are decompiled without AI and compiled with each compiler and flags they are most like, and the best, its ties and the confidence are given. The result lists every candidate's command line and score, the best, and the other flag sets that give the same instructions. save writes the chosen command line and every score into app/accuracy/toolchain.json (while a build is running). Runs the compiler you name; reads the original's code (Deep mode).",
         "Find which compiler flags reproduce the original's instructions, by compiling and scoring each candidate.",
         Toolset::Native,
         Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -63,9 +64,21 @@ pub struct Params {
     #[serde(default)]
     pub original_raw: Option<RawLoad>,
     /// The functions compared: the original's (an address or a name), and the build's name when it differs.
+    #[serde(default)]
     pub functions: Vec<TrialFunction>,
     /// The source file that defines them (absolute, or in the project folder).
+    #[serde(default)]
     pub source: String,
+    /// Instead of functions and a source: a folder of learned compilers (absolute; its styles,
+    /// manifest and settings.json). The original's own code is decompiled without AI and compiled
+    /// with those it's most like, for total_seconds at most.
+    #[serde(default)]
+    pub known_compilers: Option<String>,
+    /// With known_compilers: when the program was made, if that's known better than the file says
+    /// it (`1998`, `1998-06` or `1998-06-17`). Compilers that came out later are ruled out. Left
+    /// out, the linker's date in the file is used, or else the file's own times.
+    #[serde(default)]
+    pub made: Option<String>,
     /// The compiler's program and arguments, with {flags}, {source} and {output}. Left out: the
     /// compiler set up for the build (toolchain.json, or the program native_compiler_probe saved),
     /// with its usual compile arguments.
@@ -248,8 +261,49 @@ fn set_up_command(ctx: &Ctx<'_>, module: Option<&str>, env: &mut BTreeMap<String
     Ok(std::iter::once(program).chain(prog.compile.iter().cloned()).collect())
 }
 
+/// Try the compilers of a folder on what the decompiler makes of the original's own code.
+fn trial_of_known(ctx: &mut Ctx<'_>, p: &Params, params: Value, folder: &str) -> Result<ToolOutput, ToolError> {
+    if p.total_seconds == 0 || p.total_seconds > MAX_TOTAL {
+        return Err(ToolError::invalid(format!("total_seconds can be 1 to {MAX_TOTAL}")));
+    }
+    let orig = super::static_input::load_path(&p.original, MAX_FILE)?;
+    ctx.report(None, "Trying the compilers the code is most like".to_string());
+    let cancel = ctx.cancel.clone();
+    let when = When { stated: p.made.clone(), ..When::of(Path::new(&p.original)) };
+    let r = super::known_compilers::look(&orig.bytes, folder, &when, Some(p.total_seconds), &move || cancel.is_cancelled())?;
+    ctx.cancel.check()?;
+    let summary = match r.tried.first() {
+        Some(b) => format!(
+            "Most likely {} {} (confidence {:.0}%): {} of the {} functions tried came back exactly, and {} other choices did as well.",
+            b.compiler,
+            b.flags.join(" "),
+            100.0 * r.confidence,
+            b.exact,
+            b.functions,
+            r.ties.saturating_sub(1)
+        ),
+        None if !r.packed.is_empty() => format!("Nothing was tried: the program looks packed ({}).", r.packed.join("; ")),
+        None => "Nothing was tried: no compiler in the folder is known to write this processor's code and can be started.".into(),
+    };
+    let limit = Limitation::new(
+        "tried_by_decompiling",
+        "Each compiler is judged by what it makes of source this tool wrote for the original's code without AI. Where little comes back exactly, the confidence is low and a neighbouring version may be the right one; ties lists how many did equally well.",
+    );
+    let ev = super::native_formats::builder(ctx, TRIAL_TOOL, orig.subject, params)
+        .result(json!(r))
+        .summary(summary)
+        .confidence(Confidence::Inferred)
+        .limitations(vec![limit])
+        .coverage(Coverage::complete(1))
+        .build()?;
+    Ok(ToolOutput::evidence(ev))
+}
+
 fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let mut p: Params = parse_params(params.clone())?;
+    if let Some(folder) = p.known_compilers.clone() {
+        return trial_of_known(ctx, &p, params, &folder);
+    }
     if p.functions.is_empty() || p.functions.len() > MAX_FUNCTIONS {
         return Err(ToolError::invalid(format!("give between 1 and {MAX_FUNCTIONS} functions")));
     }
