@@ -192,6 +192,9 @@ impl Any {
         }
         shape_up(&mut source, &[]);
         let whole = self.laid.processor.starts_with("mips");
+        if habits.plain && self.front.abi.flags {
+            returned(&mut source);
+        }
         if habits.plain && (whole || self.front.abi.flags) && !self.front.abi.homes {
             kept_arguments(&mut source);
         }
@@ -683,6 +686,41 @@ fn never_set(s: &Source) -> bool {
         _ => {}
     });
     read.iter().any(|(v, n)| *n > 0 && s.vars[*v].role == Role::Local && !set.contains(v))
+}
+
+/// What's in a register on every way to the end was given back there: a variable would have a place
+/// on the stack in code that nothing optimised.
+fn returned(s: &mut Source) {
+    fn ends(b: &[Stmt], v: Var) -> bool {
+        match b.last() {
+            Some(Stmt::Set(x, _)) => *x == v,
+            Some(Stmt::If(_, yes, no)) => ends(yes, v) && ends(no, v),
+            Some(Stmt::Return(_)) => true,
+            _ => false,
+        }
+    }
+    fn give(b: &mut Vec<Stmt>) {
+        match b.last_mut() {
+            Some(Stmt::If(_, yes, no)) => {
+                give(yes);
+                give(no);
+            }
+            Some(Stmt::Set(_, e)) => {
+                let e = e.clone();
+                b.pop();
+                b.push(Stmt::Return(Some(e)));
+            }
+            _ => {}
+        }
+    }
+    let [.., x @ Stmt::If(..), Stmt::Return(Some(Expr::Var(v)))] = &s.body[..] else { return };
+    let v = *v;
+    let mut reads = 0;
+    tree::each_expr(&s.body, &mut |e| reads += usize::from(matches!(e, Expr::Var(x) | Expr::Local(x, _) if *x == v)));
+    if s.vars[v].role == Role::Local && reads == 1 && ends(std::slice::from_ref(x), v) {
+        s.body.pop();
+        give(&mut s.body);
+    }
 }
 
 /// Where a convention has no places for arguments on the stack, one that nothing optimised keeps
