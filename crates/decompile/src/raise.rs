@@ -1943,7 +1943,22 @@ impl<'a> Raise<'a> {
                     let x = if s == IntSign::Unsigned { self.unsigned(x) } else { self.signed(x) };
                     if n.size <= 4 { x } else { Expr::cast(Ty::Int(n.size, s == IntSign::Signed), x) }
                 }
-                IntOp::Carry(_) => Expr::bin(Bin::Lt, self.unsigned(Expr::bin(Bin::Add, a(), b())), self.unsigned(a())),
+                IntOp::Carry(_) => {
+                    let mut sum = Expr::bin(Bin::Add, a(), b());
+                    let size = self.node(n.ins[0]).size;
+                    if self.p.wide && size < 4 {
+                        sum = Expr::cast(Ty::Int(size, false), sum);
+                    }
+                    Expr::bin(Bin::Lt, self.unsigned(sum), self.unsigned(a()))
+                }
+                // Left by itself, whether a difference is too much is that its sign is the wrong one.
+                IntOp::Borrow if self.p.wide => {
+                    // Without a sign, as a compiler takes a difference with one never to go over.
+                    let size = self.node(n.ins[0]).size;
+                    let gap = Expr::bin(Bin::Sub, self.unsigned(a()), self.unsigned(b()));
+                    let less = Expr::bin(Bin::Lt, Expr::cast(Ty::Int(size, true), gap), Expr::num(0));
+                    Expr::bin(Bin::Ne, two(Bin::Lt), less)
+                }
                 IntOp::Borrow => two(Bin::Lt),
                 // With `or` around it, it moves bits and isn't a multiplication.
                 IntOp::ShiftLeft if self.p.object && self.doubled(n) => two(Bin::Shl),
