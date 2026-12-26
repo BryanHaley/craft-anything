@@ -2539,7 +2539,7 @@ impl<'a> Raise<'a> {
                     both.extend(new);
                     continue;
                 }
-                let sets = one_at_a_time(sets);
+                let sets = one_at_a_time(sets, self.s.code.is_empty().then_some(&mut self.vars));
                 ways.push((*t, sets));
             }
             // What every way sets to the same is set before they part.
@@ -2582,7 +2582,8 @@ impl<'a> Raise<'a> {
                 let stmts: Vec<Stmt> = sets.into_iter().map(|(v, e)| Stmt::Set(v, e)).collect();
                 if busy { edges.entry((b, *t)).or_default().extend(stmts) } else { body.extend(stmts) }
             }
-            body.extend(one_at_a_time(both).into_iter().map(|(v, e)| Stmt::Set(v, e)));
+            let both = one_at_a_time(both, self.s.code.is_empty().then_some(&mut self.vars));
+            body.extend(both.into_iter().map(|(v, e)| Stmt::Set(v, e)));
             let end = match &block.end {
                 End::To(t) => Out::To(*t),
                 End::If { cond, yes, no } => Out::If(self.value(*cond), *yes, *no),
@@ -2791,16 +2792,29 @@ impl Life {
 }
 
 /// Put sets that happen together into an order in which none spoils another.
-fn one_at_a_time(mut sets: Vec<(Var, Expr)>) -> Vec<(Var, Expr)> {
+/// With `vars`, one value of several that go round is kept in a variable of its own.
+fn one_at_a_time(mut sets: Vec<(Var, Expr)>, mut vars: Option<&mut Vec<Slot>>) -> Vec<(Var, Expr)> {
     let mut out = Vec::new();
+    let uses = |v: Var, e: &Expr| {
+        let mut found = false;
+        e.each(&mut |x| found |= *x == Expr::Var(v));
+        found
+    };
     while !sets.is_empty() {
-        let uses = |v: Var, e: &Expr| {
-            let mut found = false;
-            e.each(&mut |x| found |= *x == Expr::Var(v));
-            found
-        };
-        let k = (0..sets.len()).find(|k| sets.iter().enumerate().all(|(j, (_, e))| j == *k || !uses(sets[*k].0, e))).unwrap_or(0);
-        out.push(sets.remove(k));
+        let free = (0..sets.len()).find(|k| sets.iter().enumerate().all(|(j, (_, e))| j == *k || !uses(sets[*k].0, e)));
+        if let (None, Some(vars)) = (free, vars.as_deref_mut()) {
+            let (old, kept) = (sets[0].0, vars.len());
+            vars.push(Slot { role: Role::Local, ty: vars[old].ty });
+            out.push((kept, Expr::Var(old)));
+            for (_, e) in sets.iter_mut().skip(1) {
+                e.each_mut(&mut |x| {
+                    if *x == Expr::Var(old) {
+                        *x = Expr::Var(kept);
+                    }
+                });
+            }
+        }
+        out.push(sets.remove(free.unwrap_or(0)));
     }
     out
 }

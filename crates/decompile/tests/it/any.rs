@@ -328,6 +328,23 @@ fn a_sum_of_fractions_is_one() {
     assert!(s.contains("double sub_00401000(double a1, double a2)") && s.contains("return a1 + a2;"), "{s}");
 }
 
+/// One whose bits are taken apart is still given as a fraction.
+#[test]
+fn a_fraction_taken_apart_is_one() {
+    // movq rdx, xmm0; shr rdx, 32; movq rax, xmm0; add eax, edx; ret
+    let s = source("x64", false, &[0x66, 0x48, 0x0f, 0x7e, 0xc2, 0x48, 0xc1, 0xea, 0x20, 0x66, 0x48, 0x0f, 0x7e, 0xc0, 0x01, 0xd0, 0xc3]);
+    assert!(s.contains("(double a1)") && s.contains("&a1"), "{s}");
+}
+
+/// Two values that change places need one more.
+#[test]
+fn values_that_change_places_keep_one() {
+    // 1: lea eax, [rdi+rsi*2]; xchg edi, esi; sub edx, 1; jne 1; ret
+    let s = source("x64", false, &[0x8d, 0x04, 0x77, 0x87, 0xf7, 0x83, 0xea, 0x01, 0x75, 0xf6, 0xc3]);
+    let sets = ["a1 = a2;", "a2 = a1;"].map(|x| s.lines().any(|l| l.trim() == x));
+    assert_eq!(sets.iter().filter(|x| **x).count(), 1, "{s}");
+}
+
 /// A multiplication and a shift that divide are a division, and what's left of one is that.
 #[test]
 fn divisions_by_a_constant_are_found() {
