@@ -221,6 +221,8 @@ pub enum Expr {
     After(Ty, Box<Expr>, i64),
     /// What's in memory there gets a value, which is this one's too: `a = b = 0`.
     Put(Ty, Box<Expr>, Box<Expr>),
+    /// A variable gets a value, which is this one's too: `(c = f()) != 0`.
+    Let(Var, Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -259,8 +261,8 @@ pub enum Stmt {
     Store(Ty, Expr, Expr, u32),
     /// So many bytes copied whole, as a structure is.
     CopyAll(u32, Expr, Expr),
-    /// The same for one that can start at any address.
-    CopyBytes(u32, Expr, Expr),
+    /// The same for one of bytes, or of numbers of eight bytes: how many bytes it's in steps of.
+    CopySteps(u32, u32, Expr, Expr),
     Do(Expr),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     Loop(Loop, Expr, Vec<Stmt>),
@@ -340,6 +342,8 @@ pub struct Source {
     pub far: BTreeSet<Var>,
     /// Stores, by address, of something worked out from what an instruction before had loaded there.
     pub anew: BTreeSet<u32>,
+    /// Each variable is in a register or on the stack, and never in both.
+    pub steady: bool,
     /// Stores of a number that was in a register, and which.
     pub kept: BTreeMap<u32, u32>,
     pub gives: Option<Ty>,
@@ -387,7 +391,7 @@ impl Expr {
             Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) | Self::After(t, ..) | Self::Put(t, ..) => *t,
             Self::Real(_, n) => Ty::Float(*n),
             Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Outer | Self::Local(..) | Self::Made(..) => INT,
-            Self::Var(v) | Self::Stepped(v, _) => vars.get(*v).map_or(INT, |s| s.ty),
+            Self::Var(v) | Self::Stepped(v, _) | Self::Let(v, _) => vars.get(*v).map_or(INT, |s| s.ty),
             Self::Un(Un::No, _) => Ty::Bool,
             Self::Un(_, a) => promoted(a.ty(vars)),
             Self::Bin(o, ..) if o.compares() || matches!(o, Bin::Both | Bin::Either) => Ty::Bool,
@@ -425,7 +429,7 @@ impl Expr {
 
     pub fn parts(&self) -> Vec<&Self> {
         match self {
-            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::After(_, a, _) => vec![a],
+            Self::Un(_, a) | Self::Let(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::After(_, a, _) => vec![a],
             Self::Bin(_, a, b) | Self::Put(_, a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
             Self::Call(c) | Self::Made(_, c) => match &c.who {
@@ -438,7 +442,7 @@ impl Expr {
 
     pub fn parts_mut(&mut self) -> Vec<&mut Self> {
         match self {
-            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::After(_, a, _) => vec![a],
+            Self::Un(_, a) | Self::Let(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::After(_, a, _) => vec![a],
             Self::Bin(_, a, b) | Self::Put(_, a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
             Self::Call(c) | Self::Made(_, c) => match &mut c.who {
@@ -500,7 +504,7 @@ impl Stmt {
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
-            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopyBytes(_, a, b) => vec![a, b],
+            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopySteps(_, _, a, b) => vec![a, b],
             Self::Return(e) => e.iter().collect(),
             _ => Vec::new(),
         }
@@ -509,7 +513,7 @@ impl Stmt {
     pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
         match self {
             Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
-            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopyBytes(_, a, b) => vec![a, b],
+            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopySteps(_, _, a, b) => vec![a, b],
             Self::Return(e) => e.iter_mut().collect(),
             _ => Vec::new(),
         }

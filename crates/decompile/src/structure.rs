@@ -8,6 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 struct Shaper<'a> {
     p: &'a Program,
+    /// See [`Raised::together`].
+    together: bool,
+    /// See [`Raised::shares`].
+    shares: bool,
+    /// See [`Raised::plain`].
+    plain: bool,
+    /// See [`Raised::elses`].
+    elses: HashMap<usize, u32>,
     b: Vec<Piece>,
     edges: HashMap<(usize, usize), Vec<Stmt>>,
     /// The block every way on from a block comes back together at.
@@ -19,6 +27,7 @@ struct Shaper<'a> {
     budget: u32,
     /// See [`Raised::still`].
     still: bool,
+    hops: BTreeSet<u32>,
     outward: bool,
     short: bool,
 }
@@ -39,6 +48,8 @@ struct Around {
     next: Option<usize>,
     out: Option<usize>,
     header: Option<usize>,
+    /// A `return` that's written each time it's reached.
+    short: Option<usize>,
     /// Places further out, only reached by a jump.
     far: Vec<usize>,
 }
@@ -57,17 +68,21 @@ impl Around {
         far.extend(self.next);
         far.extend(self.out);
         far.retain(|f| Some(*f) != next && Some(*f) != out);
-        Self { stops: Vec::new(), next, out, header, far }
+        Self { stops: Vec::new(), next, out, header, short: self.short, far }
     }
 
     fn leaves(&self, t: usize) -> bool {
-        self.out == Some(t) || self.next == Some(t)
+        self.short == Some(t) || self.out == Some(t) || self.next == Some(t)
     }
 }
 
 pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
     let mut s = Shaper {
         p,
+        together: r.together,
+        shares: r.shares,
+        plain: r.plain,
+        elses: r.elses.clone(),
         b: r.blocks.clone(),
         edges: r.edges.clone(),
         joins: Vec::new(),
@@ -77,11 +92,12 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         wanted: BTreeSet::new(),
         budget: 4000,
         still: r.still,
+        hops: r.hops.clone(),
         outward: r.outward,
         short: r.short,
     };
     if r.picks {
-        crate::picks::find(&mut s.b, &mut s.edges, &r.early, p.image.short);
+        crate::picks::find(&mut s.b, &mut s.edges, &r.early, p.image.short, r.asked.as_ref());
     }
     s.join_conditions();
     s.dominators = dominators(&s.b);
@@ -94,6 +110,12 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         let next = (0..s.b.len()).find(|k| s.wanted.contains(&s.b[*k].start) && !s.done.contains(k));
         let Some(k) = next else { break };
         s.walk(Some(k), &Around::default(), &mut out);
+    }
+    if p.image.short {
+        mark_tests(&mut out);
+    }
+    if !s.hops.is_empty() {
+        asides(&mut out, &s.hops);
     }
     tidy(&mut out);
     out
@@ -347,6 +369,18 @@ impl Shaper<'_> {
                     out.push(Stmt::Return(e.clone()));
                     return None;
                 }
+                // The same ending again, which the compiler makes one of; or nothing on the way there.
+                let same = if self.shares { 3 } else { 0 };
+                if self.together
+                    && self.b[b].body.len() <= same
+                    && let Out::To(t) = self.b[b].out
+                    && (around.stops.contains(&t) || around.leaves(t))
+                    && !self.edges.contains_key(&(b, t))
+                {
+                    out.extend(self.b[b].body.iter().cloned());
+                    at = Some(t);
+                    continue;
+                }
                 self.wanted.insert(self.b[b].start);
                 out.push(Stmt::Goto(self.b[b].start));
                 return None;
@@ -384,6 +418,14 @@ impl Shaper<'_> {
         }
     }
 
+    /// A `return` that may well have been written more than once.
+    fn cheap(&self, j: usize) -> bool {
+        let Out::Return(e) = &self.b[j].out else { return false };
+        let mut calls = false;
+        e.iter().for_each(|e| e.each(&mut |x| calls |= matches!(x, Expr::Call(_))));
+        !calls && self.b[j].body.len() <= 2
+    }
+
     fn edge(&self, a: usize, b: usize) -> Vec<Stmt> {
         self.edges.get(&(a, b)).cloned().unwrap_or_default()
     }
@@ -400,13 +442,42 @@ impl Shaper<'_> {
             return self.a_switch(b, &v, &to, Some((c, yes)), around, out);
         }
         let (mut first, mut second) = (self.edge(b, no), self.edge(b, yes));
-        if around.leaves(yes) && !around.leaves(no) {
+        // `continue` or `break` by itself is a jump of its own.
+        if self.plain
+            && first.is_empty()
+            && second.is_empty()
+            && self.b[no].body.is_empty()
+            && self.b[no].preds == [b]
+            && matches!(self.b[no].out, Out::To(t) if around.leaves(t) && t != yes && !self.edges.contains_key(&(no, t)))
+        {
+            self.walk(Some(no), around, &mut first);
+            out.push(Stmt::If(c.opposite(), first, Vec::new()));
+            return Some(yes);
+        }
+        // A `return` in the middle of what's only reached when it isn't taken was written there.
+        let short = |j: usize| self.cheap(j) && self.b[j].preds.len() > 1;
+        let straight =
+            matches!(self.b[no].out, Out::To(t) if t == yes) || matches!((&self.b[no].out, &self.b[yes].out), (Out::Return(x), Out::Return(y)) if x == y);
+        let more =
+            |k: usize| !(matches!(self.b[k].out, Out::Return(_)) && self.b[k].body.is_empty()) && self.b[k].start > self.b[yes].start && self.dominates(no, k);
+        if self.together && short(yes) && !straight && !around.leaves(no) && !around.stops.contains(&no) && (yes + 1..self.b.len()).any(more) {
+            second.extend(self.b[yes].body.iter().cloned());
+            if let Out::Return(e) = &self.b[yes].out {
+                second.push(Stmt::Return(e.clone()));
+            }
+            out.push(Stmt::If(c, second, Vec::new()));
+            out.extend(first);
+            return Some(no);
+        }
+        // One that also ends this list is reached by saying nothing, which is no way out.
+        let leaves = |t: usize| around.leaves(t) && !around.stops.contains(&t);
+        if leaves(yes) && !leaves(no) {
             self.walk(Some(yes), around, &mut second);
             out.push(Stmt::If(c, second, Vec::new()));
             out.extend(first);
             return Some(no);
         }
-        if around.leaves(no) {
+        if leaves(no) {
             self.walk(Some(no), around, &mut first);
             out.push(Stmt::If(c.opposite(), first, Vec::new()));
             out.extend(second);
@@ -420,7 +491,26 @@ impl Shaper<'_> {
         }
         let inside = around.header.and_then(|h| self.loops.get(&h)).cloned();
         let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j)));
-        let end = self.walk(Some(no), &around.until(join.into_iter().chain([yes])), &mut first);
+        // Where one way goes on with the other's code from inside too, the rest of it `return`s.
+        let short = |j: &usize| self.cheap(*j) && self.b[*j].preds.len() > 1;
+        let shared =
+            self.together && join.as_ref().is_some_and(short) && join != Some(yes) && self.b[yes].preds.iter().any(|p| *p != b && self.dominates(no, *p));
+        let mut inner = around.until(join.filter(|j| !shared && around.short != Some(*j)).into_iter().chain([yes]));
+        if shared {
+            inner.short = join;
+            // It's written here, not left to whoever stops at it.
+            inner.stops.retain(|s| Some(*s) != join);
+        }
+        let end = self.walk(Some(no), &inner, &mut first);
+        // What comes after a way that returns was its `else`: the jump past that is still there.
+        if end.is_none() && ends(&first) && !self.elses.is_empty() {
+            let past = (no..yes).rev().find_map(|k| self.elses.get(&k)).and_then(|a| (0..self.b.len()).find(|k| self.b[*k].start == *a));
+            if let Some(past) = past.filter(|p| *p > yes || matches!(self.b[*p].out, Out::Return(_))) {
+                let on = self.walk(Some(yes), &around.until([past]), &mut second);
+                out.push(Stmt::If(c.opposite(), first, second));
+                return on;
+            }
+        }
         if end.is_none() || end == Some(yes) {
             if first.is_empty() && second.is_empty() {
                 out.push(Stmt::Do(c));
@@ -575,10 +665,54 @@ impl Shaper<'_> {
             }
         }
         let default = bound.map(|b| b.1);
-        if let Some(d) = default {
-            cases.remove(&d);
+        let mut edges = Vec::new();
+        if let Some(d) = default
+            && let Some(own) = cases.remove(&d)
+        {
+            // The first and the last number of a table are cases. One that goes where the rest does
+            // left the function: compilers for DOS drop those that only leave the choice.
+            let ends = self.p.image.short && self.b[d].body.is_empty() && matches!(self.b[d].out, Out::Return(None));
+            edges = own.into_iter().filter(|n| ends && (*n == base || *n == base + count - 1)).collect();
         }
-        self.cases(b, value, cases, default, around, out)
+        let join = self.cases(b, value, cases, default, around, out);
+        if !edges.is_empty()
+            && let Some(Stmt::Switch(_, list)) = out.last_mut()
+        {
+            list.insert(0, Case { values: edges, default: false, body: vec![Stmt::Return(None)] });
+        }
+        join
+    }
+
+    /// Where a `switch`'s cases go on together, when some of them `return` and so nothing comes
+    /// after all of them but the function's end.
+    fn common(&self, b: usize, cases: &BTreeMap<usize, Vec<i64>>, default: Option<usize>, join: Option<usize>) -> Option<usize> {
+        if !self.together || join.is_some_and(|j| !matches!(self.b[j].out, Out::Return(_)) || self.b[j].body.len() > 2) {
+            return None;
+        }
+        let ways = |c: &usize| {
+            let p = &self.b[*c].preds;
+            // The case in front of `default:` only goes on into it.
+            let before = if default == Some(*c) { cases.keys().filter(|t| *t < c).max() } else { None };
+            if default == Some(*c) && !cases.keys().any(|t| Some(t) != before && t != c && p.iter().any(|p| self.dominates(*t, *p))) {
+                return 0;
+            }
+            cases.keys().chain(&default).filter(|t| *t != c && p.iter().any(|p| self.dominates(**t, *p))).count()
+                + usize::from(p.contains(&b) || default == Some(*c))
+        };
+        (b + 1..self.b.len())
+            .filter(|c| {
+                Some(*c) != join
+                    && !cases.contains_key(c)
+                    && self.dominates(b, *c)
+                    && !cases.keys().chain(&default).any(|t| t != c && self.dominates(*t, *c))
+                    && !self.done.contains(c)
+                    && !self.loops.contains_key(c)
+            })
+            .map(|c| (ways(&c), c))
+            // Where endings are shared, one only a few of them have was each one's own.
+            .filter(|(n, _)| *n > 1 && (!self.shares || 2 * n >= cases.len()))
+            .max_by_key(|(n, c)| (*n, std::cmp::Reverse(*c)))
+            .map(|(_, c)| c)
     }
 
     /// Write a `switch` whose cases go to these blocks.
@@ -593,6 +727,7 @@ impl Shaper<'_> {
     ) -> Option<usize> {
         let inside = around.header.and_then(|h| self.loops.get(&h));
         let join = self.joins[b].filter(|j| inside.is_none_or(|l| l.blocks.contains(j) || Some(*j) == l.follow));
+        let join = self.common(b, &cases, default, join).or(join);
         let mut order: Vec<usize> = cases.keys().copied().collect();
         if let Some(d) = default.filter(|d| Some(*d) != join) {
             order.push(d);
@@ -606,9 +741,31 @@ impl Shaper<'_> {
             self.walk(Some(*t), &inner.until(next), &mut body);
             list.push(Case { values: cases.get(t).cloned().unwrap_or_default(), default: default == Some(*t), body });
         }
+        // The same code at two places was one case's: the compiler tests for its numbers apart.
+        let mut k = 0;
+        while self.together && k < list.len() {
+            let (own, plain) = (&list[k].body, matches!(list[k].body.last(), Some(Stmt::Break | Stmt::Return(_))));
+            // Nothing else goes there.
+            let alone = |s: &Stmt| !matches!(s, Stmt::Label(l) if self.b.iter().any(|x| x.start == *l && x.preds.len() > 1));
+            let first = if plain && own.iter().all(alone) { list[..k].iter().position(|c| written(&c.body) == written(own)) } else { None };
+            match first {
+                Some(j) => {
+                    let gone = list.remove(k);
+                    list[j].values.extend(gone.values);
+                    list[j].values.sort_unstable();
+                    list[j].default |= gone.default;
+                }
+                None => k += 1,
+            }
+        }
         out.push(Stmt::Switch(value, list));
         join
     }
+}
+
+/// Statements without the marks where blocks start.
+fn written(b: &[Stmt]) -> Vec<&Stmt> {
+    b.iter().filter(|s| !matches!(s, Stmt::Label(_))).collect()
 }
 
 /// `x - base`, or a byte table's entry for it.
@@ -657,6 +814,45 @@ pub fn ends(b: &[Stmt]) -> bool {
     }
 }
 
+/// Marks the way out of a loop's test that puts something in a variable first: [`crate::short::tidy`]
+/// writes it in the test, once nothing else has to know of that.
+pub const TEST: u32 = u32::MAX;
+
+/// Mark loops whose test, after its body, first puts something in a variable: `while ((c = f()) != 0)`.
+fn mark_tests(out: &mut Vec<Stmt>) {
+    let label = |b: &[Stmt]| b.iter().find_map(|x| if let Stmt::Label(l) = x { Some(*l) } else { None });
+    each_body_mut(out, &mut |b| {
+        for s in b {
+            let Stmt::Loop(Loop::While | Loop::Forever, _, inner) = s else { continue };
+            let at: Vec<usize> = (0..inner.len()).filter(|k| !matches!(inner[*k], Stmt::Label(_))).take(2).collect();
+            let [set, test] = at[..] else { continue };
+            let after = matches!((label(&inner[..set]), label(&inner[test + 1..])), (Some(own), Some(body)) if body < own);
+            if after
+                && matches!(inner[set], Stmt::Set(..))
+                && let Stmt::If(_, yes, no) = &mut inner[test]
+                && no.is_empty()
+                && matches!(written(yes)[..], [Stmt::Break])
+            {
+                yes.push(Stmt::Label(TEST));
+            }
+        }
+    });
+}
+
+/// A call on a condition whose way on jumps to what comes next anyway is an expression.
+fn asides(out: &mut Vec<Stmt>, hops: &BTreeSet<u32>) {
+    each_body_mut(out, &mut |b| {
+        for s in b {
+            let Stmt::If(c, yes, no) = s else { continue };
+            let last = yes.iter().rev().find_map(|x| if let Stmt::Label(l) = x { Some(*l) } else { None });
+            let alone = written(yes);
+            if let (true, Some(true), [Stmt::Do(e @ Expr::Call(_))]) = (no.is_empty(), last.map(|l| hops.contains(&l)), &alone[..]) {
+                *s = Stmt::Do(Expr::Choose(Box::new(c.clone()), Box::new((*e).clone()), Box::new(Expr::num(0))));
+            }
+        }
+    });
+}
+
 /// Take out labels nothing jumps to and a bare `return` at the end.
 pub fn tidy(out: &mut Vec<Stmt>) {
     let mut used = BTreeSet::new();
@@ -665,7 +861,7 @@ pub fn tidy(out: &mut Vec<Stmt>) {
             used.insert(*l);
         }
     });
-    each_body_mut(out, &mut |b| b.retain(|s| !matches!(s, Stmt::Label(l) if !used.contains(l))));
+    each_body_mut(out, &mut |b| b.retain(|s| !matches!(s, Stmt::Label(l) if *l != TEST && !used.contains(l))));
     if matches!(out.last(), Some(Stmt::Return(None))) {
         out.pop();
     }

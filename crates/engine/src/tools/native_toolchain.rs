@@ -11,6 +11,7 @@ use super::program_facts_tools::matching_pdb;
 use crate::accuracy::{self, FlagFinding, FlagsRecord, NamedTool, ToolchainRecord, ToolchainTell};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::flag_shape;
+use craft_anything_decompile::report::When;
 use craft_anything_disasm::{Image, Limits, Mode, Program};
 use craft_anything_evidence::{Confidence, Coverage, Limitation, ToolError};
 use craft_anything_formats::{binary, debuginfo, toolchain};
@@ -18,7 +19,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The tool's id.
 pub const TOOLCHAIN_TOOL: &str = "native_toolchain_identify";
@@ -67,6 +68,11 @@ pub struct Params {
     /// like, and which functions look written by hand or protected. None of them is started.
     #[serde(default)]
     pub known_compilers: Option<String>,
+    /// With known_compilers: when the program was made, if that's known better than the file says
+    /// it (`1998`, `1998-06` or `1998-06-17`). Compilers that came out later are ruled out. Left
+    /// out, the linker's date in the file is used, or else the file's own times.
+    #[serde(default)]
+    pub made: Option<String>,
 }
 
 /// A compiler the person says built the original.
@@ -628,7 +634,9 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     if let Some(folder) = p.known_compilers.as_ref().filter(|_| raw.is_none()) {
         ctx.report(None, "Comparing the code with compilers it could be from".to_string());
         let cancel = ctx.cancel.clone();
-        let looked = super::known_compilers::look(&data, folder, None, &move || cancel.is_cancelled())?;
+        let on_disk = p.path.as_deref().map(PathBuf::from).or_else(|| ctx.session.active().ok().map(|t| t.target.path.clone()));
+        let when = When { stated: p.made.clone(), ..on_disk.map(|f| When::of(&f)).unwrap_or_default() };
+        let looked = super::known_compilers::look(&data, folder, &when, None, &move || cancel.is_cancelled())?;
         ctx.cancel.check()?;
         limits.push(Limitation::new(
             "likeness_is_not_proof",

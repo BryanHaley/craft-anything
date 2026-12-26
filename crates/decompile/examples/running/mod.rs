@@ -215,7 +215,11 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     let mut seed = trial.wrapping_mul(77) + 5;
     let mut argument = |k: u64| {
         let r = next(&mut seed);
-        if k == 0 || !(r + trial).is_multiple_of(3) { memory_at + memory_size / 4 + memory_size / 128 * k } else { r % (4 << (3 * trial.min(4))) }
+        if k == 0 || !(r + trial).is_multiple_of(3) {
+            memory_at + memory_size / 4 + memory_size / 128 * k
+        } else {
+            r % (4 << (if one { trial } else { 3 * trial.min(4) }))
+        }
     };
     let sp = stack + stack_size - stack_size / 64;
     let number = |v: u64| {
@@ -254,7 +258,7 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     // Where numbers and text that never change are kept, in both objects.
     let own = sections
         .iter()
-        .filter(|s| !s.writable && !s.code && s.name != "outside")
+        .filter(|s| (!s.writable || one) && !s.code && s.name != "outside")
         .map(|s| (u64::from(s.va) & bits, (u64::from(s.va) & bits) + u64::from(s.size)));
     let theirs =
         made.iter().filter(|s| u64::from(s.0) & bits != page(u64::from(start))).map(|s| (u64::from(s.0) & bits, (u64::from(s.0) & bits) + s.1.len() as u64));

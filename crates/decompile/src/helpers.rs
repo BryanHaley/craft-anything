@@ -44,19 +44,20 @@ pub fn helper(name: &str) -> Option<Does> {
         return does(OpCode::Float(op), pair, n);
     }
     if let Some((relation, takes)) = ["sf2", "df2"].iter().zip([&[4, 4], &[8, 8]]).find_map(|(e, t)| Some((name.strip_suffix(e)?, t))) {
-        let (op, turned) = match relation {
-            "eq" => (FloatOp::Equal, false),
-            "ne" => (FloatOp::NotEqual, false),
-            "lt" => (FloatOp::LessThan, false),
-            "le" => (FloatOp::LessThanOrEqual, false),
-            "gt" => (FloatOp::LessThan, true),
-            "ge" => (FloatOp::LessThanOrEqual, true),
-            _ => ("neg" == relation).then_some((FloatOp::Negate, false))?,
+        // Names of conversions end in one too.
+        let known = match relation {
+            "eq" => Some((FloatOp::Equal, false)),
+            "ne" => Some((FloatOp::NotEqual, false)),
+            "lt" => Some((FloatOp::LessThan, false)),
+            "le" => Some((FloatOp::LessThanOrEqual, false)),
+            "gt" => Some((FloatOp::LessThan, true)),
+            "ge" => Some((FloatOp::LessThanOrEqual, true)),
+            "neg" => return does(OpCode::Float(FloatOp::Negate), &takes[..1], takes[0]),
+            _ => None,
         };
-        if op == FloatOp::Negate {
-            return does(OpCode::Float(op), &takes[..1], takes[0]);
+        if let Some((op, turned)) = known {
+            return does(OpCode::Float(op), takes, 4).map(|d| Does { order: true, turned, ..d });
         }
-        return does(OpCode::Float(op), takes, 4).map(|d| Does { order: true, turned, ..d });
     }
     match name {
         "floatsisf" => does(OpCode::Float(IntToFloat), &[4], 4),

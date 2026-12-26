@@ -11,8 +11,8 @@ mod places;
 mod settle;
 mod whole;
 
-pub use blocks::thread;
-pub use places::stores;
+pub use blocks::{asked, hops, thread};
+pub use places::{choices, stores};
 pub use settle::{beyond, settle, tidy, upward};
 pub use whole::{gives_two, half, whole};
 
@@ -32,6 +32,8 @@ const CS: u64 = 1;
 const SS: u64 = 2;
 const DS: u64 = 3;
 
+/// SI and DI.
+pub const VARIABLES: [u32; 2] = [0x18, 0x1c];
 /// The registers that hold the segment near data is in, which a function leaves alone.
 pub const NEAR: [(u32, u32); 2] = [((NEW + 4 * SS) as u32, 4), ((NEW + 4 * DS) as u32, 4)];
 /// The one that far data is reached through.

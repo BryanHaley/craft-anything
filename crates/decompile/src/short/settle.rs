@@ -113,7 +113,9 @@ pub fn settle(s: &mut Source, fac: Option<u32>) {
     });
     // Where a loop's variables are one with their places, it shows what it goes over.
     borrowed(s);
-    homes(s);
+    if !s.steady {
+        homes(s);
+    }
 }
 
 /// `x = p->n; p->n = p->n - 1; if (x)` is `if (p->n--)`.
@@ -123,14 +125,13 @@ fn afterwards(s: &mut Source) {
         let mut k = 0;
         while k + 2 < b.len() {
             if let Some((x, new)) = after(&whole, b, k) {
-                if let Some(z) = b.get_mut(k + 2) {
-                    tree::each_expr_mut(std::slice::from_mut(z), &mut |e| {
-                        if *e == Expr::Var(x) {
-                            *e = new.clone();
-                        }
-                    });
-                }
-                b.drain(k..k + 2);
+                let mut next = vec![b[k + 2].clone()];
+                tree::each_expr_mut(&mut next, &mut |e| {
+                    if *e == Expr::Var(x) {
+                        *e = new.clone();
+                    }
+                });
+                b.splice(k..=k + 2, next);
             } else {
                 k += 1;
             }
@@ -332,6 +333,19 @@ fn far(s: &mut Source) {
             }
         }
     });
+    // Its upper word was an argument of its own until now.
+    for v in &known {
+        if let Some(k) = s.params.iter().position(|p| p.1 == Some(*v) && p.0.size() == 4)
+            && matches!(s.params.get(k + 1), Some((_, None)))
+        {
+            s.params.remove(k + 1);
+            for (n, p) in s.params.iter().enumerate().skip(k + 1) {
+                if let Some(v) = p.1 {
+                    s.vars[v].role = Role::Param(n as u32);
+                }
+            }
+        }
+    }
     s.far = known;
 }
 
@@ -471,15 +485,18 @@ fn less_or_more(s: &mut Source) {
 /// What's left to say as these compilers' users did, once everything has its place.
 ///
 /// `alone` as [`crate::language::Habits::alone`].
-pub fn tidy(s: &mut Source, alone: bool) {
+pub fn tidy(s: &mut Source, alone: bool, result: u32) {
     passing(s);
     super::places::chained(s);
     super::places::characters(s);
     afterwards(s);
+    super::places::choices(s, result);
     stepped(s);
     order(s);
     borrowed(s);
-    homes(s);
+    if !s.steady {
+        homes(s);
+    }
     loops(s);
     adopt(s);
     same_all_along(s);
@@ -505,6 +522,7 @@ pub fn tidy(s: &mut Source, alone: bool) {
             *e = Expr::bin(*o, (**y).clone(), Expr::num(n + m));
         }
     });
+    tests(&mut s.body);
 }
 
 /// What a number's sign is in every bit: the upper half of it as two words.
@@ -897,4 +915,50 @@ fn signs(s: &mut Source) {
             *e = Expr::Var(v);
         }
     });
+}
+
+/// Put what a loop's test starts with in the test, for those [`crate::structure::TEST`] marks.
+fn tests(body: &mut Vec<Stmt>) {
+    use crate::structure::TEST;
+    tree::each_body_mut(body, &mut |b| {
+        for s in b {
+            let Stmt::Loop(kind @ (Loop::While | Loop::Forever), c, inner) = s else { continue };
+            let [Stmt::Set(v, e), Stmt::If(t, yes, no), ..] = &inner[..] else { continue };
+            if !no.is_empty() || !matches!(yes[..], [Stmt::Break, Stmt::Label(TEST)]) {
+                continue;
+            }
+            let mut new = t.clone().opposite();
+            if let_first(&mut new, *v, e) {
+                *c = if *kind == Loop::Forever { new } else { Expr::bin(Bin::Both, c.clone(), new) };
+                *kind = Loop::While;
+                inner.drain(..2);
+            }
+        }
+    });
+    tree::each_body_mut(body, &mut |b| b.retain(|s| *s != Stmt::Label(TEST)));
+}
+
+/// Give a variable its value where a condition first looks at it, when that's certain to come first.
+fn let_first(e: &mut Expr, v: Var, value: &Expr) -> bool {
+    let uses = |e: &Expr| {
+        let mut n = 0;
+        e.each(&mut |x| n += usize::from(matches!(x, Expr::Var(w) | Expr::Local(w, _) | Expr::Stepped(w, _) if *w == v)));
+        n
+    };
+    match e {
+        Expr::Var(w) if *w == v => {
+            *e = Expr::Let(v, Box::new(value.clone()));
+            true
+        }
+        Expr::Bin(Bin::Both | Bin::Either, a, _) => let_first(a, v, value),
+        // Nothing says which side of any other comes first.
+        e => {
+            let all = uses(e);
+            let mut parts = e.parts_mut();
+            let mut other = false;
+            parts.iter().filter(|p| uses(p) == 0).for_each(|p| p.each(&mut |x| other |= matches!(x, Expr::Call(_))));
+            let Some(p) = parts.iter_mut().find(|p| uses(p) > 0) else { return false };
+            !other && uses(p) == all && let_first(p, v, value)
+        }
+    }
 }

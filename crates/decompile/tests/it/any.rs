@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::{Habits, Language, PLAIN};
+use craft_anything_decompile::language::{Habits, Language, PLAIN, Places};
 
 const AT: u32 = 0x0040_1000;
 
@@ -119,9 +119,14 @@ fn where_the_code_is_says_nothing() {
 }
 
 fn mips(words: &[u32]) -> String {
+    with(words, Habits::default())
+}
+
+fn with(words: &[u32], habits: Habits) -> String {
     let l = lifter("mips").expect("a processor");
+    let language = Language { habits, ..PLAIN };
     let code = words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
-    let any = Any::new(laid("mips", true, &code), None, PLAIN, &l).expect("a convention");
+    let any = Any::new(laid("mips", true, &code), None, language, &l).expect("a convention");
     any.decompile(&l).remove(0).text.expect("a source")
 }
 
@@ -160,6 +165,33 @@ fn a_jump_that_does_its_targets_first_instruction_goes_there() {
     let s = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x5460_fffd, 0x8c83_0000, RETURN, 0]);
     let plain = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x1460_fffc, 0, RETURN, 0]);
     assert_eq!(s, plain);
+}
+
+/// A loop that counts bytes up to so many times four is one that counts to so many.
+#[test]
+fn a_counter_the_compiler_scaled_counts_by_one() {
+    // blez a1, end; move v0, zero; sll v1, a1, 2; L: addu t6, a0, v0; addiu v0, v0, 4; slt at, v0, v1; bne at, zero, L; sw zero, 0(t6); end: jr ra; nop
+    let s = mips(&[0x18a0_0007, 0x0000_1021, 0x0005_1880, 0x0082_7021, 0x2442_0004, 0x0043_082a, 0x1420_fffc, 0xadc0_0000, RETURN, 0]);
+    assert!(s.contains("< a2") && !s.contains("a2 * 4"), "{s}");
+}
+
+/// A counter cut to a byte each time it's counted on is a byte in the source.
+#[test]
+fn a_counter_cut_to_a_byte_is_one() {
+    // move v0, zero; L: addu t6, a0, v0; addiu v0, v0, 1; andi v0, v0, 255; bne v0, a1, L; sb zero, 0(t6); jr ra; nop
+    let code = [0x0000_1021, 0x0082_7021, 0x2442_0001, 0x3042_00ff, 0x1445_fffc, 0xa1c0_0000, RETURN, 0];
+    let s = with(&code, Habits { places: Places::Up, ..Habits::default() });
+    assert!(s.contains("unsigned char c") && !s.contains("& 255"), "{s}");
+}
+
+/// Names of the functions a compiler calls for fractions end alike whether they compare or convert.
+#[test]
+fn a_conversion_is_no_comparison() {
+    use craft_anything_decompile::helpers::helper;
+    let does = |n: &str| helper(n).map(|d| (d.order, d.gives));
+    assert_eq!(does("__extendsfdf2"), Some((false, 8)));
+    assert_eq!(does("__truncdfsf2"), Some((false, 4)));
+    assert!(does("__ltdf2").is_some_and(|d| d.0));
 }
 
 /// A call's result that is only left in a register isn't given to the next call too.
@@ -382,4 +414,94 @@ fn one_zero_in_two_places_is_one_statement() {
     // push bp; mov bp, sp; mov bx, [bp+4]; xor ax, ax; mov [bx+2], ax; mov [bx+6], ax; pop bp; ret
     let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x33, 0xc0, 0x89, 0x47, 0x02, 0x89, 0x47, 0x06, 0x5d, 0xc3]);
     assert_eq!(s.matches(';').count() - s.lines().filter(|l| !l.starts_with("    ")).map(|l| l.matches(';').count()).sum::<usize>(), 1, "{s}");
+}
+
+/// ESI has no name for its lowest byte: bringing it to EAX to store that gives nothing back.
+#[test]
+fn a_byte_put_away_is_not_given_back() {
+    // push esi; mov esi, [esp+8]; mov eax, esi; mov ecx, [esp+12]; mov [ecx], al; pop esi; ret
+    let away = source("x86", false, &[0x56, 0x8b, 0x74, 0x24, 0x08, 0x89, 0xf0, 0x8b, 0x4c, 0x24, 0x0c, 0x88, 0x01, 0x5e, 0xc3]);
+    assert!(away.contains("void sub_") && !away.contains("return"), "{away}");
+    // The same without the store: then it's for the caller.
+    let back = source("x86", false, &[0x56, 0x8b, 0x74, 0x24, 0x08, 0x89, 0xf0, 0x5e, 0xc3]);
+    assert!(back.contains("return a1;"), "{back}");
+}
+
+/// A jump out of the function on a condition leaves the other way as it was.
+#[test]
+fn a_way_out_on_a_condition_is_one_of_two() {
+    // cmp dword ptr [esp+4], 7; ja out of here; mov eax, [esp+4]; ret
+    let s = source("x86", false, &[0x83, 0x7c, 0x24, 0x04, 0x07, 0x0f, 0x87, 0x00, 0x10, 0x00, 0x00, 0x8b, 0x44, 0x24, 0x04, 0xc3]);
+    assert!(s.contains("if (") && s.contains("return a1;"), "{s}");
+}
+
+/// An argument that's kept while something else is called is still the next call's.
+#[test]
+fn an_argument_put_back_is_given() {
+    // addiu sp, -24; sw ra, 20(sp); sw s0, 16(sp); jal A; move s0, a0; jal B; move a0, s0; lw ra;
+    // lw s0; jr ra; addiu sp, 24
+    let s = mips(&[0x27bd_ffe8, 0xafbf_0014, 0xafb0_0010, 0x0c10_2000, 0x0080_8021, 0x0c10_2400, 0x0200_2021, 0x8fbf_0014, 0x8fb0_0010, RETURN, 0x27bd_0018]);
+    assert!(s.contains("sub_00409000(a1)"), "{s}");
+}
+
+/// `or ax, ax` looks at a result: it doesn't put it there to be given back.
+#[test]
+fn a_tested_result_is_not_given_back() {
+    // push bp; mov bp, sp; push word [bp+4]; call self; pop cx; or ax, ax; je L; push word [bp+6]; call self; pop cx; L: pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0xff, 0x76, 0x04, 0xe8, 0xf7, 0xff, 0x59, 0x0b, 0xc0, 0x74, 0x07, 0xff, 0x76, 0x06, 0xe8, 0xec, 0xff, 0x59, 0x5d, 0xc3]);
+    assert!(!s.contains("return sub_"), "{s}");
+}
+
+/// What comes after a far address is the second argument, though that has two words.
+#[test]
+fn a_far_address_is_one_argument() {
+    // push bp; mov bp, sp; les bx, [bp+4]; mov dx, [bp+6]; mov ax, es:[bx]; add ax, [bp+8]; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0xc4, 0x5e, 0x04, 0x8b, 0x56, 0x06, 0x26, 0x8b, 0x07, 0x03, 0x46, 0x08, 0x5d, 0xc3]);
+    assert!(s.contains("far *a1, int a2)") && s.contains("a2") && !s.contains("a3"), "{s}");
+}
+
+/// `!c` makes a word of a byte first, and `c == 0` compares the byte.
+#[test]
+fn a_byte_made_a_word_is_asked_with_not() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; ...; jne L; mov word [bx], 5; L: pop bp; ret
+    let of = |middle: &[u8]| short(&[&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04][..], middle, &[0x75, 0x04, 0xc7, 0x07, 0x05, 0x00, 0x5d, 0xc3]].concat());
+    // mov al, [bx+2]; mov ah, 0; or ax, ax
+    let word = of(&[0x8a, 0x47, 0x02, 0xb4, 0x00, 0x0b, 0xc0]);
+    // cmp byte [bx+2], 0
+    let byte = of(&[0x80, 0x7f, 0x02, 0x00]);
+    assert!(word.contains("if (!") && byte.contains("== 0)"), "{word}{byte}");
+}
+
+/// A jump to the next instruction is what's left of the other side of `c ? f() : (void)0`.
+#[test]
+fn a_jump_that_goes_nowhere_is_an_expressions() {
+    // push bp; mov bp, sp; cmp word [bp+4], 5; jle L; push word [bp+4]; call self; pop cx; jmp L; L: pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x83, 0x7e, 0x04, 0x05, 0x7e, 0x09, 0xff, 0x76, 0x04, 0xe8, 0xf1, 0xff, 0x59, 0xeb, 0x00, 0x5d, 0xc3]);
+    assert!(s.contains(": (void)0;") && !s.contains("if ("), "{s}");
+}
+
+/// What's put on the stack before two ways meet is passed by the call after that.
+#[test]
+fn an_argument_pushed_on_each_way_is_passed() {
+    // push bp; mov bp, sp; cmp word [bp+4], 0; je A; xor ax, ax; push ax; mov ax, 5; jmp C; A: mov ax, 1; push ax; mov ax, 6;
+    // C: push ax; call self; add sp, 4; pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x83, 0x7e, 0x04, 0x00, 0x74, 0x08, 0x33, 0xc0, 0x50, 0xb8, 0x05, 0x00, 0xeb, 0x07, 0xb8, 0x01, 0x00, 0x50, 0xb8, 0x06, 0x00, 0x50,
+        0xe8, 0xe4, 0xff, 0x83, 0xc4, 0x04, 0x5d, 0xc3,
+    ]);
+    let call = s.lines().filter(|l| l.starts_with("    ")).find_map(|l| l.split("sub_00401000(").nth(1)).unwrap_or_default();
+    assert!(call.contains(", "), "{s}");
+}
+
+/// The last thing in a loop that's done on a condition stays on it, where the way past it is the loop's own test.
+#[test]
+fn a_call_before_the_loops_test_keeps_its_condition() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: cmp word [bp+6], 3; jne E; push si; call self; pop cx; jmp T;
+    // E: cmp word [bp+8], 0; je T; push si; call self; pop cx; T: mov ax, si; dec si; or ax, ax; jne B; pop si; pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x18, 0x83, 0x7e, 0x06, 0x03, 0x75, 0x07, 0x56, 0xe8, 0xed, 0xff, 0x59, 0xeb, 0x0b, 0x83, 0x7e, 0x08,
+        0x00, 0x74, 0x05, 0x56, 0xe8, 0xe0, 0xff, 0x59, 0x8b, 0xc6, 0x4e, 0x0b, 0xc0, 0x75, 0xe1, 0x5e, 0x5d, 0xc3,
+    ]);
+    assert!(s.contains("a3 != 0") || s.contains("(a3)") || s.contains("a3 == 0") || s.contains("!a3"), "{s}");
+    assert_eq!(s.matches("if (").count(), 2, "{s}");
 }

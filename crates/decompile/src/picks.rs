@@ -71,14 +71,27 @@ fn numbers(e: &Expr, out: &mut BTreeSet<i64>) {
 
 /// Turn each such run of tests into one choice.
 ///
-/// `each` when its compiler asks for each number by itself, so that a range is no `switch`.
-pub fn find(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early: &HashMap<usize, Vec<(usize, Var)>>, each: bool) {
+/// `each` when its compiler asks for each number by itself, so that a range is no `switch`; `asked`
+/// is [`crate::raise::Raised::asked`].
+pub fn find(
+    b: &mut Vec<Piece>,
+    edges: &mut HashMap<(usize, usize), Vec<Stmt>>,
+    early: &HashMap<usize, Vec<(usize, Var)>>,
+    each: bool,
+    asked: Option<&BTreeSet<u32>>,
+) {
     for h in 0..b.len() {
-        one(b, edges, early, h, each);
+        one(b, edges, early, h, (each, asked));
     }
 }
 
-fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early: &HashMap<usize, Vec<(usize, Var)>>, h: usize, each: bool) -> Option<()> {
+fn one(
+    b: &mut Vec<Piece>,
+    edges: &mut HashMap<(usize, usize), Vec<Stmt>>,
+    early: &HashMap<usize, Vec<(usize, Var)>>,
+    h: usize,
+    (each, asked): (bool, Option<&BTreeSet<u32>>),
+) -> Option<()> {
     let Out::If(c, ..) = &b[h].out else { return None };
     let x = subject(c).filter(|x| !matches!(x, Expr::Num(..))).cloned()?;
     let mut calls = false;
@@ -86,6 +99,12 @@ fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early
     if calls {
         return None;
     }
+    // A variable's copy is what a `switch` looks at, and the variable itself what an `if` does.
+    let told = asked.filter(|_| matches!(x, Expr::Var(_))).map(|a| a.contains(&b[h].start));
+    if told == Some(false) {
+        return None;
+    }
+    let sure = told == Some(true);
     let sets = |k: usize| early.get(&k).map_or(&[][..], |l| l);
     // Only what's set for one of the ways on is done in a test after the first.
     let only = |k: usize, from: usize| {
@@ -111,7 +130,7 @@ fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early
     }
     let ifs = tests.iter().filter(|k| matches!(b[**k].out, Out::If(..))).count();
     // All of them come before what they choose from.
-    if ifs < 2 || tests.last().is_some_and(|l| l - h + 1 != tests.len()) {
+    if ifs < 2 && !sure || tests.last().is_some_and(|l| l - h + 1 != tests.len()) {
         return None;
     }
     let equal = tests.iter().filter(|k| matches!(&b[**k].out, Out::If(Expr::Bin(Bin::Eq | Bin::Ne, ..), ..))).count();
@@ -189,7 +208,7 @@ fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early
     let kinds: BTreeSet<usize> = cases.values().map(|c| c.0).collect();
     // One way for all of them is a condition with several parts, and so is a long run of numbers
     // that few tests tell from the rest.
-    if cases.len() < 2 || kinds.len() < 2 && cases.len() < 4 || kinds.len() < 3 && cases.len() > 4 * ifs {
+    if !sure && (cases.len() < 2 || kinds.len() < 2 && cases.len() < 4 || kinds.len() < 3 && cases.len() > 4 * ifs) || cases.is_empty() {
         return None;
     }
     let mut made: Vec<((usize, Vec<Stmt>), usize)> = Vec::new();
@@ -215,7 +234,15 @@ fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early
     let gone: Vec<usize> = tests.iter().copied().filter(|k| *k != h).collect();
     let own: BTreeSet<Var> = sets(h).iter().map(|s| s.1).collect();
     b[h].body.retain(|s| !matches!(s, Stmt::Set(v, Expr::Num(..) | Expr::Var(_)) if own.contains(v)));
-    b[h].out = Out::Pick(x, to, default);
+    // Numbers tested for as ones without a sign are of such a type.
+    let bare = Expr::Cast(Ty::Int(4, false), Box::new(x.clone()));
+    let mut unsigned = false;
+    for k in &tests {
+        if let Out::If(c, ..) = &b[*k].out {
+            c.each(&mut |e| unsigned |= matches!(e, Expr::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge, a, b) if **a == bare || **b == bare));
+        }
+    }
+    b[h].out = Out::Pick(if unsigned { bare } else { x }, to, default);
     for p in b.iter_mut() {
         p.preds.retain(|x| !gone.contains(x));
     }

@@ -3,66 +3,92 @@
 
 use crate::tree::{self, Expr, Role, Source, Stmt, Var};
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 
-/// `x = f(); y = x; ...x...` with nothing done to either where the other still matters is all `y`.
-pub fn copies(s: &mut Source) {
-    // Each round leaves one variable fewer.
-    for _ in 0..s.vars.len() {
+/// `x = f(); y = x; ...x...` with nothing done to either where the other still matters is all `y`,
+/// and so is `x = y; ...x...`.
+///
+/// `result` is the register a call's result comes in: what stays there only for a moment is no
+/// variable, and what's kept anywhere else is one.
+pub fn copies(s: &mut Source, result: u32) {
+    // Each round leaves one copy fewer.
+    for _ in 0..200 {
         let mut to = BTreeSet::new();
         tree::each_stmt(&s.body, &mut |x| {
             if let Stmt::Goto(l) = x {
                 to.insert(*l);
             }
         });
-        let mut found = None;
-        for_each(&s.body, &mut |b| {
-            if found.is_none() {
-                found = pair(s, b, &to);
+        let mut body = std::mem::take(&mut s.body);
+        let whole = body.clone();
+        let mut done = false;
+        tree::each_body_mut(&mut body, &mut |b| {
+            if !done && let Some((x, y, w)) = pair(s, &whole, b, &to, result) {
+                let mut part: Vec<Stmt> = b[w.clone()].to_vec();
+                change(&mut part, x, y);
+                b.splice(w, part);
+                done = true;
             }
         });
-        let Some((x, y)) = found else { return };
-        rename(s, x, y);
-    }
-}
-
-fn for_each(b: &[Stmt], f: &mut impl FnMut(&[Stmt])) {
-    f(b);
-    for x in b {
-        for inner in x.bodies() {
-            for_each(inner, f);
+        s.body = body;
+        if !done {
+            return;
         }
     }
 }
 
-/// The first copy here that can go, and what's copied to what.
-fn pair(s: &Source, b: &[Stmt], to: &BTreeSet<u32>) -> Option<(Var, Var)> {
+/// The first copy here that can go: the variable it's of, the one that's left, and from where to where.
+fn pair(s: &Source, whole: &[Stmt], b: &[Stmt], to: &BTreeSet<u32>, result: u32) -> Option<(Var, Var, RangeInclusive<usize>)> {
+    let has = |z: &Stmt, v: Var| occurs(std::slice::from_ref(z), v) > 0;
+    let leaves = |b: &[Stmt]| {
+        let mut found = false;
+        tree::each_stmt(b, &mut |z| found |= matches!(z, Stmt::Break | Stmt::Continue | Stmt::Goto(_)));
+        found
+    };
+    let enters = |b: &[Stmt]| {
+        let mut found = false;
+        tree::each_stmt(b, &mut |z| found |= matches!(z, Stmt::Label(l) if to.contains(l)));
+        found
+    };
+    let fresh = |z: &Stmt, v: Var| matches!(z, Stmt::Set(w, e) if *w == v && occurs(&[Stmt::Do(e.clone())], v) == 0);
+    // Where a variable that's set at `from` is last looked at, when that's all there is of that value.
+    let last = |v: Var, from: usize, i: usize| -> Option<usize> {
+        let again = (i + 1..b.len()).find(|j| fresh(&b[*j], v));
+        let end = b[..again.unwrap_or(b.len())].iter().rposition(|z| has(z, v))?;
+        let all = occurs(&b[from..=end], v) == occurs(whole, v);
+        (all || again.is_some_and(|j| !leaves(&b[from..j]) && !enters(&b[from + 1..=j]))).then_some(end)
+    };
     b.iter().enumerate().find_map(|(i, c)| {
         let Stmt::Set(y, Expr::Var(x)) = c else { return None };
         let (x, y) = (*x, *y);
-        if !alike(s, x, y) || s.vars[x].ty != s.vars[y].ty || taken(&s.body, x) || taken(&s.body, y) {
-            return None;
-        }
-        // All there is of the one that goes is from where it's set to where it's last looked at.
-        let from = b.iter().position(|z| occurs(std::slice::from_ref(z), x) > 0).filter(|d| *d < i)?;
-        let last = b.iter().rposition(|z| occurs(std::slice::from_ref(z), x) > 0)?;
-        let begins = matches!(&b[from], Stmt::Set(v, e) if *v == x && occurs(&[Stmt::Do(e.clone())], x) == 0);
-        if !begins || occurs(&b[from..=last], x) != occurs(&s.body, x) {
-            return None;
-        }
-        let enters = |b: &[Stmt]| {
-            let mut found = false;
-            tree::each_stmt(b, &mut |z| found |= matches!(z, Stmt::Label(l) if to.contains(l)));
-            found
+        let kept = |v: Var| {
+            s.places.contains_key(&v)
+                || s.homes.get(&v).is_some_and(|r| if s.steady { crate::short::VARIABLES.contains(r) } else { *r != result })
+                || s.vars[v].role != Role::Local
         };
-        // Until the copy the other one's old value has to be done with.
-        let mut leaves = false;
-        tree::each_stmt(&b[from..i], &mut |z| leaves |= matches!(z, Stmt::Break | Stmt::Continue | Stmt::Goto(_)));
-        if leaves || occurs(&b[from + 1..i], y) > 0 || enters(&b[from + 1..=last]) {
+        if s.vars[x].ty != s.vars[y].ty || taken(whole, x) || taken(whole, y) {
             return None;
         }
-        // After it both are the same for as long as the first is looked at, or until the last time.
-        let rest = if last > i && matches!(&b[last], Stmt::Set(v, _) if *v == y) { &b[i + 1..last] } else { &b[i + 1..=last] };
-        (!sets(rest, x) && !sets(rest, y)).then_some((x, y))
+        // What was there only until it was put in its place.
+        let first = || {
+            let from = b[..i].iter().rposition(|z| has(z, x)).and_then(|_| (0..i).rev().find(|d| fresh(&b[*d], x)))?;
+            let end = last(x, from, i)?;
+            // Until the copy the other one's old value has to be done with.
+            if leaves(&b[from..i]) || occurs(&b[from + 1..i], y) > 0 || enters(&b[from + 1..=end]) {
+                return None;
+            }
+            // After it both are the same for as long as the first is looked at, or until the last time.
+            let rest = if end > i && matches!(&b[end], Stmt::Set(v, _) if *v == y) { &b[i + 1..end] } else { &b[i + 1..=end] };
+            (!sets(rest, x) && !sets(rest, y)).then_some((x, y, from..=end))
+        };
+        // What was brought from there to be looked at.
+        let second = || {
+            let end = last(y, i, i).filter(|e| *e > i)?;
+            let rest = if matches!(&b[end], Stmt::Set(v, _) if *v == x) { &b[i + 1..end] } else { &b[i + 1..=end] };
+            (!enters(&b[i + 1..=end]) && !sets(rest, x) && !sets(&b[i + 1..=end], y)).then_some((y, x, i..=end))
+        };
+        let one = if !kept(x) && alike(s, x, y) { first() } else { None };
+        one.or_else(|| if !kept(y) && s.homes.contains_key(&y) && alike(s, y, x) { second() } else { None })
     })
 }
 
@@ -88,14 +114,21 @@ pub fn occurs(b: &[Stmt], v: Var) -> usize {
 
 /// Write one variable for another everywhere.
 pub fn rename(s: &mut Source, from: Var, to: Var) {
-    tree::each_expr_mut(&mut s.body, &mut |e| {
+    change(&mut s.body, from, to);
+    if s.far.remove(&from) {
+        s.far.insert(to);
+    }
+}
+
+fn change(body: &mut Vec<Stmt>, from: Var, to: Var) {
+    tree::each_expr_mut(body, &mut |e| {
         if let Expr::Var(x) | Expr::Local(x, _) | Expr::Stepped(x, _) = e
             && *x == from
         {
             *x = to;
         }
     });
-    tree::each_body_mut(&mut s.body, &mut |b| {
+    tree::each_body_mut(body, &mut |b| {
         for x in b.iter_mut() {
             if let Stmt::Set(y, _) = x
                 && *y == from
@@ -105,9 +138,6 @@ pub fn rename(s: &mut Source, from: Var, to: Var) {
         }
         b.retain(|x| !matches!(x, Stmt::Set(y, Expr::Var(z)) if y == z));
     });
-    if s.far.remove(&from) {
-        s.far.insert(to);
-    }
 }
 
 /// Whether two variables could be one, going by their types.

@@ -35,7 +35,7 @@ pub fn wide(s: &Ssa, whole: bool) -> Vec<bool> {
         let eight = |i: Id| s.node(i).size == 8;
         if n.size == 8 {
             let own = match &n.kind {
-                Kind::Load => true,
+                Kind::Load | Kind::Store => true,
                 Kind::Const(c) => !is_low(*c) && !(whole && c >> 32 == 0),
                 Kind::Op(OpCode::Int(IntOp::Extension(sign))) => !whole && *sign == IntSign::Unsigned && s.node(n.ins[0]).size == 4,
                 Kind::Op(op) if whole && works(op) => false,

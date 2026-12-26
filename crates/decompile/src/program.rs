@@ -16,6 +16,16 @@ pub struct Function {
     pub tables: BTreeMap<u32, u32>,
     /// Blocks an exception table reaches: `catch` bodies.
     pub handlers: BTreeSet<u32>,
+    /// Code of its own somewhere else: where each piece starts and ends. GCC puts what's unlikely
+    /// to run apart.
+    pub pieces: Vec<(u32, u32)>,
+}
+
+impl Function {
+    /// Whether its code goes to an address.
+    pub fn holds(&self, a: u32) -> bool {
+        (self.entry..self.end).contains(&a) || self.pieces.iter().any(|p| (p.0..p.1).contains(&a))
+    }
 }
 
 #[derive(Debug, Default)]

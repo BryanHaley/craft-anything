@@ -143,6 +143,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("memcpy", "void *memcpy(void *, const void *, unsigned int)"),
     ("memcmp", "int memcmp(const void *, const void *, unsigned int)"),
     ("strlen", "unsigned int strlen(const char *)"),
+    ("abs", "int abs(int)"),
 ];
 
 /// Every list of statements of a function's own.
@@ -227,8 +228,8 @@ impl<'a> Printer<'a> {
                     if let Stmt::CopyAll(n, ..) = s {
                         copies.insert(*n);
                     }
-                    if let Stmt::CopyBytes(n, ..) = s {
-                        loose.insert(*n);
+                    if let Stmt::CopySteps(k, n, ..) = s {
+                        loose.insert((*k, *n));
                     }
                 });
             }
@@ -297,8 +298,9 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(o, "#pragma intrinsic({n})");
             }
         }
-        for n in &loose {
-            let _ = writeln!(o, "{}struct B{n} {{ char b[{n}]; }};", self.named_apart(&format!("B{n}")));
+        for (k, n) in &loose {
+            let (name, of) = if *k == 1 { (format!("B{n}"), "char") } else { (format!("D{n}"), self.l.long) };
+            let _ = writeln!(o, "{}struct {name} {{ {of} w[{}]; }};", self.named_apart(&name), n / k);
         }
         for n in &copies {
             let _ = writeln!(
@@ -351,7 +353,7 @@ impl<'a> Printer<'a> {
                 // One that never comes back has to say so where the compiler doesn't know it.
                 let never = decls.iter().any(|d| !d.1.returns && self.p.known.get(&d.0.0) == Some(k));
                 let (before, after) = if never { self.l.never } else { ("", "") };
-                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, !self.l.visual));
+                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, self.l.never.1.contains("__attribute__")));
             }
         }
         let several = |k: u32| decls.keys().filter(|d| d.0 == k).count() > 1;
@@ -1118,8 +1120,9 @@ impl<'a> Printer<'a> {
                 let t = self.stored(*t, a, e);
                 self.line(depth, &format!("{t};"));
             }
-            Stmt::CopyBytes(n, a, b) => {
-                let t = format!("*(B{n} *){} = *(B{n} *){};", self.tight(a), self.tight(b));
+            Stmt::CopySteps(k, n, a, b) => {
+                let c = if *k == 1 { 'B' } else { 'D' };
+                let t = format!("*({c}{n} *){} = *({c}{n} *){};", self.tight(a), self.tight(b));
                 self.line(depth, &t);
             }
             Stmt::CopyAll(n, a, b) => {
@@ -1127,7 +1130,10 @@ impl<'a> Printer<'a> {
                 self.line(depth, &t);
             }
             Stmt::Do(e) => {
-                let t = format!("{};", self.e(e, 0));
+                let t = match e {
+                    Expr::Choose(c, x, none) if self.l.short && **none == Expr::num(0) => format!("{} ? (void){} : (void)0;", self.e(c, 1), self.e(x, 11)),
+                    e => format!("{};", self.e(e, 0)),
+                };
                 self.line(depth, &t);
             }
             Stmt::If(c, yes, no) => {
@@ -1294,6 +1300,7 @@ impl<'a> Printer<'a> {
             Expr::Var(v) => self.var(*v),
             Expr::Stepped(v, by) => self.stepped(*v, *by, rank),
             Expr::After(t, a, by) => self.after(*t, a, *by, rank),
+            Expr::Let(v, x) => format!("({})", self.set(&Stmt::Set(*v, (**x).clone())).unwrap_or_default()),
             Expr::Put(t, a, x) => format!("({})", self.stored(*t, a, x)),
             Expr::This => wrap(if self.inside { "(int)self" } else { "(int)this" }.to_string(), 11),
             Expr::Made(_, c) => format!("{}.at()", self.calling(c, true)),
@@ -1353,7 +1360,8 @@ impl<'a> Printer<'a> {
                 {
                     return wrap(format!("{} {} 0", self.var(*v), o.text()), r);
                 }
-                if self.l.short && *o == Bin::Eq && matches!(ta, Ty::Int(4, _)) && matches!(**b, Expr::Num(0, _)) {
+                let byte = matches!(&**a, Expr::Bin(Bin::And, x, _) if self.ty(x).size() == 1);
+                if self.l.short && *o == Bin::Eq && !byte && matches!(ta, Ty::Int(4, _)) && matches!(**b, Expr::Num(0, _)) {
                     return wrap(format!("!{}", self.tight(a)), 11);
                 }
                 // Half a number of two words is sixteen bits, thirty-two here.
@@ -1521,7 +1529,7 @@ fn outside(list: &[Stmt], out: &mut BTreeSet<Var>) {
         }
         for e in s.exprs() {
             e.each(&mut |e| {
-                if let Expr::Var(v) | Expr::Local(v, _) | Expr::Stepped(v, _) = e {
+                if let Expr::Var(v) | Expr::Local(v, _) | Expr::Stepped(v, _) | Expr::Let(v, _) = e {
                     out.insert(*v);
                 }
             });
