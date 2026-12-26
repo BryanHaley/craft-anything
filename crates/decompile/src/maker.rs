@@ -170,7 +170,7 @@ impl Maker {
             turns: ido && !has("-O0") && !has("-O1") && flags.iter().any(|f| optimises(f)),
             spelled: ido && has("-O1"),
             leaves: !processor.starts_with("mips"),
-            last: !gcc || clang || since([3, 0]),
+            last: !gcc && processor != "x64" || clang || gcc && since([3, 0]),
             echoes: visual || clang,
             counts: ido,
             places,
@@ -185,7 +185,7 @@ impl Maker {
             // Seen in small samples of each: 2.96 does it no more. x86 adds three at once, which hides it.
             regroups: gcc && !clang && !version.is_empty() && !since([2, 96]) && processor.starts_with("mips"),
             merges: gcc && !clang && !has("-O0") && processor.starts_with("mips"),
-            reverses: gcc && !clang && !has("-O0") && !has("-O1") && (processor.starts_with("mips") || !since([4, 0])),
+            reverses: gcc && level != "0" && (clang || level != "1" && (processor.starts_with("mips") || !since([4, 0]))),
             // Seen by compiling an early `return` against a wrapped body.
             late: match level {
                 _ if !gcc || clang || level == "0" => Late::Never,
@@ -201,7 +201,7 @@ impl Maker {
                 _ => Own::Nothing,
             },
             front: match level {
-                _ if !gcc || !x86 || level == "0" => None,
+                _ if !gcc || !(x86 || processor == "x64") || level == "0" => None,
                 _ if !clang && since([4, 5]) => Some("static __attribute__((noinline, noclone)) "),
                 _ if clang || since([3, 4]) => Some("static __attribute__((noinline)) "),
                 _ => None,
@@ -249,7 +249,16 @@ impl Maker {
         if self.convention() == Some("x86-visual") {
             return Language { plus: false, never, habits: self.habits(processor, flags), ..VISUAL };
         }
-        let plain = Language { size, never, aligns, ours, returns: self.family == "mpw", habits: self.habits(processor, flags), ..PLAIN };
+        let plain = Language {
+            size,
+            never,
+            attributes: never.1.contains("attribute"),
+            aligns,
+            ours,
+            returns: self.family == "mpw",
+            habits: self.habits(processor, flags),
+            ..PLAIN
+        };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
     }
 
@@ -283,6 +292,12 @@ impl Maker {
         Some(all.iter().map(|c| c.iter().flat_map(|a| if a == "{flags}" { flags.to_vec() } else { vec![fill(a)] }).collect()).collect())
     }
 
+    /// Whether the compiler is given the source as it is, with nothing in front that takes comments out.
+    fn bare(&self) -> bool {
+        let first = self.steps.as_ref().and_then(|s| s.first()).and_then(|c| c.first());
+        first.and_then(|p| p.rsplit(['/', '\\']).next()).is_some_and(|p| p.starts_with("cc1"))
+    }
+
     /// Compile each on its own: an object's bytes, or what the compiler said.
     pub fn compile(&self, units: &[Unit], flags: &[String], work: &Path) -> Vec<Result<Vec<u8>, String>> {
         let dir = work.join(format!("m{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -303,7 +318,8 @@ impl Maker {
         let at_once = self.all.as_ref();
         for (k, u) in units.iter().enumerate() {
             let name = format!("u{k}.{}", if u.cpp { "cpp" } else { "c" });
-            if let Err(e) = std::fs::write(dir.join(&name), &u.text) {
+            let text = if self.bare() { older_comments(&u.text) } else { u.text.clone() };
+            if let Err(e) = std::fs::write(dir.join(&name), text) {
                 return fail(format!("{name}: {e}"));
             }
             if at_once.is_some() {
@@ -523,4 +539,33 @@ pub fn joined(commands: &[Vec<Vec<String>>], from: usize) -> Option<Vec<String>>
     let mut whole = whole?;
     whole.extend(sources);
     Some(whole)
+}
+
+/// The same source for a compiler from before `//` started a comment in C.
+fn older_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        // As far as a comment, a text or a character goes.
+        let long = match c {
+            '/' if rest.starts_with("//") => {
+                rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+                continue;
+            }
+            '/' if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |k| k + 4),
+            '"' | '\'' => {
+                let mut kept = false;
+                let end = rest[1..].char_indices().find(|(_, x)| {
+                    let ends = !kept && (*x == c || *x == '\n');
+                    kept = !kept && *x == '\\';
+                    ends
+                });
+                end.map_or(rest.len(), |(k, x)| 1 + k + x.len_utf8())
+            }
+            c => c.len_utf8(),
+        };
+        out.push_str(&rest[..long]);
+        rest = &rest[long..];
+    }
+    out
 }

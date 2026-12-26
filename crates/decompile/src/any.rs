@@ -6,7 +6,7 @@ use crate::field::{Form, Order};
 use crate::flow::Code;
 use crate::front::Front;
 use crate::laid::{Fix, Laid};
-use crate::language::{Language, Late, Places};
+use crate::language::{Language, Late};
 use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::raise::{Choices, Out, Raised};
@@ -123,6 +123,9 @@ impl Any {
         front.numbers = language.habits.numbers;
         front.spelled = language.habits.spelled;
         front.echoes = language.habits.echoes;
+        // `nop; pop rbp; ret` and `nop; leave; ret`
+        let mut code = laid.functions.iter().filter_map(|f| laid.image.from(f.at)?.get(..laid.extent(f.at) as usize));
+        front.nops = wide && language.habits.plain && code.any(|c| c.ends_with(&[0x90, 0x5d, 0xc3]) || c.ends_with(&[0x90, 0xc9, 0xc3]));
         front.alone = language.habits.alone;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
@@ -152,7 +155,7 @@ impl Any {
         Some(Self { laid, program, language: Language { wide, ..language }, front, shapes, visual })
     }
 
-    fn source(&self, entry: u32, lifter: &Lifter, visual: Option<&Visual>) -> Result<Source, String> {
+    fn source(&self, entry: u32, lifter: &Lifter, visual: Option<&Visual>) -> Result<(Source, BTreeSet<u32>), String> {
         if let Some(v) = visual
             && let Ok(mut s) = v.source(entry, lifter)
         {
@@ -162,7 +165,7 @@ impl Any {
             let mut unset = false;
             tree::each_expr(&s.body, &mut |e| unset |= matches!(e, Expr::Call(c) if c.who == Who::Named(raise::UNSET)));
             if !unset && plain::unfit(&s.body, &s.vars).is_none() {
-                return Ok(s);
+                return Ok((s, BTreeSet::new()));
             }
         }
         let f = self.program.functions.get(&entry).ok_or("not a function")?;
@@ -213,19 +216,22 @@ impl Any {
             plain::own_values(&mut source.body, self.language.habits.last_store > 0);
             structure::tidy(&mut source.body);
         }
+        let whole = self.laid.processor.starts_with("mips");
         if self.language.short {
             crate::short::settle(&mut source, self.laid.missing.iter().find(|m| m.1 == "__fac").map(|m| *m.0));
         }
-        shape_up(&mut source, &[]);
-        let whole = self.laid.processor.starts_with("mips");
         if habits.plain && whole && !self.front.abi.homes {
+            shape_up(&mut source, &[]);
             kept_arguments(&mut source);
         }
-        if habits.places != Places::Unknown {
-            scalars(&mut source);
+        let own = crate::frames::temporaries(&source);
+        crate::frames::scalars(&mut source);
+        if habits.plain && !whole && !self.language.short {
+            crate::frames::joined(&mut source, &|v| own[v]);
         }
+        shape_up(&mut source, &[]);
         self.polish(&mut source)?;
-        plain::unfit(&source.body, &source.vars).map_or(Ok(source), |why| Err(why.into()))
+        plain::unfit(&source.body, &source.vars).map_or(Ok((source, built.relied)), |why| Err(why.into()))
     }
 
     /// Statements as they're written by people, where the compiler changed them.
@@ -318,7 +324,13 @@ impl Any {
     }
 
     fn written(&self, lifter: &Lifter, visual: Option<&Visual>) -> Vec<Written> {
-        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter, visual))).collect();
+        let mut relied: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut one = |e: u32| {
+            let (s, on) = self.source(e, lifter, visual)?;
+            relied.insert(e, on);
+            Ok(s)
+        };
+        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, one(*e))).collect();
         let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
         if let Some(v) = visual {
             return self.visual_texts(v, all, &sources);
@@ -327,7 +339,13 @@ impl Any {
         types.single = true;
         let texts: BTreeMap<u32, Result<String, String>> =
             all.into_iter().map(|(entry, s)| (entry, s.map(|s| crate::print::print_in(&self.program, &types, &s, &self.language)))).collect();
-        let callees: BTreeMap<u32, Vec<u32>> = sources.iter().map(|s| (s.entry, self.own_callees(s))).collect();
+        let callees: BTreeMap<u32, Vec<u32>> = sources
+            .iter()
+            .map(|s| {
+                let on = relied.get(&s.entry).into_iter().flatten().filter(|t| **t != s.entry).copied();
+                (s.entry, self.own_callees(s).into_iter().chain(on).collect::<BTreeSet<_>>().into_iter().collect())
+            })
+            .collect();
         let written = |(entry, text): (&u32, &Result<String, String>)| {
             let front = self.language.habits.front.zip(text.as_ref().ok()).and_then(|(before, text)| {
                 let own: Vec<(u32, &str)> = callees.get(entry)?.iter().map(|c| Some((*c, texts.get(c)?.as_ref().ok()?.as_str()))).collect::<Option<_>>()?;
@@ -952,76 +970,6 @@ fn changes(p: &Program, lifter: &Lifter) -> BTreeMap<u32, BTreeSet<u32>> {
             return own.into_iter().map(|(e, (regs, _))| (e, regs)).collect();
         }
     }
-}
-
-/// An object on the stack that's always read and written whole is a variable that something has the
-/// address of.
-fn scalars(s: &mut Source) {
-    let mut kinds: BTreeMap<Var, Option<Ty>> = BTreeMap::new();
-    let mut seen = |v: Var, t: Option<Ty>| {
-        kinds
-            .entry(v)
-            .and_modify(|k| {
-                if *k != t {
-                    *k = None
-                }
-            })
-            .or_insert(t);
-    };
-    tree::each_expr(&s.body, &mut |e| {
-        if let Expr::At(t, a) = e
-            && let Expr::Local(v, k) = &**a
-        {
-            seen(*v, (*k == 0).then_some(*t));
-        }
-    });
-    tree::each_stmt(&s.body, &mut |x| match x {
-        Stmt::Store(t, Expr::Local(v, k), ..) => seen(*v, (*k == 0).then_some(*t)),
-        Stmt::CopyAll(_, a, b) | Stmt::CopySteps(_, _, a, b) => {
-            for e in [a, b] {
-                e.each(&mut |e| {
-                    if let Expr::Local(v, _) = e {
-                        seen(*v, None);
-                    }
-                });
-            }
-        }
-        _ => {}
-    });
-    // Another place in one, as something may go by.
-    tree::each_expr(&s.body, &mut |e| {
-        if let Expr::Local(v, k) = e
-            && *k != 0
-        {
-            seen(*v, None);
-        }
-    });
-    let own: BTreeMap<Var, Ty> = kinds
-        .into_iter()
-        .filter_map(|(v, t)| Some((v, t?)))
-        .filter(|(v, t)| matches!(s.vars.get(*v).map(|s| &s.role), Some(Role::Object(n)) if *n == t.size() || t.size() < 4 && *n == 4))
-        .collect();
-    for (v, t) in &own {
-        s.vars[*v] = tree::Slot { role: Role::Local, ty: *t };
-    }
-    let whole = |e: &mut Expr| {
-        if let Expr::At(_, a) = e
-            && let Expr::Local(v, 0) = **a
-            && own.contains_key(&v)
-        {
-            *e = Expr::Var(v);
-        }
-    };
-    tree::each_expr_mut(&mut s.body, &mut |e| whole(e));
-    tree::each_body_mut(&mut s.body, &mut |b| {
-        for x in b {
-            if let Stmt::Store(_, Expr::Local(v, 0), e, _) = x
-                && own.contains_key(v)
-            {
-                *x = Stmt::Set(*v, e.clone());
-            }
-        }
-    });
 }
 
 /// How often a function reads a variable, and how often it's set.
