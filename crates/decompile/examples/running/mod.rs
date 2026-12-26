@@ -4,7 +4,10 @@
 
 use craft_anything_decompile::any::Any;
 use craft_anything_decompile::laid::Laid;
+use craft_anything_decompile::score::address_in;
 use craft_anything_decompile::shape::Gives;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use unicorn_engine::{Arch, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +163,7 @@ fn scratch(m: &Machine, trial: u64) -> Vec<u8> {
     out
 }
 
-fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool, trial: u64) -> Option<Outcome> {
+fn run(any: &Any, made: &[(u32, Vec<u8>)], copies: &BTreeMap<u64, u64>, start: u32, m: &Machine, thumb: bool, trial: u64) -> Option<Outcome> {
     let mut uc = Unicorn::new_with_data(m.arch, m.mode, Seen::default()).ok()?;
     let sections = &any.laid.image.sections;
     let last = sections.iter().map(|s| s.va + s.size).max()?;
@@ -229,17 +232,18 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     let functions: std::collections::BTreeSet<u64> =
         any.laid.functions.iter().map(|f| u64::from(f.at)).chain(any.laid.missing.keys().map(|a| u64::from(*a))).collect();
     let (pc, sp_register, link, result, word, big, arguments) = (m.pc, m.sp, m.link, m.result, m.word, m.big, m.arguments.clone());
-    let counts: std::collections::BTreeMap<u32, usize> = functions.iter().map(|f| (*f as u32, any.takes(*f as u32))).collect();
-    let beside: std::collections::BTreeMap<u32, (u32, (bool, bool))> =
-        functions.iter().map(|f| (*f as u32, (any.pops(*f as u32), any.registers(*f as u32)))).collect();
+    let counts: BTreeMap<u32, usize> = functions.iter().map(|f| (*f as u32, any.takes(*f as u32))).collect();
+    let beside: BTreeMap<u32, (u32, (bool, bool))> = functions.iter().map(|f| (*f as u32, (any.pops(*f as u32), any.registers(*f as u32)))).collect();
     let odd = u64::from(thumb);
     // Where numbers and text that never change are kept, in both objects.
     let own = sections.iter().filter(|s| !s.writable && !s.code && s.name != "outside").map(|s| (u64::from(s.va), u64::from(s.va + s.size)));
     let theirs = made.iter().filter(|s| u64::from(s.0) != page(u64::from(start))).map(|s| (u64::from(s.0), u64::from(s.0) + s.1.len() as u64));
     let constants: Vec<(u64, u64)> = own.chain(theirs).collect();
     let never: std::collections::BTreeSet<u64> = any.program.never.iter().map(|a| u64::from(*a)).collect();
+    let copies = copies.clone();
     uc.add_code_hook(1, 0, move |uc, at, _| {
         uc.get_data_mut().steps += 1;
+        let at = copies.get(&at).copied().unwrap_or(at);
         let read = |uc: &Unicorn<'_, Seen>, a: u64| {
             let mut b = uc.mem_read_as_vec(a, word as usize).unwrap_or_default();
             if big {
@@ -247,7 +251,9 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
             }
             b.iter().rev().fold(0u64, |v, x| v << 8 | u64::from(*x))
         };
-        if uc.get_data().steps == 1 || !functions.contains(&at) {
+        // One that a number in memory leads to is a function, too.
+        let led = (SCRATCH..SCRATCH + SCRATCH_SIZE).contains(&at);
+        if uc.get_data().steps == 1 || !functions.contains(&at) && !led {
             return;
         }
         let sp = uc.reg_read(sp_register).unwrap_or(0);
@@ -314,12 +320,24 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         image.sections.iter().filter_map(|s| Some((s.va, image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?.to_vec()))).collect();
     let like = |a: u64, b: u64| alike(&old_sections, &sections, a, b);
     let word = |b: &[u8]| if image.big { b.iter().fold(0, |v, x| v << 8 | u64::from(*x)) } else { b.iter().rev().fold(0, |v, x| v << 8 | u64::from(*x)) };
+    let copies: BTreeMap<u64, u64> = made
+        .functions
+        .iter()
+        .filter(|f| f.at != at)
+        .filter_map(|f| Some((u64::from(f.at + BESIDE), u64::from(address_in(&f.name).filter(|a| any.laid.functions.iter().any(|g| g.at == *a))?))))
+        .collect();
     let mut verdict = Verdict::Unknown;
     for t in 0..TRIALS {
-        let (Some(x), Some(y)) = (run(any, &[], entry, &a, old, t), run(any, &sections, at + BESIDE, &b, new, t)) else { continue };
+        let (Some(x), Some(y)) = (run(any, &[], &BTreeMap::new(), entry, &a, old, t), run(any, &sections, &copies, at + BESIDE, &b, new, t)) else { continue };
         if !x.finished && !y.finished {
             continue;
         }
+        // Variables may be anywhere on the stack, but each place there is one place in the other.
+        let places = RefCell::new(BTreeMap::new());
+        let like = |a: u64, b: u64| {
+            let stack = STACK..STACK + STACK_SIZE;
+            like(a, b) || stack.contains(&a) && stack.contains(&b) && *places.borrow_mut().entry(a).or_insert(b) == b
+        };
         let calls = |o: &Outcome| o.calls.iter().map(|c| c.0).collect::<Vec<_>>();
         let differs = [
             (x.finished != y.finished, "only one gets to its end"),
