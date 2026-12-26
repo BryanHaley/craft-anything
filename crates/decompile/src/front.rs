@@ -558,7 +558,9 @@ impl Front {
                 crate::narrow::narrow(&mut out.ssa);
                 out.ssa.unfold();
                 crate::induction::index(&mut out.ssa, &code);
-                out.ssa.variables.extend(out.ssa.held.iter().filter(|x| crate::short::VARIABLES.contains(x.1)).map(|x| *x.0).collect::<Vec<_>>());
+                let steps = |v: &Id| crate::short::halfway(p.image.read(out.ssa.nodes[*v as usize].addr, 2));
+                let own: Vec<Id> = out.ssa.held.iter().filter(|x| crate::short::VARIABLES.contains(x.1) && !steps(x.0)).map(|x| *x.0).collect();
+                out.ssa.variables.extend(own);
                 out.ssa.variables = out.ssa.variables.iter().map(|v| out.ssa.resolve(*v)).collect();
                 if out.ssa.astray() {
                     out.odd.get_or_insert("an address on the stack where no variable is known".into());
@@ -706,7 +708,6 @@ impl Front {
                 kept_past: if self.abi.spares { crate::keeps::read_after_calls(code, &self.ints) } else { BTreeSet::new() },
                 pushes: self.abi.spares.then(|| crate::keeps::Pushes::of(code, self.sp.0, self.ints.get(1..).unwrap_or(&[]))),
                 slotted: BTreeSet::new(),
-                carried: BTreeMap::new(),
                 just_put: if self.abi.spares { crate::keeps::put_before_calls(code, &self.ints) } else { BTreeMap::new() },
                 looked_at: BTreeSet::new(),
                 stored: BTreeSet::new(),
@@ -2161,8 +2162,6 @@ struct Build<'a> {
     just_put: BTreeMap<(u32, u32), u32>,
     /// Values that are in a place on the stack of their own.
     slotted: BTreeSet<Id>,
-    /// What was put in a register before a call that doesn't take it, by block and register.
-    carried: BTreeMap<(usize, u32), u32>,
     /// What's put on the stack for a call, where that says which arguments it has.
     pushes: Option<crate::keeps::Pushes>,
     looked_at: BTreeSet<i32>,
@@ -2456,7 +2455,9 @@ impl Build<'_> {
         }
         // An argument read from the stack, with nothing looking at the register after.
         if self.front.abi.pushes > 0 && ops.iter().any(|o| o.addr == last.addr && o.code == OpCode::Load) {
-            let reads = |o: &Op| o.ins.iter().any(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
+            // Its sign put in the register above makes it the lower half of what's given.
+            let widens = |o: &Op| self.front.abi.short && o.code == OpCode::Int(IntOp::Extension(IntSign::Signed));
+            let reads = |o: &Op| !widens(o) && o.ins.iter().any(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
             return !ops.iter().rev().take_while(|o| o.addr != last.addr).any(reads);
         }
         // Some processors copy by adding nothing.
@@ -3123,23 +3124,6 @@ impl Build<'_> {
         out
     }
 
-    /// How wide what's in a register for a call is: put there just before it, or before one that
-    /// doesn't take it.
-    fn put_for(&self, r: u32, addr: u32) -> Option<u32> {
-        self.just_put.get(&(addr, r)).or_else(|| self.carried.get(&(self.weave.here, r))).copied()
-    }
-
-    /// Note what a call that takes so many arguments in registers leaves there for a later one.
-    fn carry(&mut self, taken: usize, addr: u32) {
-        for (n, r) in self.front.ints.iter().enumerate() {
-            let left = self.put_for(r.0, addr).filter(|_| n >= taken);
-            match left {
-                Some(w) => _ = self.carried.insert((self.weave.here, r.0), w),
-                None => _ = self.carried.remove(&(self.weave.here, r.0)),
-            }
-        }
-    }
-
     /// What registers of arguments show where the function called keeps all it isn't given one in:
     /// those put there one after another, up to the first that isn't. None are where the caller takes
     /// them off the stack again.
@@ -3149,7 +3133,7 @@ impl Build<'_> {
             return vec![Seen::Lost; ints.len()];
         }
         let end = self.unspoilt(addr);
-        let put = |r: &Reg| self.put_for(r.0, addr);
+        let put = |r: &Reg| self.just_put.get(&(addr, r.0)).copied();
         // One before the last that something was put in is handed on as it came.
         let last = ints[..end].iter().rposition(|r| put(r).is_some()).map_or(0, |n| n + 1);
         ints.iter().enumerate().map(|(n, r)| if n < last { Seen::Passed(put(r).unwrap_or(self.front.abi.word)) } else { Seen::Lost }).collect()
@@ -3553,11 +3537,6 @@ impl Build<'_> {
             let full = f.ints.iter().zip(&given).all(|(r, v)| self.holds(*v, whole(self.widths, *r).0, &mut BTreeSet::new()) >= some);
             given.extend(more);
             let ints = if f.abi.spares { self.one_after_another(addr) } else { ints };
-            if f.abi.spares {
-                // One nothing is known of yet takes them all.
-                let known = proto.params.iter().filter(|p| !p.float && p.slot >= ARGUMENTS).count();
-                self.carry(if open || known == 0 { f.ints.len() } else { known }, addr);
-            }
             let full = if f.abi.spares { !ints.contains(&Seen::Lost) || ints.iter().all(|x| *x == Seen::Lost) } else { full };
             proto.varargs |= self.cleaned(addr).is_some();
             let stack = match full {

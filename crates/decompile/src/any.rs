@@ -199,7 +199,10 @@ impl Any {
             kept_arguments(&mut source);
         }
         let own = crate::frames::temporaries(&source);
-        crate::frames::scalars(&mut source);
+        // 16-bit code's were settled with its longs and far addresses ([`crate::short::settle`]).
+        if !self.language.short {
+            crate::frames::scalars(&mut source);
+        }
         if habits.plain && !whole && !self.language.short {
             crate::frames::joined(&mut source, &|v| own[v]);
         }

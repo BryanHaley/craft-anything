@@ -525,6 +525,45 @@ fn a_variable_put_in_another_is_two() {
     assert_eq!(s.lines().filter(|l| l.starts_with("    ") && l.ends_with(';') && !l.contains(['=', '(']) && !l.contains("return")).count(), 2, "{s}");
 }
 
+/// A word whose sign fills the register above it is given back as a `long`.
+#[test]
+fn a_word_given_back_with_its_sign_is_a_long() {
+    // push bp; mov bp, sp; mov ax, [bp+4]; cwd; pop bp; ret
+    let s = steady(&[0x55, 0x8b, 0xec, 0x8b, 0x46, 0x04, 0x99, 0x5d, 0xc3]);
+    assert!(s.contains("long sub_") && s.contains("return"), "{s}");
+}
+
+/// Variables are given their first values in the order the code has.
+#[test]
+fn first_values_keep_their_order() {
+    // push bp; mov bp, sp; push si; push di; xor di, di; xor si, si; jmp T; B: add di, si; inc si; T: cmp si, [bp+4]; jl B;
+    // mov ax, di; pop di; pop si; pop bp; ret
+    let s = steady(&[
+        0x55, 0x8b, 0xec, 0x56, 0x57, 0x33, 0xff, 0x33, 0xf6, 0xeb, 0x03, 0x03, 0xfe, 0x46, 0x3b, 0x76, 0x04, 0x7c, 0xf8, 0x8b, 0xc7, 0x5f, 0x5e, 0x5d, 0xc3,
+    ]);
+    let given = s.split("return ").nth(1).and_then(|r| r.split(';').next()).expect("a result");
+    assert!(s.lines().find(|l| l.contains("= 0;")).is_some_and(|l| l.contains(given)), "{s}");
+}
+
+/// Two steps of one right after each other are one step of a word.
+#[test]
+fn a_step_of_two_bytes_is_one_step() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: mov word [si], 0; inc si; inc si; T: cmp si, [bp+6]; jb B; pop si; pop bp; ret
+    let s = steady(&[0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x06, 0xc7, 0x04, 0x00, 0x00, 0x46, 0x46, 0x3b, 0x76, 0x06, 0x72, 0xf5, 0x5e, 0x5d, 0xc3]);
+    assert_eq!(s.matches("++").count(), 1, "{s}");
+    assert!(!s.contains("+ 1"), "{s}");
+}
+
+/// What a pointer goes through one after another is as large as its steps.
+#[test]
+fn a_structure_is_as_large_as_the_steps_over_it() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: mov word [si+2], 0; add si, 10; T: cmp si, [bp+6]; jb B; pop si; pop bp; ret
+    let s = steady(&[
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x08, 0xc7, 0x44, 0x02, 0x00, 0x00, 0x83, 0xc6, 0x0a, 0x3b, 0x76, 0x06, 0x72, 0xf3, 0x5e, 0x5d, 0xc3,
+    ]);
+    assert!(s.contains("++") && !s.contains("+ 10"), "{s}");
+}
+
 /// A number in memory that's looked at and then changed is `p->n--`.
 #[test]
 fn a_place_is_changed_after_its_looked_at() {

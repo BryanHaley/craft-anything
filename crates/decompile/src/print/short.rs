@@ -4,7 +4,7 @@
 
 use super::Printer;
 use crate::tree::{self, Bin, Expr, Role, Source, Stmt, Ty, Var};
-use crate::types::Layout;
+use crate::types::{Layout, Types};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// An address as what it's counted from, an index with the size of what it counts, and a distance.
@@ -139,6 +139,50 @@ pub(super) fn elements(s: &Source, known: &BTreeMap<u32, (BTreeMap<Var, usize>, 
     found.into_iter().filter(|(v, _)| word(v) && !typed(v)).filter_map(|(v, t)| Some((v, t?))).collect()
 }
 
+/// How many bytes a variable is changed by, where that's a number of things of one size.
+fn step(v: Var, e: &Expr) -> Option<i64> {
+    match own_change(e, &|x| *x == Expr::Var(v))? {
+        (Bin::Add | Bin::Sub, Expr::Num(k, _)) => Some(k.abs()),
+        (Bin::Add | Bin::Sub, Expr::Bin(Bin::Mul, _, k)) => {
+            if let Expr::Num(k, _) = **k {
+                Some(k.abs())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// How large the structures are that variables go through one after another, by layout: as far as
+/// every one of a layout's steps, when that's no less than what's known to be in it.
+pub(super) fn strides(s: &Source, t: &Types, known: &BTreeMap<u32, (BTreeMap<Var, usize>, Vec<Layout>)>) -> BTreeMap<usize, i32> {
+    let Some((vars, more)) = known.get(&s.entry) else { return BTreeMap::new() };
+    let mut found: BTreeMap<usize, i64> = BTreeMap::new();
+    tree::each_stmt(&s.body, &mut |x| {
+        if let Stmt::Set(v, e) = x
+            && let Some(l) = vars.get(v)
+            && let Some(by) = step(*v, e)
+        {
+            // Two that differ leave the smaller only where it goes into the other.
+            found
+                .entry(*l)
+                .and_modify(|n| {
+                    *n = if by % *n == 0 {
+                        *n
+                    } else if *n % by.max(1) == 0 {
+                        by
+                    } else {
+                        1
+                    }
+                })
+                .or_insert(by.max(1));
+        }
+    });
+    let holds = |l: usize, n: i64| t.layout(l, more).is_some_and(|x| x.plain.is_none() && x.size() > 1 && i64::from(x.size()) <= n);
+    found.into_iter().filter(|(l, n)| *n < 0x4000 && holds(*l, *n)).map(|(l, n)| (l, n as i32)).collect()
+}
+
 impl Printer<'_> {
     /// What a variable points to one after another, when it's plainly that.
     fn element(&self, v: Var) -> Option<Ty> {
@@ -157,6 +201,22 @@ impl Printer<'_> {
                 _ if self.elements.contains_key(&v) => format!("{n} = ({} *){}", self.l.name(t), self.bare(e)),
                 _ => return None,
             });
+        }
+        if let (Some(o), Some(by), Some(size)) = (o, by, self.declared(v).and_then(|l| self.strides.get(&l)).map(|n| i64::from(*n)))
+            && step(v, e).is_some_and(|n| n % size == 0)
+        {
+            let by = match by {
+                Expr::Num(k, _) => Expr::num(k / size),
+                Expr::Bin(_, x, k) => match **k {
+                    Expr::Num(k, _) if k == size => (**x).clone(),
+                    Expr::Num(k, _) => Expr::bin(Bin::Mul, (**x).clone(), Expr::num(k / size)),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            // How large it is has to be said, whether anything in it's looked at or not.
+            self.declared(v).map(|l| self.full(l));
+            return Some(self.changed(&n, o, &by));
         }
         match (o, by) {
             (Some(o @ (Bin::Add | Bin::Sub)), Some(by)) if self.declared(v).is_some() => {

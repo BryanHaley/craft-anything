@@ -52,6 +52,12 @@ pub fn home(l: crate::ssa::Loc) -> Option<u32> {
     }
 }
 
+/// Whether an instruction and the next step SI or DI the same way by one: what's there between them
+/// is on the way to a step of two.
+pub fn halfway(b: Option<&[u8]>) -> bool {
+    matches!(b, Some([a @ (0x46 | 0x47 | 0x4e | 0x4f), b]) if a == b)
+}
+
 /// Whether a home is one a variable of the source has, and not a register things pass through.
 pub fn is_home(r: u32) -> bool {
     VARIABLES.contains(&r) || r >= BLOCKS

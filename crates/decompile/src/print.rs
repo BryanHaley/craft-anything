@@ -44,6 +44,8 @@ struct Printer<'a> {
     outside: BTreeSet<u32>,
     /// Variables that point to numbers one after another, and what each is ([`Language::short`]).
     elements: BTreeMap<Var, Ty>,
+    /// See [`short::strides`].
+    strides: BTreeMap<usize, i32>,
     /// Places on the stack that are arrays, and of what (the same).
     arrays: BTreeMap<Var, Ty>,
     used: RefCell<BTreeMap<String, String>>,
@@ -82,6 +84,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         loose: BTreeSet::new(),
         outside: BTreeSet::new(),
         elements: BTreeMap::new(),
+        strides: BTreeMap::new(),
         arrays: BTreeMap::new(),
         used: RefCell::default(),
         members: BTreeMap::new(),
@@ -91,6 +94,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         pr.vars.insert(s.entry, t.locals(s));
     }
     if l.short {
+        pr.strides = if !l.far { short::strides(s, t, &pr.vars) } else { BTreeMap::new() };
         pr.elements = if l.far { BTreeMap::new() } else { short::elements(s, &pr.vars) };
         pr.arrays = short::arrays(s);
     }
@@ -526,9 +530,10 @@ impl<'a> Printer<'a> {
 
     /// The structure's name where its fields are needed.
     fn full(&self, l: usize) -> String {
+        let whole = self.strides.get(&l).copied();
         let Some(l) = self.layout(l) else { return String::new() };
         if !self.used.borrow().contains_key(&l.name) {
-            let fields = l.members(&|x| self.star(x), None, self.l);
+            let fields = l.members(&|x| self.star(x), whole, self.l);
             self.used.borrow_mut().insert(l.name.clone(), fields);
         }
         l.name.clone()
@@ -545,7 +550,7 @@ impl<'a> Printer<'a> {
         if self.making || b % self.l.int() != 0 || l.plain.is_some() || self.thing(v).is_some() {
             return None;
         }
-        if l.size() == b as i32 {
+        if self.strides.get(&k).copied().unwrap_or_else(|| l.size()) == b as i32 {
             return Some(self.full(k));
         }
         let name = format!("{}_{b:x}", l.name);

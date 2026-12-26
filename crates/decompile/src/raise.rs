@@ -2582,7 +2582,7 @@ impl<'a> Raise<'a> {
                     }
                     let e = self.value(*i);
                     let from = self.node(self.s.resolve(*i));
-                    if self.s.step > 1 && matches!(from.kind, Kind::Const(_)) && from.block as usize == b {
+                    if self.s.step > 1 && from.block as usize == b {
                         early.insert(v, from.at);
                     }
                     if e != Expr::Var(v) {
@@ -2668,13 +2668,15 @@ impl<'a> Raise<'a> {
             body.extend(one_at_a_time(both).into_iter().map(|(v, e)| Stmt::Set(v, e)));
             // A number put in a variable is there from then on.
             for k in ats.len()..body.len() {
-                let Stmt::Set(v, Expr::Num(..)) = &body[k] else { continue };
-                let (v, Some(at)) = (*v, early.get(v)) else { continue };
+                let Stmt::Set(v, e) = &body[k] else { continue };
+                let (v, number, Some(at)) = (*v, matches!(e, Expr::Num(..)), early.get(v)) else { continue };
                 let to = ats.iter().position(|a| a > at).unwrap_or(ats.len());
-                if to < k && crate::merge::occurs(&body[to..k], v) == 0 {
+                if number && to < k && crate::merge::occurs(&body[to..k], v) == 0 {
                     let s = body.remove(k);
                     body.insert(to, s);
                     ats.insert(to, *at);
+                } else if k == ats.len() {
+                    ats.push(ats.last().map_or(*at, |l| *at.max(l)));
                 }
             }
             let end = match &block.end {
