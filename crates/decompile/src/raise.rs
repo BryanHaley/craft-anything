@@ -1809,7 +1809,7 @@ impl<'a> Raise<'a> {
                 let (name, gives) = match t {
                     Text::Fill => ("memset", Ty::Void),
                     Text::Copy => ("memcpy", Ty::Void),
-                    Text::Length => ("strlen", INT),
+                    Text::Length => ("strlen", if n.size == 8 { Ty::Int(8, false) } else { INT }),
                     Text::Compare => ("memcmp", INT),
                     Text::Order => ("strcmp", INT),
                 };
@@ -1891,6 +1891,12 @@ impl<'a> Raise<'a> {
 
     /// A floating-point number that's worked on as the whole number its bits are.
     fn bits(&self, e: Expr) -> Expr {
+        let whole = Ty::Int(8, true);
+        match &e {
+            Expr::Var(v) if self.p.wide && e.ty(&self.vars) == Ty::Float(8) => return Expr::At(whole, Box::new(Expr::Local(*v, 0))),
+            Expr::At(Ty::Float(8), p) if self.p.wide => return Expr::At(whole, p.clone()),
+            _ => {}
+        }
         if e.ty(&self.vars) != Ty::Float(4) {
             return e;
         }
@@ -2062,7 +2068,22 @@ impl<'a> Raise<'a> {
                     let x = if s == IntSign::Unsigned { self.unsigned(x) } else { self.signed(x) };
                     if n.size <= 4 { x } else { Expr::cast(Ty::Int(n.size, s == IntSign::Signed), x) }
                 }
-                IntOp::Carry(_) => Expr::bin(Bin::Lt, self.unsigned(Expr::bin(Bin::Add, a(), b())), self.unsigned(a())),
+                IntOp::Carry(_) => {
+                    let mut sum = Expr::bin(Bin::Add, a(), b());
+                    let size = self.node(n.ins[0]).size;
+                    if self.p.wide && size < 4 {
+                        sum = Expr::cast(Ty::Int(size, false), sum);
+                    }
+                    Expr::bin(Bin::Lt, self.unsigned(sum), self.unsigned(a()))
+                }
+                // Left by itself, whether a difference is too much is that its sign is the wrong one.
+                IntOp::Borrow if self.p.wide => {
+                    // Without a sign, as a compiler takes a difference with one never to go over.
+                    let size = self.node(n.ins[0]).size;
+                    let gap = Expr::bin(Bin::Sub, self.unsigned(a()), self.unsigned(b()));
+                    let less = Expr::bin(Bin::Lt, Expr::cast(Ty::Int(size, true), gap), Expr::num(0));
+                    Expr::bin(Bin::Ne, two(Bin::Lt), less)
+                }
                 IntOp::Borrow => two(Bin::Lt),
                 // With `or` around it, it moves bits and isn't a multiplication.
                 IntOp::ShiftLeft if self.p.object && self.doubled(n) => two(Bin::Shl),
@@ -2428,6 +2449,8 @@ impl<'a> Raise<'a> {
         let mut args: Vec<Expr> = ins
             .map(|i| match self.value(self.passed_small(i).unwrap_or(i)) {
                 e if widened(i) && small(&e) => Expr::Cast(INT, Box::new(e)),
+                // A number put in a register's low bytes only is one of that size.
+                e @ Expr::Num(..) if self.p.wide && self.node(i).size < 4 => Expr::Cast(Ty::Int(self.node(i).size, true), Box::new(e)),
                 e => e,
             })
             .collect();
@@ -2662,7 +2685,7 @@ impl<'a> Raise<'a> {
                     both.extend(new);
                     continue;
                 }
-                let sets = one_at_a_time(sets);
+                let sets = one_at_a_time(sets, self.s.code.is_empty().then_some(&mut self.vars));
                 ways.push((*t, sets));
             }
             // What every way sets to the same is set before they part.
@@ -2705,7 +2728,8 @@ impl<'a> Raise<'a> {
                 let stmts: Vec<Stmt> = sets.into_iter().map(|(v, e)| Stmt::Set(v, e)).collect();
                 if busy { edges.entry((b, *t)).or_default().extend(stmts) } else { body.extend(stmts) }
             }
-            body.extend(one_at_a_time(both).into_iter().map(|(v, e)| Stmt::Set(v, e)));
+            let both = one_at_a_time(both, self.s.code.is_empty().then_some(&mut self.vars));
+            body.extend(both.into_iter().map(|(v, e)| Stmt::Set(v, e)));
             // A number put in a variable is there from then on.
             for k in ats.len()..body.len() {
                 let Stmt::Set(v, e) = &body[k] else { continue };
@@ -2874,7 +2898,9 @@ impl<'a> Raise<'a> {
         }
         for a in &proto.params {
             let home = self.homes.iter().find(|h| h.1 == a.slot).map(|h| h.2);
-            let object = home.or_else(|| self.objects.iter().find(|o| o.0 == a.slot).map(|o| o.2));
+            // With the register read by itself and never put there, what's in its place is a variable.
+            let other = self.p.wide && self.params.contains_key(&a.slot);
+            let object = home.or_else(|| self.objects.iter().find(|o| o.0 == a.slot && !other).map(|o| o.2));
             if let Some(v) = object {
                 self.vars[v].role = Role::Param(out.len() as u32);
             }
@@ -2969,16 +2995,29 @@ impl Life {
 }
 
 /// Put sets that happen together into an order in which none spoils another.
-fn one_at_a_time(mut sets: Vec<(Var, Expr)>) -> Vec<(Var, Expr)> {
+/// With `vars`, one value of several that go round is kept in a variable of its own.
+fn one_at_a_time(mut sets: Vec<(Var, Expr)>, mut vars: Option<&mut Vec<Slot>>) -> Vec<(Var, Expr)> {
     let mut out = Vec::new();
+    let uses = |v: Var, e: &Expr| {
+        let mut found = false;
+        e.each(&mut |x| found |= *x == Expr::Var(v));
+        found
+    };
     while !sets.is_empty() {
-        let uses = |v: Var, e: &Expr| {
-            let mut found = false;
-            e.each(&mut |x| found |= *x == Expr::Var(v));
-            found
-        };
-        let k = (0..sets.len()).find(|k| sets.iter().enumerate().all(|(j, (_, e))| j == *k || !uses(sets[*k].0, e))).unwrap_or(0);
-        out.push(sets.remove(k));
+        let free = (0..sets.len()).find(|k| sets.iter().enumerate().all(|(j, (_, e))| j == *k || !uses(sets[*k].0, e)));
+        if let (None, Some(vars)) = (free, vars.as_deref_mut()) {
+            let (old, kept) = (sets[0].0, vars.len());
+            vars.push(Slot { role: Role::Local, ty: vars[old].ty });
+            out.push((kept, Expr::Var(old)));
+            for (_, e) in sets.iter_mut().skip(1) {
+                e.each_mut(&mut |x| {
+                    if *x == Expr::Var(old) {
+                        *x = Expr::Var(kept);
+                    }
+                });
+            }
+        }
+        out.push(sets.remove(free.unwrap_or(0)));
     }
     out
 }

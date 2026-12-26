@@ -642,8 +642,10 @@ impl<'a> Printer<'a> {
                 let own = format!("&{}", self.var(*v));
                 if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
             }
+            Expr::Global(a) if self.l.wide && self.scalars.contains_key(a) => format!("({})&DAT_{a:08x}", self.star(l)),
             Expr::Global(a) => format!("({})DAT_{a:08x}", self.star(l)),
             Expr::Var(v) if !self.inside => format!("({}){}", self.star(l), self.var(*v)),
+            _ if self.l.wide => format!("({}){}", self.star(l), self.away(e).unwrap_or_else(|| self.tight(e))),
             _ => format!("({}){}", self.star(l), self.tight(e)),
         };
         if rank > 11 { format!("({s})") } else { s }
@@ -1436,8 +1438,46 @@ impl<'a> Printer<'a> {
             Some((s, own, None)) if own == t => s,
             Some((s, ..)) => format!("*({} *)&{s}", self.l.name(t)),
             None if self.l.short => self.at_short(t, a),
-            None => format!("*({} *){}", self.l.name(t), self.tight(a)),
+            None if !self.l.wide => format!("*({} *){}", self.l.name(t), self.tight(a)),
+            None => format!("*({} *){}", self.l.name(t), self.away(a).unwrap_or_else(|| self.tight(a))),
         }
+    }
+
+    /// The type something has as it's declared.
+    fn shown(&self, e: &Expr) -> Ty {
+        match e {
+            Expr::At(t, a) => self.lvalue(a).map(|l| l.1).filter(|own| own.size() == t.size()).unwrap_or(*t),
+            e => self.ty(e),
+        }
+    }
+
+    /// Whether a sum starts from a pointer.
+    fn leads(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(v) => self.declared(*v).is_some(),
+            Expr::Bin(Bin::Add, a, b) => self.leads(a) != self.leads(b),
+            Expr::Bin(Bin::Sub, a, b) => self.leads(a) && !self.leads(b),
+            _ => false,
+        }
+    }
+
+    /// So many bytes from a pointer, which some compilers keep apart from a sum of numbers.
+    fn away(&self, e: &Expr) -> Option<String> {
+        let e = match e {
+            Expr::Cast(Ty::Int(8, _), x) if self.ty(x).size() == 8 => x,
+            e => e,
+        };
+        let Expr::Bin(o, a, b) = e else { return None };
+        let from = |x: &Expr| match x {
+            Expr::Var(v) => Some(format!("(char *){}", self.var(*v))),
+            x => self.away(x),
+        };
+        let s = match (o, self.leads(a), self.leads(b)) {
+            (Bin::Add | Bin::Sub, true, false) => format!("{} {} {}", from(a)?, o.text(), self.e(b, 10)),
+            (Bin::Add, false, true) => format!("{} + {}", self.e(a, 9), from(b)?),
+            _ => return None,
+        };
+        Some(format!("({s})"))
     }
 
     fn e(&self, e: &Expr, rank: u8) -> String {
@@ -1447,6 +1487,7 @@ impl<'a> Printer<'a> {
             Expr::Num(v, t) => wrap(self.l.number(*v, *t), if *v < 0 { 11 } else { 20 }),
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
             Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s, self.l.returns)), 11),
+            Expr::Global(a) if self.l.wide && self.scalars.contains_key(a) => wrap(format!("({word})&DAT_{a:08x}"), 11),
             Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("({word}){}", self.name_of(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
@@ -1553,6 +1594,14 @@ impl<'a> Printer<'a> {
                 let byte = matches!(&**a, Expr::Bin(Bin::And, x, _) if self.ty(x).size() == 1);
                 if self.l.short && *o == Bin::Eq && !byte && matches!(ta, Ty::Int(4, _)) && matches!(**b, Expr::Num(0, _)) {
                     return wrap(format!("!{}", self.tight(a)), 11);
+                }
+                // A small number declared without a sign is never below zero.
+                if self.l.wide
+                    && matches!(o, Bin::Eq | Bin::Ne)
+                    && let (Ty::Int(n @ (1 | 2), false), Expr::Num(v @ ..0, t)) = (self.shown(a), &**b)
+                {
+                    let v = Expr::Num(v & ((1 << (8 * n)) - 1), *t);
+                    return wrap(format!("{} {} {}", side(a, ta, tb, r), o.text(), self.e(&v, r + 1)), r);
                 }
                 // Half a number of two words is sixteen bits, thirty-two here.
                 if self.l.short && matches!(o, Bin::Shl | Bin::Shr) && ta.size() == 8 && **b == Expr::num(32) {

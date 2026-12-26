@@ -97,9 +97,16 @@ impl Any {
         program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?.with_words(short)))).collect();
         front.name(&program.names, lifter);
         program.upper_first = front.upper_first;
-        if front.abi.flags {
-            let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !matches!(x.form, Form::Branch { .. } | Form::ThumbCall);
-            program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
+        if front.abi.flags || front.abi.vectors {
+            let code = |x: &&Fix| {
+                laid.image.is_code(x.at)
+                    && !x.slot
+                    && !matches!(x.form, Form::Branch { .. } | Form::ThumbCall)
+                    && !(front.abi.vectors && laid.missing.contains_key(&x.symbol))
+            };
+            // An address that counts from the end of its place is written as four less.
+            let to = |x: &Fix| if matches!(x.form, Form::Far(..)) && front.abi.vectors { x.to().wrapping_add(4) } else { x.to() };
+            program.near = laid.fixes.values().filter(code).map(to).collect();
         }
         front.plain = language.habits.plain || front.abi.short;
         front.spares = language.habits.spares;
@@ -1401,6 +1408,8 @@ fn past(c: &Code, a: u32) -> u32 {
 
 /// Whether bytes are only what fills the room between functions.
 fn padding(b: &[u8]) -> bool {
+    // Some assemblers begin with one-byte instructions that do nothing.
+    let b = &b[b.iter().take_while(|x| **x == 0x90).count()..];
     b.iter().all(|x| matches!(x, 0 | 0x90 | 0xcc)) || b.starts_with(&[0x66]) || b.starts_with(&[0x0f, 0x1f]) || b.starts_with(&[0x2e]) || b.starts_with(&[0x8d])
 }
 
