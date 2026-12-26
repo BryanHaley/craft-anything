@@ -33,12 +33,21 @@ pub struct Maker {
     pub link: Option<Vec<String>>,
     /// Commands one after another, where one doesn't do it all.
     pub steps: Option<Vec<Vec<String>>>,
+    /// One command that compiles every source in `{dir}` at once, where starting it takes longer
+    /// than that (a whole computer of the time, emulated). It writes `uN.o` and `uN.log`.
+    pub all: Option<Vec<String>>,
+    /// One command for many files, where starting it takes longer than compiling: their names go
+    /// after it, and it makes each one's `.o` and `.log` itself. Linux only.
+    pub batch: Option<Vec<String>>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub common_flags: Vec<String>,
     /// Its calling convention's name, when not its processor's usual one.
     pub abi: Option<String>,
+    /// When the first compiler of its line came out (GCC 13.1 for a 13.4 that stands for them all):
+    /// nothing older can be from any of them. As [`crate::dated::Made::date`] is written.
+    pub since: Option<String>,
     /// Why it must not be started: it needs a licence there is none for.
     pub held: Option<String>,
     /// Spells a whole number of eight bytes `__int64`.
@@ -51,6 +60,9 @@ pub struct Unit {
     pub text: String,
     pub cpp: bool,
 }
+
+/// The most time a command for every source takes.
+const AT_ONCE: Duration = Duration::from_secs(45 * 60);
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -84,6 +96,15 @@ impl Maker {
 
     /// What it does with these flags that tells what its code came from.
     pub fn habits(&self, processor: &str, flags: &[String]) -> Habits {
+        if processor == crate::short::NAME {
+            // Borland's `-O` only shortens jumps; what works on the whole function came with 3.0.
+            let whole =
+                |f: &String| if self.is_visual() { f.starts_with("/O") && !f.starts_with("/Od") } else { f.len() > 2 && f.starts_with("-O") && f != "-Od" };
+            let alone = flags.iter().any(whole);
+            let rereads = alone || flags.iter().any(|f| f == "-Z");
+            let tails = flags.iter().any(|f| optimises(f));
+            return Habits { leaves: true, last: true, alone, tails, rereads, plain: !flags.iter().any(|f| optimises(f)), ..Habits::NONE };
+        }
         let is = |n: &str| self.id.contains(n);
         let ido = self.family == "ido" || self.id.starts_with("ido");
         let visual = self.is_visual();
@@ -149,6 +170,7 @@ impl Maker {
                 _ if clang || since([3, 4]) => Some("static __attribute__((noinline)) "),
                 _ => None,
             },
+            alone: false,
             next: gcc && !clang && !since([3, 0]),
             bare: (gcc && !clang && modern).then_some(if x86 && self.family.starts_with("mingw") { "_" } else { "" }),
         }
@@ -156,6 +178,18 @@ impl Maker {
 
     /// How it takes C, for a processor's code.
     pub fn language(&self, processor: &str, flags: &[String]) -> Language {
+        if processor == crate::short::NAME {
+            return Language {
+                long: "long",
+                unsigned_long: "unsigned long",
+                suffix: "L",
+                byte: "char",
+                short: true,
+                far: flags.iter().any(|f| ["-mc", "-ml", "-mh", "/AC", "/AL", "/AH"].contains(&f.as_str())),
+                habits: self.habits(processor, flags),
+                ..PLAIN
+            };
+        }
         let visual = self.is_visual();
         let wide = matches!(processor, "x64" | "arm64") || processor == "powerpc64" && !visual;
         // Every GCC and Clang since 3 has a name for it.
@@ -176,7 +210,7 @@ impl Maker {
         let aligns = !never.1.is_empty() && matches!(processor, "arm" | "thumb");
         // Not every one has it: those only say so.
         let ours = if never.1.is_empty() { "" } else { " __attribute__((visibility(\"hidden\")))" };
-        let plain = Language { size, never, aligns, ours, habits: self.habits(processor, flags), ..PLAIN };
+        let plain = Language { size, never, aligns, ours, returns: self.family == "mpw", habits: self.habits(processor, flags), ..PLAIN };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
     }
 
@@ -227,15 +261,36 @@ impl Maker {
         };
         let flags: Vec<String> = flags.iter().map(flag).collect();
         let mut commands = Vec::new();
+        let at_once = self.all.as_ref();
         for (k, u) in units.iter().enumerate() {
             let name = format!("u{k}.{}", if u.cpp { "cpp" } else { "c" });
             if let Err(e) = std::fs::write(dir.join(&name), &u.text) {
                 return fail(format!("{name}: {e}"));
             }
+            if at_once.is_some() {
+                continue;
+            }
             let Some(c) = self.commands(u, &flags, &dir, &format!("u{k}")) else { return fail(format!("{} says no command", self.id)) };
             commands.push(c);
         }
-        let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
+        let said = match &self.batch {
+            Some(b) if self.is_linux() => {
+                // As many at a time as anything else is.
+                let names: Vec<String> = (0..units.len()).map(|k| format!("u{k}")).collect();
+                let one = |l: &[String]| {
+                    let line = b.iter().map(|a| self.fill(a, &Self::apart(&dir)).replace("{flags}", &flags.join(" ")));
+                    vec![line.chain(l.iter().cloned()).collect()]
+                };
+                self.in_linux(&dir, &names.chunks(units.len().div_ceil(3).max(1)).map(one).collect::<Vec<_>>());
+                names
+                    .iter()
+                    .map(|n| std::fs::read(dir.join(format!("{n}.log"))).map_or_else(|_| String::new(), |b| String::from_utf8_lossy(&b).into_owned()))
+                    .collect()
+            }
+            _ if at_once.is_some() => at_once.map(|line| self.together(&dir, line, &flags, units.len())).unwrap_or_default(),
+            _ if self.is_linux() => self.in_linux(&dir, &commands),
+            _ => self.here(&dir, &commands),
+        };
         let out = said
             .into_iter()
             .enumerate()
@@ -303,6 +358,28 @@ impl Maker {
             said
         };
         commands.par_iter().map(run).collect()
+    }
+
+    /// Every source by one command.
+    fn together(&self, dir: &Path, line: &[String], flags: &[String], count: usize) -> Vec<String> {
+        let here = dir.display().to_string().replace('\\', "/");
+        let mut all = Vec::new();
+        for a in line {
+            if a == "{flags}" {
+                all.extend(flags.iter().cloned());
+            } else {
+                all.push(self.fill(a, &here));
+            }
+        }
+        let Some((program, args)) = all.split_first() else { return vec!["an empty command".into(); count] };
+        let ran = Process::new(PathBuf::from(program)).args(args).cwd(dir).timeout(AT_ONCE).stdout_cap(1 << 20).run();
+        let trouble = match ran {
+            Ok(o) => o.stdout_text() + &o.stderr_text(),
+            Err(e) => e.message,
+        };
+        let said =
+            |k: usize| std::fs::read(dir.join(format!("u{k}.log"))).map(|b| String::from_utf8_lossy(&b).into_owned()).ok().filter(|t| !t.trim().is_empty());
+        (0..count).map(|k| said(k).unwrap_or_else(|| trouble.clone())).collect()
     }
 
     /// All in one go: starting Linux takes longer than compiling. It's done in a folder of Linux's

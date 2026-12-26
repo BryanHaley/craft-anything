@@ -240,6 +240,19 @@ fn an_older_object_is_read() {
     assert!((0..230).all(|n| craft_anything_decompile::laid::read(&b[..n]).is_err()));
 }
 
+/// An argument put back into its register for a call, after ways with other calls met, is passed.
+#[test]
+fn an_argument_put_back_is_passed() {
+    // addiu sp, sp, -24; sw ra, 20(sp); sw s0, 16(sp); beq a0, zero, L; move s0, a0; jal +0x100; li a0, 1;
+    // L: jal +0x100; move a0, s0; lw ra, 20(sp); lw s0, 16(sp); jr ra; addiu sp, sp, 24
+    let code = [
+        0x27bd_ffe8, 0xafbf_0014, 0xafb0_0010, 0x1080_0003, 0x0080_8021, 0x0c10_0440, 0x2404_0001, 0x0c10_0440, 0x0200_2021, 0x8fbf_0014, 0x8fb0_0010, RETURN,
+        0x27bd_0018,
+    ];
+    let s = mips(&code);
+    assert!(s.contains("(1);") && s.contains("(a1);"), "{s}");
+}
+
 /// Names of the functions a compiler calls for fractions end alike whether they compare or convert.
 #[test]
 fn a_conversion_is_no_comparison() {
@@ -280,6 +293,84 @@ fn a_plain_function_has_no_signs() {
     // mov eax, [esp+4]; imul eax, eax, 7; test eax, eax; jne +2; dec eax; nop; ret
     let s = signs(&[0x8b, 0x44, 0x24, 4, 0x6b, 0xc0, 7, 0x85, 0xc0, 0x75, 2, 0x48, 0x90, 0xc3]);
     assert!(s.shield.is_empty() && s.hand.is_empty() && s.watch.is_empty(), "{s:?}");
+}
+
+/// 16-bit x86 code, in the language of its compilers.
+fn short(code: &[u8]) -> String {
+    let l = lifter("x86-16").expect("a processor");
+    let mut laid = laid("x86-16", false, code);
+    laid.image.short = true;
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, ..PLAIN };
+    let any = Any::new(laid, None, language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
+}
+
+/// A word is an `int` and an address takes one: `int f(int *a, int n)`.
+#[test]
+fn a_word_of_two_bytes_is_an_int() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; mov ax, [bx+2]; add ax, [bp+6]; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x8b, 0x47, 0x02, 0x03, 0x46, 0x06, 0x5d, 0xc3]);
+    assert!(s.contains("int sub_") && s.contains("a1") && s.contains("a2") && !s.contains("a3"), "{s}");
+    assert!(!s.contains("short") && !s.contains("long"), "{s}");
+}
+
+/// Both halves of a number are one `long`: added, compared and given back.
+#[test]
+fn two_words_are_a_long() {
+    // push bp; mov bp, sp; mov ax, [bp+4]; mov dx, [bp+6]; add ax, [bp+8]; adc dx, [bp+10]; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x46, 0x04, 0x8b, 0x56, 0x06, 0x03, 0x46, 0x08, 0x13, 0x56, 0x0a, 0x5d, 0xc3]);
+    assert!(s.contains("long sub_") && s.contains("return a1 + a2;"), "{s}");
+    // push bp; mov bp, sp; mov ax, [bp+6]; mov dx, [bp+4]; cmp ax, [bp+10]; jg L; jl M; cmp dx, [bp+8]; jae L;
+    // M: mov ax, 1; jmp E; L: xor ax, ax; E: pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x8b, 0x46, 0x06, 0x8b, 0x56, 0x04, 0x3b, 0x46, 0x0a, 0x7f, 0x0c, 0x7c, 0x05, 0x3b, 0x56, 0x08, 0x73, 0x05, 0xb8, 0x01, 0x00, 0xeb,
+        0x02, 0x33, 0xc0, 0x5d, 0xc3,
+    ]);
+    assert!(s.contains("a1 < a2") || s.contains("a1 >= a2") || s.contains("a2 > a1"), "{s}");
+}
+
+/// An address with a segment is a `far` one, and what's read there isn't in near data.
+#[test]
+fn a_segment_makes_an_address_far() {
+    // push bp; mov bp, sp; les bx, [bp+4]; mov al, es:[bx+2]; mov ah, 0; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0xc4, 0x5e, 0x04, 0x26, 0x8a, 0x47, 0x02, 0xb4, 0x00, 0x5d, 0xc3]);
+    assert!(s.contains("char far *a1") && !s.contains("a2"), "{s}");
+}
+
+/// What's added to a pointer before its old value is used is added right after: `*p++`.
+#[test]
+fn a_pointer_is_stepped_where_its_used() {
+    // push bp; mov bp, sp; push si; push di; mov si, [bp+4]; mov di, [bp+6];
+    // L: mov bx, di; inc di; mov al, [bx]; mov bx, si; inc si; mov [bx], al; or al, al; jne L; pop di; pop si; pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x56, 0x57, 0x8b, 0x76, 0x04, 0x8b, 0x7e, 0x06, 0x8b, 0xdf, 0x47, 0x8a, 0x07, 0x8b, 0xde, 0x46, 0x88, 0x07, 0x0a, 0xc0, 0x75, 0xf2,
+        0x5f, 0x5e, 0x5d, 0xc3,
+    ]);
+    assert_eq!(s.matches("++").count(), 2, "{s}");
+    assert!(s.starts_with("void") || s.contains("\nvoid"), "{s}");
+}
+
+/// A body right before its loop's test is more than the step of a `for`.
+#[test]
+fn a_loops_body_stays_in_it() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: mov word [si], 0; inc si; inc si; T: cmp si, [bp+6]; jb B;
+    // pop si; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x06, 0xc7, 0x04, 0x00, 0x00, 0x46, 0x46, 0x3b, 0x76, 0x06, 0x72, 0xf5, 0x5e, 0x5d, 0xc3]);
+    assert_eq!(s.matches("= 0;").count(), 1, "{s}");
+}
+
+/// A word is widened to be read, and what that put above it is nowhere in memory.
+#[test]
+fn a_word_has_nothing_above_it() {
+    // push bp; mov bp, sp; mov dx, [bp+4]; mov ax, dx; mov cx, dx; mov al, ah; mov dx, ax; mov al, dl; mov ah, cl; pop bp; ret
+    let l = lifter("x86-16").expect("a processor");
+    let code = [0x55, 0x8b, 0xec, 0x8b, 0x56, 0x04, 0x8b, 0xc2, 0x8b, 0xca, 0x8a, 0xc4, 0x8b, 0xd0, 0x8a, 0xc2, 0x8a, 0xe1, 0x5d, 0xc3];
+    let mut laid = laid("x86-16", false, &code);
+    laid.image.short = true;
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, ..PLAIN };
+    let any = Any::new(laid, None, language, &l).expect("a convention");
+    let text = any.decompile(&l).remove(0).text.unwrap_or_default();
+    assert!(!text.contains("(int *)&a1)[1]"), "{text}");
 }
 
 /// ARM's instructions done under a condition and its opposite are the two sides of one `if`.
@@ -327,4 +418,51 @@ fn a_number_among_the_code_is_a_number() {
 
 fn words(all: &[u32], big: bool) -> Vec<u8> {
     all.iter().flat_map(|w| if big { w.to_be_bytes() } else { w.to_le_bytes() }).collect()
+}
+
+/// A pointer stepped first in a loop is stepped after what's read behind it.
+#[test]
+fn a_step_moved_to_the_end_is_after_the_last_look() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; mov dx, [bp+6]; xor cx, cx; jmp T; B: add si, 2; add cx, [si-2];
+    // T: mov ax, dx; dec dx; or ax, ax; jne B; mov ax, cx; pop si; pop bp; ret
+    let code = [
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0x8b, 0x56, 0x06, 0x33, 0xc9, 0xeb, 0x06, 0x83, 0xc6, 0x02, 0x03, 0x4c, 0xfe, 0x8b, 0xc2, 0x4a, 0x0b, 0xc0,
+        0x75, 0xf3, 0x8b, 0xc1, 0x5e, 0x5d, 0xc3,
+    ];
+    let l = lifter("x86-16").expect("a processor");
+    let mut laid = laid("x86-16", false, &code);
+    laid.image.short = true;
+    let habits = Habits { alone: true, ..PLAIN.habits };
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, habits, ..PLAIN };
+    let s = Any::new(laid, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source");
+    let (step, look) = (s.find("a1++"), s.find("*a1"));
+    assert!(s.contains("*a1++") || s.contains("[-1]") || look < step, "{s}");
+}
+
+/// ESI has no name for its lowest byte: bringing it to EAX to store that gives nothing back.
+#[test]
+fn a_byte_put_away_is_not_given_back() {
+    // push esi; mov esi, [esp+8]; mov eax, esi; mov ecx, [esp+12]; mov [ecx], al; pop esi; ret
+    let away = source("x86", false, &[0x56, 0x8b, 0x74, 0x24, 0x08, 0x89, 0xf0, 0x8b, 0x4c, 0x24, 0x0c, 0x88, 0x01, 0x5e, 0xc3]);
+    assert!(away.contains("void sub_") && !away.contains("return"), "{away}");
+    // The same without the store: then it's for the caller.
+    let back = source("x86", false, &[0x56, 0x8b, 0x74, 0x24, 0x08, 0x89, 0xf0, 0x5e, 0xc3]);
+    assert!(back.contains("return a1;"), "{back}");
+}
+
+/// A jump out of the function on a condition leaves the other way as it was.
+#[test]
+fn a_way_out_on_a_condition_is_one_of_two() {
+    // cmp dword ptr [esp+4], 7; ja out of here; mov eax, [esp+4]; ret
+    let s = source("x86", false, &[0x83, 0x7c, 0x24, 0x04, 0x07, 0x0f, 0x87, 0x00, 0x10, 0x00, 0x00, 0x8b, 0x44, 0x24, 0x04, 0xc3]);
+    assert!(s.contains("if (") && s.contains("return a1;"), "{s}");
+}
+
+/// An argument that's kept while something else is called is still the next call's.
+#[test]
+fn an_argument_put_back_is_given() {
+    // addiu sp, -24; sw ra, 20(sp); sw s0, 16(sp); jal A; move s0, a0; jal B; move a0, s0; lw ra;
+    // lw s0; jr ra; addiu sp, 24
+    let s = mips(&[0x27bd_ffe8, 0xafbf_0014, 0xafb0_0010, 0x0c10_2000, 0x0080_8021, 0x0c10_2400, 0x0200_2021, 0x8fbf_0014, 0x8fb0_0010, RETURN, 0x27bd_0018]);
+    assert!(s.contains("sub_00409000(a1)"), "{s}");
 }

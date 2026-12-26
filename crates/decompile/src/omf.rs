@@ -318,10 +318,12 @@ impl Module {
     fn laid(self, member: String) -> Result<Laid, String> {
         let mut l = Laid { member, ..Laid::default() };
         let code = |s: &Segment| s.class.ends_with("CODE") || s.class.is_empty() && s.name.to_uppercase().contains("TEXT");
-        if self.segments.iter().any(|s| code(s) && s.size > 0 && !s.wide) {
-            return Err("code for 16-bit programs, which isn't read yet".into());
+        let short = self.segments.iter().any(|s| code(s) && s.size > 0 && !s.wide);
+        if short && self.segments.iter().any(|s| code(s) && s.size > 0 && s.wide) {
+            return Err("code of 16 and of 32 bits".into());
         }
-        l.processor = "x86";
+        l.processor = if short { crate::short::NAME } else { "x86" };
+        l.image.short = short;
         // What only a debugger reads isn't in memory.
         let debug = |s: &Segment| s.name.starts_with("$$") || s.class.contains("DEB") || s.class.contains("DWARF");
         let rank = |s: &Segment| match () {
@@ -341,9 +343,21 @@ impl Module {
                 at = at.next_multiple_of(0x1000);
             }
             at = at.next_multiple_of(s.align.max(16));
-            let data = &s.data[..s.given as usize];
+            let mut data = s.data[..s.given as usize].to_vec();
+            // Microsoft's says it's longer than what it gives.
+            if short && code(s) {
+                data.resize(s.size as usize, 0);
+            }
             let offset = l.image.data.len() as u32;
-            l.image.sections.push(Section { name: s.name.clone(), va: at, size: s.size, offset, raw: s.given, code: code(s), writable: rank(s) >= 2 });
+            l.image.sections.push(Section {
+                name: s.name.clone(),
+                va: at,
+                size: s.size,
+                offset,
+                raw: data.len() as u32,
+                code: code(s),
+                writable: rank(s) >= 2,
+            });
             l.image.data.extend(data);
             placed.insert(*k, at);
             at = at.checked_add(s.size).ok_or("too big")?;
@@ -375,7 +389,14 @@ impl Module {
         l.functions.dedup_by_key(|f| f.at);
         for x in self.fixups {
             let Some(at) = placed.get(&x.segment).map(|b| b.wrapping_add(x.at)) else { continue };
+            let name = |t: Target| if let Target::Outside(k) = t { self.outside.get(k).map(|o| o.0.as_str()) } else { None };
+            // Tells the linker which instructions do fractions, and nothing about places.
+            if short && name(x.target).is_some_and(crate::short::marks) {
+                continue;
+            }
             let form = match (x.location, x.relative) {
+                (1 | 5 | 3, false) if short => Form::Whole(2),
+                (2, false) if short => Form::Segment,
                 (9 | 13, false) => Form::Whole(4),
                 (9 | 13, true) => Form::Far(4, 4),
                 (1 | 5, true) => Form::Far(2, 2),
@@ -393,7 +414,17 @@ impl Module {
             let Some(symbol) = symbol else { continue };
             let start = l.image.section(at).map(|s| (s.offset + at - s.va) as usize).ok_or("a relocation outside its segment")?;
             let held = form.held(ORDER, &l.image.data, start).ok_or("a relocation outside its segment")?;
-            l.fixes.insert(at, Fix { at, form, kind: u32::from(x.location), name, symbol, add: held.wrapping_add(i64::from(x.add as i32)), slot: false });
+            let fix = Fix { at, form, kind: u32::from(x.location), name, symbol, add: held.wrapping_add(i64::from(x.add as i32)), slot: false };
+            if x.location == 3 {
+                l.fixes.insert(at + 2, Fix { at: at + 2, form: Form::Segment, add: 0, ..fix.clone() });
+            }
+            if short && form != Form::Segment {
+                l.image.near.insert(at, fix.to());
+            }
+            l.fixes.insert(at, fix);
+        }
+        if short {
+            crate::short::unnamed(&mut l);
         }
         laid::fill(&mut l, ORDER, at.next_multiple_of(0x1000))?;
         Ok(l)

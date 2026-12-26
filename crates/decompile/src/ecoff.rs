@@ -7,18 +7,18 @@ use std::collections::BTreeMap;
 /// More than any object has.
 const MOST: usize = 1 << 20;
 
-/// Which order of bytes a file has and the instructions it's for, when it's one.
-fn kind(b: &[u8]) -> Option<(bool, u32)> {
-    let magic = |big: bool| Order { big }.get(b, 0, 2);
-    let isa = |m: u64, known: [u64; 3]| known.iter().position(|k| *k == m).map(|n| (n as u32) << 28);
-    if let Some(f) = isa(magic(true)?, [0x160, 0x163, 0x140]) {
-        return Some((true, f));
-    }
-    isa(magic(false)?, [0x162, 0x166, 0x142]).map(|f| (false, f))
+/// Whether a file's own tables, and what's in its sections, have the upper byte first, and the
+/// instructions it's for, when it's one. A compiler for the other order leaves the tables in its own.
+fn kind(b: &[u8]) -> Option<(bool, bool, u32)> {
+    [true, false].into_iter().find_map(|tables| {
+        let magic = Order { big: tables }.get(b, 0, 2)?;
+        let isa = |known: [u64; 3]| known.iter().position(|k| *k == magic).map(|n| (n as u32) << 28);
+        isa([0x160, 0x163, 0x140]).map(|f| (tables, true, f)).or_else(|| isa([0x162, 0x166, 0x142]).map(|f| (tables, false, f)))
+    })
 }
 
 pub fn is(b: &[u8]) -> bool {
-    let sound = |(big, _): (bool, u32)| {
+    let sound = |(big, ..): (bool, bool, u32)| {
         let get = |at: usize, n: u8| Order { big }.get(b, at, n);
         let table = get(8, 4)? as usize;
         // The table of symbols has a number of its own.
@@ -93,8 +93,9 @@ fn kept_in(class: u8) -> Option<&'static str> {
 
 /// The same object as ELF has it.
 pub fn as_elf(b: &[u8]) -> Result<Vec<u8>, String> {
-    let (big, isa) = kind(b).ok_or("not such an object")?;
-    let f = File { b, order: Order { big } };
+    let (tables_big, big, isa) = kind(b).ok_or("not such an object")?;
+    let f = File { b, order: Order { big: tables_big } };
+    let data_order = Order { big };
     let gp = f.number(20 + 52, 4)?;
     let mut sections = Vec::new();
     let mut tables = Vec::new();
@@ -143,12 +144,12 @@ pub fn as_elf(b: &[u8]) -> Result<Vec<u8>, String> {
         let mut list = Vec::new();
         for n in 0..*count {
             let (at, w) = (f.number(from + 8 * n, 4)?, f.number(from + 8 * n + 4, 4)?);
-            let (index, kind, outside) = if big { (w >> 8, w >> 1 & 15, w & 1 == 1) } else { (w & 0x00ff_ffff, w >> 27 & 15, w >> 31 == 1) };
+            let (index, kind, outside) = if tables_big { (w >> 8, w >> 1 & 15, w & 1 == 1) } else { (w & 0x00ff_ffff, w >> 27 & 15, w >> 31 == 1) };
             list.push((at.wrapping_sub(sections[k].start), index, kind, outside));
         }
         let mut data = sections[k].data.clone().unwrap_or_default();
         let old = data.clone();
-        let word = |at: u32| f.order.get(&old, at as usize, 4).map(|v| v as u32).ok_or("a place outside its section");
+        let word = |at: u32| data_order.get(&old, at as usize, 4).map(|v| v as u32).ok_or("a place outside its section");
         let mut fixes = Vec::new();
         for (n, (at, index, kind, outside)) in list.iter().enumerate() {
             let (to, start) = if *outside {

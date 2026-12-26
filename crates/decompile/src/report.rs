@@ -3,6 +3,7 @@
 //! the report is given back.
 
 use crate::any::{Any, lifter, mode};
+use crate::dated::{self, Made};
 use crate::laid::{self, Laid};
 use crate::language::{Language, PLAIN};
 use crate::linked;
@@ -11,8 +12,9 @@ use crate::signs;
 use crate::style::{self, Known};
 use crate::which::{Setting, Trial, Tried};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::SystemTime;
 
 /// How many compilers go on from how the code looks to being tried.
 const TRIED: usize = 12;
@@ -42,6 +44,10 @@ pub struct Report {
     /// `object`, `static library`, `shared library` or `program`.
     pub kind: String,
     pub functions: usize,
+    /// When it was made at the latest, and what says so.
+    pub made: Option<Made>,
+    /// Compilers its code could be from that came out only after that.
+    pub too_new: Vec<String>,
     /// The likeliest by how the code is written, the nearest first.
     pub like: Vec<Like>,
     /// What came of trying those, the best first: the first `ties` can't be told apart.
@@ -76,6 +82,25 @@ pub struct Compilers {
     pub known: Vec<Known>,
     /// Those that are here, each with the settings its family has.
     pub makers: Vec<(Maker, Vec<Setting>)>,
+    /// When each compiler's line came out, for those where that's known.
+    pub since: BTreeMap<String, String>,
+}
+
+/// What's known of when a file was made, besides what's in it.
+#[derive(Debug, Clone, Default)]
+pub struct When {
+    /// As someone states it: it counts for more than anything the file says.
+    pub stated: Option<String>,
+    /// The times its file system has for it.
+    pub times: Vec<SystemTime>,
+}
+
+impl When {
+    /// The times of a file on disk.
+    pub fn of(path: &Path) -> Self {
+        let times = std::fs::metadata(path).ok().into_iter().flat_map(|m| [m.modified().ok(), m.created().ok()]).flatten().collect();
+        Self { stated: None, times }
+    }
 }
 
 impl Compilers {
@@ -99,8 +124,10 @@ impl Compilers {
         }
         // The settings for a compiler are those of the longest name its own starts with.
         let own = |m: &Maker| settings.iter().filter(|s| m.id.starts_with(s.0.as_str())).max_by_key(|s| s.0.len()).map(|s| s.1.clone()).unwrap_or_default();
-        let makers = texts("manifest").into_iter().filter_map(|t| serde_json::from_str::<Maker>(&t).ok()).filter(|m| m.held.is_none());
-        Ok(Self { known, makers: makers.map(|m| (own(&m), m)).map(|(s, m)| (m, s)).collect() })
+        let all: Vec<Maker> = texts("manifest").iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
+        let since = all.iter().filter_map(|m| Some((m.id.clone(), m.since.clone()?))).collect();
+        let makers = all.into_iter().filter(|m| m.held.is_none());
+        Ok(Self { known, since, makers: makers.map(|m| (own(&m), m)).map(|(s, m)| (m, s)).collect() })
     }
 }
 
@@ -111,7 +138,7 @@ pub struct Trying<'a> {
 }
 
 /// Say what's known of a file; without `trying`, no compiler is started.
-pub fn report(bytes: &[u8], compilers: &Compilers, trying: Option<&Trying<'_>>) -> Result<Report, String> {
+pub fn report(bytes: &[u8], compilers: &Compilers, when: &When, trying: Option<&Trying<'_>>) -> Result<Report, String> {
     let (known, makers) = (&compilers.known, &compilers.makers);
     let (list, kind) = read(bytes)?;
     // The file with the most code says the most.
@@ -135,7 +162,30 @@ pub fn report(bytes: &[u8], compilers: &Compilers, trying: Option<&Trying<'_>>) 
             }
         }
     }
-    let near = style::tell(known, &main, &x);
+    let mut near = style::tell(known, &main, &x);
+    (out.made, out.evidence) = match &when.stated {
+        Some(d) => (Some(Made::stated(d)?), Vec::new()),
+        None => dated::made(bytes, &when.times, SystemTime::now()),
+    };
+    if let Some(m) = &out.made {
+        let (all, best) = (near.len(), near.first().map(|n| (n.0.compiler.clone(), n.1)));
+        let fits = |id: &str| compilers.since.get(id).is_none_or(|s| m.allows(s));
+        out.too_new = near.iter().map(|n| &n.0.compiler).filter(|c| !fits(c)).cloned().collect::<BTreeSet<_>>().into_iter().collect();
+        near.retain(|n| fits(&n.0.compiler));
+        let by = match m.from {
+            "stated" => "as stated",
+            "linker" => "says its linker",
+            _ => "say the times of the file",
+        };
+        out.evidence.push(format!(
+            "made by {} at the latest, {by}: that rules out {} of {all} compilers and flags, which came out later",
+            m.date,
+            all - near.len()
+        ));
+        if let (Some((c, d)), Some(n)) = (best.filter(|b| !fits(&b.0)), near.first()) {
+            out.evidence.push(format!("without that date {c} would be the nearest, by {:.3}: if that is much, the date may be wrong", n.1 - d));
+        }
+    }
     let first = near.first().map_or(0.0, |n| n.1);
     out.like = near.iter().take(20).map(|(k, d)| Like { compiler: k.compiler.clone(), flags: k.flags.clone(), behind: d - first }).collect();
     if let Some(l) = out.like.first() {

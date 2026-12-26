@@ -30,6 +30,8 @@ pub struct Abi {
     /// The upper half of a result of two words.
     pub upper: Option<&'static str>,
     pub float: Option<&'static str>,
+    /// Its unit for fractions has none of eight bytes: those go where whole numbers of that size do.
+    pub single: bool,
     /// Registers a function leaves as they were.
     pub kept: &'static [&'static str],
     pub link: Option<&'static str>,
@@ -68,6 +70,9 @@ pub struct Abi {
     pub whole: bool,
     /// Bits of a code address that say something else (Thumb code).
     pub odd: u32,
+    /// Its words have two bytes and are read as four ([`crate::short`]). Those of four are worked
+    /// on in halves, and every variable on the stack is there each time it's used.
+    pub short: bool,
 }
 
 const BASE: Abi = Abi {
@@ -85,6 +90,7 @@ const BASE: Abi = Abi {
     result: "",
     upper: None,
     float: None,
+    single: false,
     kept: &[],
     link: None,
     zero: None,
@@ -103,6 +109,7 @@ const BASE: Abi = Abi {
     whole: false,
     halves: false,
     apart: false,
+    short: false,
 };
 
 const MIPS: Abi = Abi {
@@ -134,6 +141,7 @@ const MIPS_EABI: Abi = Abi {
     floats: &["f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19"],
     shared: false,
     homes: false,
+    single: true,
     ..MIPS
 };
 
@@ -238,6 +246,8 @@ pub const ABIS: &[Abi] = &[
     POWERPC,
     POWERPC64,
     // Registers of eight bytes and addresses of four.
+    // The Mac's: room for every argument in a register, and data by way of a table r2 points into.
+    Abi { name: "ppc-mac", floats: POWERPC64.floats, homes: true, first: 24, aligned: false, small: &["r2"], ..POWERPC },
     Abi { name: "xbox360", first: 16, small: &[], address: 4, described: false, whole: true, ..POWERPC64 },
     ARM,
     Abi { name: "thumb", processor: "thumb", ..ARM },
@@ -282,6 +292,9 @@ pub const ABIS: &[Abi] = &[
         ..BASE
     },
     X86,
+    // Every compiler for DOS, but Watcom's.
+    Abi { name: "x86-16-cdecl", processor: crate::short::NAME, kept: &["ESI", "EDI", "EBP"], short: true, ..X86 },
+    Abi { name: "x86-16-far", processor: crate::short::NAME, first: 8, pushes: 8, kept: &["ESI", "EDI", "EBP"], short: true, ..X86 },
     // GCC since 3.4, as with `regparm(3)`.
     Abi { name: "x86-gcc", frame: 16, inner: &["EAX", "EDX", "ECX"], ..X86 },
     // Clang, as with `fastcall` while everything fits.

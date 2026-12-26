@@ -34,6 +34,12 @@ pub struct Code {
     pub loose: BTreeSet<u32>,
     /// Instructions that fill or copy memory in one go.
     pub strings: BTreeMap<u32, Strings>,
+    /// Instructions that load or store a fraction (16-bit x86, where a word on the stack is
+    /// smaller).
+    pub fractions: BTreeSet<u32>,
+    /// Instructions that push or pop (the same), and those that say how a comparison came out.
+    pub moves: BTreeSet<u32>,
+    pub states: BTreeSet<u32>,
 }
 
 /// `rep stos` and `rep movs`, and the bytes each step does.
@@ -45,8 +51,8 @@ pub struct Strings {
 }
 
 /// x86's string instructions, whose P-code is a loop over itself.
-fn strings(bytes: &[u8], long: bool) -> Option<Strings> {
-    let (mut k, mut repeated, mut unit) = (0, false, 4);
+fn strings(bytes: &[u8], long: bool, short: bool) -> Option<Strings> {
+    let (mut k, mut repeated, mut unit) = (0, false, if short { 2 } else { 4 });
     loop {
         match *bytes.get(k)? {
             0xf3 => repeated = true,
@@ -112,15 +118,26 @@ impl Code {
         let (x86, long) = (lifter.processor.name.starts_with('x'), lifter.processor.word == 8);
         let mut text = BTreeMap::new();
         let mut loose = BTreeSet::new();
+        let (mut fractions, mut moves, mut states) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         while let Some(mut at) = todo.pop() {
-            while at >= f.entry && at < f.end && !lifted.contains_key(&at) {
+            while f.holds(at) && !lifted.contains_key(&at) {
                 let bytes = image.from(at)?;
                 let (mut ops, n) = lifter.lift(bytes.get(..32).unwrap_or(bytes), u64::from(at)).ok()?;
-                if let Some(s) = strings(bytes, long).filter(|_| x86) {
+                if let Some(s) = strings(bytes, long, image.short).filter(|_| x86) {
                     text.insert(at, s);
                     ops.clear();
                 }
                 let n = n.max(1);
+                let mut n = n;
+                if image.short {
+                    if let Some((all, long)) = crate::short::searched(image, lifter, at).or_else(|| crate::short::shifted(image, at)) {
+                        (ops, n) = (all, long);
+                    }
+                    crate::short::addresses(image, at, n, &mut ops)?;
+                    fractions.extend(crate::short::fraction(&ops).then_some(at));
+                    moves.extend(crate::short::pushes(&ops).then_some(at));
+                    states.extend(crate::short::state(bytes).then_some(at));
+                }
                 crate::jumps::straighten(image, lifter, at, &mut ops, n);
                 if lifter.processor.delay == Some(4) {
                     // One done along with a jump is among the jump's own.
@@ -171,6 +188,9 @@ impl Code {
         c.strings = text;
         c.instructions = instructions;
         c.loose = loose;
+        c.fractions = fractions;
+        c.moves = moves;
+        c.states = states;
         Some(c)
     }
 
@@ -188,6 +208,19 @@ impl Code {
             if c.ops.len() == start {
                 let nothing = Varnode { space: Space::Const, offset: 0, size: 4 };
                 c.ops.push(Op { addr: u64::from(at), code: OpCode::Copy, out: None, ins: vec![nothing] });
+            }
+        }
+        // A conditional jump out of the function goes on elsewhere on one of its ways: that way gets
+        // a place of its own, past all others.
+        let mut leaves: BTreeMap<usize, usize> = BTreeMap::new();
+        for k in 0..c.ops.len() {
+            let o = &c.ops[k];
+            if o.code == OpCode::BranchConditional
+                && let Some(v) = o.ins.first().copied().filter(|v| v.space != Space::Const && !first.contains_key(&(v.offset as u32)))
+            {
+                let away = Op { addr: o.addr, code: OpCode::Branch, out: None, ins: vec![v] };
+                leaves.insert(k, c.ops.len());
+                c.ops.push(away);
             }
         }
         // The end of the instruction an operation is in, as a place in the list and an address.
@@ -214,7 +247,7 @@ impl Code {
         for (k, o) in c.ops.iter().enumerate() {
             let go = match o.code {
                 OpCode::Branch => to(k).map_or_else(|a| Go::Out(Some(a)), Go::To),
-                OpCode::BranchConditional => match (to(k), next(k)) {
+                OpCode::BranchConditional => match (leaves.get(&k).map_or_else(|| to(k), |a| Ok(*a)), next(k)) {
                     (Ok(a), Some(b)) => Go::If(a, b),
                     _ => Go::Stop,
                 },

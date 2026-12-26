@@ -3,9 +3,10 @@
 //! functions aren't run; each call gives a number back that depends only on how many there were.
 
 use craft_anything_decompile::any::Any;
+use craft_anything_decompile::front::Taken;
 use craft_anything_decompile::laid::Laid;
 use craft_anything_decompile::shape::Gives;
-use unicorn_engine::{Arch, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};
+use unicorn_engine::{Arch, HookType, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -98,10 +99,14 @@ struct Seen {
     steps: u64,
     /// It called something that never comes back.
     over: bool,
+    /// The address nothing is at that it read or wrote.
+    astray: Option<u64>,
 }
 
 struct Outcome {
     finished: bool,
+    /// Where and how it stopped otherwise.
+    stopped: String,
     calls: Vec<(u32, Vec<u64>)>,
     result: u64,
     memory: Vec<u8>,
@@ -205,7 +210,12 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     let functions: std::collections::BTreeSet<u64> =
         any.laid.functions.iter().map(|f| u64::from(f.at)).chain(any.laid.missing.keys().map(|a| u64::from(*a))).collect();
     let (pc, sp_register, link, result, word, big, arguments) = (m.pc, m.sp, m.link, m.result, m.word, m.big, m.arguments.clone());
-    let counts: std::collections::BTreeMap<u32, usize> = functions.iter().map(|f| (*f as u32, any.takes(*f as u32))).collect();
+    let counts: std::collections::BTreeMap<u32, Vec<Taken>> = functions.iter().map(|f| (*f as u32, any.takes(*f as u32))).collect();
+    let others: Vec<(i32, u64)> = match m.arch {
+        Arch::MIPS => vec![(m.result + 1, 3), (RegisterMIPS::F0 as i32, 0x3ff8_0000), (RegisterMIPS::F1 as i32, 0x3ff8_0000)],
+        Arch::ARM | Arch::ARM64 | Arch::PPC => vec![(m.result + 1, 3)],
+        _ => Vec::new(),
+    };
     let odd = u64::from(thumb);
     // Where the function's caller's part of the stack starts.
     let top = sp;
@@ -232,9 +242,11 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         if at == u64::from(start) && back == END {
             return;
         }
-        let n = counts.get(&(at as u32)).copied().unwrap_or(0);
-        let given: Vec<u64> =
-            (0..n).map(|k| arguments.get(k).map_or_else(|| read(uc, sp + word * (k as u64 + 1)), |r| uc.reg_read(*r).unwrap_or(0)) & 0xffff_ffff).collect();
+        let word_at = |t: &Taken| match t {
+            Taken::Register(k) => arguments.get(*k).map_or(0, |r| uc.reg_read(*r).unwrap_or(0)),
+            Taken::Stack(k) => read(uc, sp.wrapping_add_signed(i64::from(*k))),
+        };
+        let given: Vec<u64> = counts.get(&(at as u32)).into_iter().flatten().map(|t| word_at(t) & 0xffff_ffff).collect();
         // A variable of its own is as deep in the stack as the frame is big, which may differ.
         let given = given.into_iter().map(|v| if (sp..top).contains(&v) { STACK } else { v });
         // A constant of the made object's own is somewhere else than the original's: what's there
@@ -254,21 +266,31 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
             _ => 7,
         };
         let _ = uc.reg_write(result, gives);
+        // The other registers for a result: what a function left there is its own business.
+        for (r, v) in &others {
+            let _ = uc.reg_write(*r, *v);
+        }
         if link.is_none() {
             let _ = uc.reg_write(sp_register, sp + word);
         }
         let _ = uc.reg_write(pc, back | if back == END { 0 } else { odd });
     })
     .ok()?;
+    uc.add_mem_hook(HookType::MEM_INVALID, 1, 0, |uc, _, at, _, _| {
+        uc.get_data_mut().astray = Some(at);
+        false
+    })
+    .ok()?;
     let ran = uc.emu_start(u64::from(start) | odd, END, 0, 200_000);
     let over = uc.get_data().over;
     let finished = ran.is_ok() && (over || uc.reg_read(m.pc).is_ok_and(|p| p & !1 == END));
+    let stopped = format!("{ran:?} at {:x} after {} steps, looking at {:x?}", uc.reg_read(m.pc).unwrap_or(0), uc.get_data().steps, uc.get_data().astray);
     let mut memory = uc.mem_read_as_vec(SCRATCH, SCRATCH_SIZE as usize).ok()?;
     for s in sections.iter().filter(|s| s.writable && s.name != "outside") {
         memory.extend(uc.mem_read_as_vec(u64::from(s.va), s.size as usize).ok()?);
     }
     let result = if over { 0 } else { uc.reg_read(m.result).unwrap_or(0) };
-    Some(Outcome { finished, result, memory, calls: std::mem::take(&mut uc.get_data_mut().calls) })
+    Some(Outcome { finished, stopped, result, memory, calls: std::mem::take(&mut uc.get_data_mut().calls) })
 }
 
 /// Run both, and compare.
@@ -312,6 +334,7 @@ fn compared(each: &dyn Fn(u64, bool) -> Option<(Outcome, Outcome)>, apart: bool,
             return Verdict::Different(match d.1 {
                 w @ ("calls" | "arguments") => format!("{w}: {} for {}", call(&y), call(&x)),
                 "memory" => format!("memory at {m:x}"),
+                "only one gets to its end" => format!("{} for {}", y.stopped, x.stopped),
                 w => w.into(),
             });
         }
