@@ -637,8 +637,10 @@ impl<'a> Printer<'a> {
                 let own = format!("&{}", self.var(*v));
                 if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
             }
+            Expr::Global(a) if self.l.wide && self.scalars.contains_key(a) => format!("({})&DAT_{a:08x}", self.star(l)),
             Expr::Global(a) => format!("({})DAT_{a:08x}", self.star(l)),
             Expr::Var(v) if !self.inside => format!("({}){}", self.star(l), self.var(*v)),
+            _ if self.l.wide => format!("({}){}", self.star(l), self.away(e).unwrap_or_else(|| self.tight(e))),
             _ => format!("({}){}", self.star(l), self.tight(e)),
         };
         if rank > 11 { format!("({s})") } else { s }
@@ -1403,8 +1405,46 @@ impl<'a> Printer<'a> {
             Some((s, own, None)) if own == t => s,
             Some((s, ..)) => format!("*({} *)&{s}", self.l.name(t)),
             None if self.l.short => self.at_short(t, a),
-            None => format!("*({} *){}", self.l.name(t), self.tight(a)),
+            None if !self.l.wide => format!("*({} *){}", self.l.name(t), self.tight(a)),
+            None => format!("*({} *){}", self.l.name(t), self.away(a).unwrap_or_else(|| self.tight(a))),
         }
+    }
+
+    /// The type something has as it's declared.
+    fn shown(&self, e: &Expr) -> Ty {
+        match e {
+            Expr::At(t, a) => self.lvalue(a).map(|l| l.1).filter(|own| own.size() == t.size()).unwrap_or(*t),
+            e => self.ty(e),
+        }
+    }
+
+    /// Whether a sum starts from a pointer.
+    fn leads(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(v) => self.declared(*v).is_some(),
+            Expr::Bin(Bin::Add, a, b) => self.leads(a) != self.leads(b),
+            Expr::Bin(Bin::Sub, a, b) => self.leads(a) && !self.leads(b),
+            _ => false,
+        }
+    }
+
+    /// So many bytes from a pointer, which some compilers keep apart from a sum of numbers.
+    fn away(&self, e: &Expr) -> Option<String> {
+        let e = match e {
+            Expr::Cast(Ty::Int(8, _), x) if self.ty(x).size() == 8 => x,
+            e => e,
+        };
+        let Expr::Bin(o, a, b) = e else { return None };
+        let from = |x: &Expr| match x {
+            Expr::Var(v) => Some(format!("(char *){}", self.var(*v))),
+            x => self.away(x),
+        };
+        let s = match (o, self.leads(a), self.leads(b)) {
+            (Bin::Add | Bin::Sub, true, false) => format!("{} {} {}", from(a)?, o.text(), self.e(b, 10)),
+            (Bin::Add, false, true) => format!("{} + {}", self.e(a, 9), from(b)?),
+            _ => return None,
+        };
+        Some(format!("({s})"))
     }
 
     fn e(&self, e: &Expr, rank: u8) -> String {
