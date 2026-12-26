@@ -22,6 +22,7 @@ struct Used {
 ///
 /// Microsoft's compilers give a fraction back at an address, `fac`.
 pub fn settle(s: &mut Source, fac: Option<u32>) {
+    unite(s);
     if let Some(at) = fac {
         given_back(s, at);
     }
@@ -374,7 +375,10 @@ pub fn upward(body: &mut Vec<Stmt>) {
     tree::each_body_mut(body, &mut |b| {
         let mut k = 0;
         while k < b.len() {
-            if let Some(new) = round(b, k) {
+            if let Some(new) = times(b, k) {
+                b.splice(k..k + new.len(), new);
+                k += 1;
+            } else if let Some(new) = round(b, k) {
                 let n = new.len();
                 b.splice(k..=k, new);
                 k += n;
@@ -388,6 +392,56 @@ pub fn upward(body: &mut Vec<Stmt>) {
             }
         }
     });
+}
+
+/// `k = 9; ... do { ... k = k - 1; } while (k != 0);` with nothing else looking at `k` goes round nine times.
+fn times(b: &[Stmt], at: usize) -> Option<Vec<Stmt>> {
+    let Stmt::Set(v, Expr::Num(n @ 2.., _)) = &b[at] else { return None };
+    let len = b[at + 1..].iter().take_while(|s| matches!(s, Stmt::Set(..))).count();
+    let Some(Stmt::Loop(Loop::Do, Expr::Bin(Bin::Ne, w, zero), inner)) = b.get(at + 1 + len) else { return None };
+    let step = inner.iter().position(|s| matches!(s, Stmt::Set(w, Expr::Bin(Bin::Sub, x, one)) if w == v && **x == Expr::Var(*v) && **one == Expr::num(1)))?;
+    let mut goes = false;
+    tree::each_stmt(inner, &mut |s| goes |= matches!(s, Stmt::Continue | Stmt::Goto(_)));
+    let alone = occurs(inner, *v) == 2 && occurs(&b[at + 1..=at + len], *v) == 0 && occurs(&b[at + 2 + len..], *v) == 0;
+    if **w != Expr::Var(*v) || **zero != Expr::num(0) || goes || !alone {
+        return None;
+    }
+    let mut out = b[at..=at + 1 + len].to_vec();
+    out[0] = Stmt::Set(*v, Expr::num(0));
+    let mut inner = inner.clone();
+    inner.remove(step);
+    inner.push(Stmt::Set(*v, Expr::bin(Bin::Add, Expr::Var(*v), Expr::num(1))));
+    out[1 + len] = Stmt::Loop(Loop::For(1), Expr::bin(Bin::Lt, Expr::Var(*v), Expr::num(*n)), inner);
+    Some(out)
+}
+
+/// `x = f(); if (x != 0) { ... x = 1; } return x;` where a register that's known to be nothing is
+/// given back: `if (f() == 0) return 0; ... return 1;`.
+fn nothing_back(s: &mut Source) {
+    let whole = s.body.clone();
+    let b = &mut s.body;
+    let Some(k) = b.len().checked_sub(3) else { return };
+    let [Stmt::Set(x, e), Stmt::If(c, yes, no), Stmt::Return(Some(Expr::Var(y)))] = &b[k..] else { return };
+    let asks = matches!(c, Expr::Bin(Bin::Ne, a, z) if **a == Expr::Var(*x) && **z == Expr::num(0)) || *c == Expr::Var(*x);
+    let Some((Stmt::Set(w, last), rest)) = yes.split_last() else { return };
+    let plain = matches!(last, Expr::Num(..) | Expr::Var(_)) && *last != Expr::Var(*x);
+    if x != y || x != w || !asks || !no.is_empty() || !plain || s.vars[*x].role != Role::Local {
+        return;
+    }
+    let used = occurs(rest, *x) > 0;
+    // Set, asked, set again and given back, and nowhere else but in between.
+    if occurs(&whole, *x) != 4 + occurs(rest, *x) || sets(rest, *x) {
+        return;
+    }
+    let (x, e, rest, last) = (*x, e.clone(), rest.to_vec(), last.clone());
+    let what = if used { Expr::Var(x) } else { e.clone() };
+    b.truncate(k);
+    if used {
+        b.push(Stmt::Set(x, e));
+    }
+    b.push(Stmt::If(Expr::bin(Bin::Eq, what, Expr::num(0)), vec![Stmt::Return(Some(Expr::num(0)))], Vec::new()));
+    b.extend(rest);
+    b.push(Stmt::Return(Some(last)));
 }
 
 /// `if (n > 0) { k = n; do { ... k = k - 1; } while (k != 0); }` with nothing else looking at `k`
@@ -504,6 +558,7 @@ pub fn tidy(s: &mut Source, alone: bool, result: u32) {
     chosen(s);
     if alone {
         less_or_more(s);
+        nothing_back(s);
     }
     tree::each_expr_mut(&mut s.body, &mut |e| {
         if let Some(x) = distance(e) {
@@ -523,6 +578,7 @@ pub fn tidy(s: &mut Source, alone: bool, result: u32) {
         }
     });
     tests(&mut s.body);
+    scopes(s);
 }
 
 /// What a number's sign is in every bit: the upper half of it as two words.
@@ -960,5 +1016,73 @@ fn let_first(e: &mut Expr, v: Var, value: &Expr) -> bool {
             let Some(p) = parts.iter_mut().find(|p| uses(p) > 0) else { return false };
             !other && uses(p) == all && let_first(p, v, value)
         }
+    }
+}
+
+/// The innermost block all of a variable is in, by the statement and the part of it at each step.
+fn within(b: &[Stmt], v: Var) -> Vec<(usize, usize)> {
+    let has = |x: &Stmt| occurs(std::slice::from_ref(x), v) > 0;
+    let mut at = b.iter().enumerate().filter(|x| has(x.1));
+    let (Some((k, x)), None) = (at.next(), at.next()) else { return Vec::new() };
+    if x.exprs().iter().any(|e| occurs(&[Stmt::Do((*e).clone())], v) > 0) {
+        return Vec::new();
+    }
+    let parts = x.bodies();
+    let mut inside = parts.iter().enumerate().filter(|p| occurs(p.1, v) > 0);
+    let (Some((j, p)), None) = (inside.next(), inside.next()) else { return Vec::new() };
+    let mut out = vec![(k, j)];
+    out.extend(within(p, v));
+    out
+}
+
+/// Variables that share a place are one, set again, unless each is in a block of its own.
+fn unite(s: &mut Source) {
+    let mut groups: BTreeMap<Var, Vec<Var>> = BTreeMap::new();
+    for (a, b) in std::mem::take(&mut s.one_home) {
+        groups.entry(a).or_insert_with(|| vec![a]).push(b);
+    }
+    for all in groups.into_values() {
+        let mut left: Vec<(Var, Vec<(usize, usize)>)> = Vec::new();
+        for v in all {
+            let own = within(&s.body, v);
+            // Neither block is in the other.
+            let apart = |x: &[(usize, usize)], y: &[(usize, usize)]| x.iter().zip(y).any(|(a, b)| a != b);
+            match left.iter().find(|x| !apart(&x.1, &own)).map(|x| x.0) {
+                Some(first) => {
+                    let (from, to) = if matches!(s.vars[v].role, Role::Param(_)) { (first, v) } else { (v, first) };
+                    rename(s, from, to);
+                    left.retain(|x| x.0 != first);
+                    left.push((to, within(&s.body, to)));
+                }
+                None => left.push((v, own)),
+            }
+        }
+        if left.len() > 1 {
+            s.scoped.extend(left.into_iter().map(|x| x.0));
+        }
+    }
+}
+
+/// Declare variables in their own blocks where that shows: several share a place, or one is in a
+/// register that only a variable of a block with no calls gets.
+fn scopes(s: &mut Source) {
+    if !s.steady {
+        return;
+    }
+    let free = |r: &u32| matches!(r, 4 | 8);
+    let own: Vec<Var> = (0..s.vars.len())
+        .filter(|v| s.vars[*v].role == Role::Local && (s.scoped.contains(v) || s.homes.get(v).is_some_and(free) && !s.places.contains_key(v)))
+        .collect();
+    for v in own.into_iter().rev() {
+        let path = within(&s.body, v);
+        if path.is_empty() {
+            continue;
+        }
+        let mut b = &mut s.body;
+        for (k, j) in path {
+            let Some(p) = b.get_mut(k).and_then(|x| x.bodies_mut().into_iter().nth(j)) else { return };
+            b = p;
+        }
+        b.insert(0, Stmt::Here(v));
     }
 }

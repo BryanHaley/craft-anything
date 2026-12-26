@@ -64,7 +64,8 @@ pub fn chained(s: &mut Source) {
         found
     };
     // Only ever in a register no variable is in.
-    let steps: BTreeSet<usize> = (0..s.vars.len()).filter(|v| s.steady && s.homes.get(v).is_some_and(|r| !super::VARIABLES.contains(r))).collect();
+    let steps: BTreeSet<usize> =
+        (0..s.vars.len()).filter(|v| s.vars[*v].role == Role::Local && (!s.steady || s.homes.get(v).is_some_and(|r| !super::is_home(*r)))).collect();
     let put = |t: Ty, a: &Expr, v: Expr| Expr::Put(t, Box::new(a.clone()), Box::new(v));
     tree::each_body_mut(&mut s.body, &mut |b| {
         let mut k = 0;

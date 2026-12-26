@@ -332,6 +332,7 @@ impl Printer<'_> {
     pub(super) fn in_order_short(&self, used: &BTreeSet<Var>) -> Vec<Option<Var>> {
         let key = |v: &Var| match (self.s.places.get(v), self.s.homes.get(v)) {
             (Some(k), _) => (1, -i64::from(*k)),
+            (None, Some(r)) if *r >= crate::short::PLACES => (1, i64::from(*r - crate::short::PLACES)),
             (None, Some(r)) => (0, ORDER.iter().position(|x| x == r).unwrap_or(ORDER.len()) as i64),
             _ => (2, 0),
         };

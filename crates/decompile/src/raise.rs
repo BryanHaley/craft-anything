@@ -91,6 +91,8 @@ pub struct Raised {
     pub leaves: bool,
     /// Its blocks are in the source's order (16-bit code whose loops nobody turned round).
     pub still: bool,
+    /// See [`Habits::tests_last`].
+    pub tests_last: bool,
     /// Blocks, by address, whose last jump goes to what comes right after it: `c ? f() : (void)0`.
     pub hops: std::collections::BTreeSet<u32>,
     /// Blocks, by address, that test a copy of what they choose by, where that shows: a `switch` makes one.
@@ -115,6 +117,8 @@ struct Raise<'a> {
     /// The registers its compiler chose to pass it arguments in.
     chosen: Vec<u32>,
     objects: Vec<(i32, i32, Var)>,
+    /// Variables that are in one place one after the other: the first, and another.
+    one_home: Vec<(Var, Var)>,
     floats: HashSet<Id>,
     choices: Choices,
     member: bool,
@@ -155,6 +159,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         params: BTreeMap::new(),
         chosen: s.regs.chosen(proto.chosen).collect(),
         objects: Vec::new(),
+        one_home: Vec::new(),
         floats: HashSet::new(),
         choices,
         member: proto.convention == Convention::This,
@@ -184,6 +189,8 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         far: std::collections::BTreeSet::new(),
         anew,
         steady: !s.held.is_empty(),
+        one_home: std::mem::take(&mut r.one_home),
+        scoped: std::collections::BTreeSet::new(),
         kept,
         vars: r.vars,
         gives,
@@ -214,6 +221,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         leaves: choices.habits.leaves,
         outward: s.flags,
         still: s.step > 1 && !choices.habits.alone,
+        tests_last: choices.habits.tests_last,
         hops,
         asked,
         short: choices.habits.late != Late::Never,
@@ -609,7 +617,8 @@ impl<'a> Raise<'a> {
         }
         for (id, r) in &self.s.held {
             if let Some(v) = self.named.get(self.s.resolve(*id) as usize).copied().flatten() {
-                *seen.entry((v, *r)).or_default() += 1;
+                // A home of its own counts for more than wherever else it goes.
+                *seen.entry((v, *r)).or_default() += if crate::short::is_home(*r) { 1000 } else { 1 };
             }
         }
         let mut out: BTreeMap<Var, (u32, u32)> = BTreeMap::new();
@@ -1161,9 +1170,14 @@ impl<'a> Raise<'a> {
                 let two_params = ma.iter().chain(&mb).filter(|m| self.is_param(**m)).count() > 1;
                 let cross = ma.iter().any(|x| mb.iter().any(|y| self.cross(&lives[x], &lives[y])));
                 // Moved from one register to another, it was put in another variable.
-                let apart = self.s.step > 1 && {
-                    let (x, y) = (self.born(*phi), self.born(*i));
-                    !x.is_empty() && !y.is_empty() && !x.iter().any(|r| y.contains(r))
+                let home = |i: &Id| self.s.held.get(i).copied().filter(|r| crate::short::is_home(*r));
+                let apart = if let (Some(x), Some(y)) = (home(phi), home(i)) {
+                    x != y
+                } else {
+                    self.s.step > 1 && {
+                        let (x, y) = (self.born(*phi), self.born(*i));
+                        !x.is_empty() && !y.is_empty() && !x.iter().any(|r| y.contains(r))
+                    }
                 };
                 if cross || two_params || apart {
                     continue;
@@ -1194,28 +1208,40 @@ impl<'a> Raise<'a> {
         let mut held: HashMap<Id, u32> = HashMap::new();
         for (i, r) in &self.s.held {
             let e = held.entry(self.s.resolve(*i)).or_insert(*r);
-            *e = if crate::short::VARIABLES.contains(e) { *e } else { *r };
+            *e = if crate::short::is_home(*e) { *e } else { *r };
         }
-        for home in crate::short::VARIABLES.iter().filter(|_| !held.is_empty()) {
+        let places: std::collections::BTreeSet<u32> = held.values().copied().filter(|r| crate::short::is_home(*r)).collect();
+        let mut one: Vec<(Id, Id)> = Vec::new();
+        for home in &places {
+            // Where ways meet, it's where that value is afterwards.
+            let there = |m: Id| {
+                let end = self.s.at_end.get(self.s.nodes[m as usize].block as usize)?;
+                let at = |l: &Loc| match l {
+                    Loc::Reg(r) => *r,
+                    Loc::Slot(k) => crate::short::place(*k),
+                };
+                let mut homes = end.iter().filter(|x| self.s.resolve(*x.1) == m).map(|x| at(x.0)).filter(|r| crate::short::is_home(*r));
+                homes.next().filter(|h| homes.all(|x| x == *h))
+            };
             let within = |m: &Id| match held.get(m) {
                 Some(r) => r == home,
-                None => self.s.nodes[*m as usize].kind == Kind::Phi && self.born(*m).iter().all(|r| r == home) && !self.born(*m).is_empty(),
+                None => self.s.nodes[*m as usize].kind == Kind::Phi && there(*m) == Some(*home),
             };
             let mut roots: Vec<Id> = members.iter().filter(|m| m.1.iter().all(within)).map(|m| *m.0).collect();
             roots.sort_by_key(|g| members[g].iter().min().copied());
-            let mut whole: Option<Id> = None;
+            // The first, and what goes with it, as far as they never cross.
+            let mut whole: Option<(Id, Vec<Id>)> = None;
             for g in roots {
-                let Some(first) = whole else {
-                    whole = Some(g);
+                let Some((first, all)) = &mut whole else {
+                    whole = Some((g, members[&g].clone()));
                     continue;
                 };
-                let (ma, mb) = (members[&first].clone(), members[&g].clone());
-                let same = self.s.nodes[g as usize].size == self.s.nodes[first as usize].size && self.floats.contains(&g) == self.floats.contains(&first);
-                let two_params = ma.iter().chain(&mb).filter(|m| self.is_param(**m)).count() > 1;
-                if same && !two_params && !ma.iter().any(|x| mb.iter().any(|y| self.cross(&lives[x], &lives[y]))) {
-                    group[g as usize] = first;
-                    members.insert(first, ma.into_iter().chain(mb).collect());
-                    members.remove(&g);
+                let mine = &members[&g];
+                let same = self.s.nodes[g as usize].size == self.s.nodes[*first as usize].size && self.floats.contains(&g) == self.floats.contains(first);
+                let two_params = all.iter().chain(mine).filter(|m| self.is_param(**m)).count() > 1;
+                if same && !two_params && !all.iter().any(|x| mine.iter().any(|y| self.cross(&lives[x], &lives[y]))) {
+                    all.extend(mine);
+                    one.push((*first, g));
                 }
             }
         }
@@ -1243,6 +1269,7 @@ impl<'a> Raise<'a> {
             };
             self.named[*i as usize] = Some(v);
         }
+        self.one_home = one.iter().filter_map(|(a, b)| Some((self.named[*a as usize]?, self.named[*b as usize]?))).collect();
         let _ = proto;
     }
 
@@ -1660,6 +1687,7 @@ impl<'a> Raise<'a> {
                     // `neg` of a condition, from `sbb`.
                     Expr::Un(Un::Neg, Box::new(a()))
                 }
+                IntOp::Multiply if self.without_sign(n) => Expr::bin(Bin::Mul, self.unsigned(a()), self.unsigned(b())),
                 IntOp::Multiply => self.linear(n).unwrap_or_else(|| two(Bin::Mul)),
                 IntOp::Divide(s) => self.sided(n, Bin::Div, s, a(), b()),
                 IntOp::Remainder(s) => self.sided(n, Bin::Rem, s, a(), b()),
@@ -2318,6 +2346,11 @@ impl<'a> Raise<'a> {
             }
             c => c,
         }
+    }
+
+    /// Whether a product of words was made by the instruction for those without a sign.
+    fn without_sign(&self, n: &Node) -> bool {
+        self.s.step > 1 && n.size == 4 && self.p.image.read(n.addr, 2).is_some_and(|b| b[0] == 0xf7 && b[1] >> 3 & 7 == 4)
     }
 
     /// A number without a sign that's asked whether it's above zero: the flags say no more than that

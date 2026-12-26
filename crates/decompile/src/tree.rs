@@ -270,6 +270,8 @@ pub enum Stmt {
     Return(Option<Expr>),
     Goto(u32),
     Label(u32),
+    /// Where a variable is declared, when that isn't at the start of the function.
+    Here(Var),
     Break,
     Continue,
     /// The object that a state looks after begins, or ends.
@@ -344,6 +346,10 @@ pub struct Source {
     pub anew: BTreeSet<u32>,
     /// Each variable is in a register or on the stack, and never in both.
     pub steady: bool,
+    /// Those that are in one place one after the other: the first, and another.
+    pub one_home: Vec<(Var, Var)>,
+    /// Those of them that are each in a block of its own.
+    pub scoped: BTreeSet<Var>,
     /// Stores of a number that was in a register, and which.
     pub kept: BTreeMap<u32, u32>,
     pub gives: Option<Ty>,

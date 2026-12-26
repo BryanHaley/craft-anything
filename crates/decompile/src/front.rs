@@ -589,6 +589,9 @@ impl Front {
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);
             let mut weave = Weave::new(s, wide.clone(), Box::new(width));
             weave.base = sp;
+            if self.steady {
+                weave.home = crate::short::home;
+            }
             weave.sp = (self.abi.pushes > 0).then_some(Loc::Reg(self.sp.0));
             weave.s.sums.clone_from(&sums);
             weave.moving.clone_from(&moving);
@@ -878,7 +881,7 @@ impl Front {
             }
             read.extend(more);
         }
-        if self.abi.apart {
+        if self.abi.apart || self.abi.short {
             copied.retain(|b| !all[*b].succs.iter().any(|t| read.contains(t)));
         }
         for _ in 0..all.len().min(8) {
@@ -907,7 +910,9 @@ impl Front {
             .map(|(r, _)| {
                 let ops = &code.ops[r.clone()];
                 let last = ops.iter().rposition(|o| o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect));
-                (ops[last.map_or(0, |k| k + 1)..].iter().any(|o| o.ins.iter().any(mine)), last.is_some())
+                // The flags an instruction sets with a result are no look at it.
+                let itself = |o: &Op| self.abi.short && last.is_some_and(|k| ops[k].addr == o.addr);
+                (ops[last.map_or(0, |k| k + 1)..].iter().any(|o| !itself(o) && o.ins.iter().any(mine)), last.is_some())
             })
             .collect();
         // Whether it's read on the way from a block before anything is put there.
@@ -984,7 +989,7 @@ impl Front {
             let mut todo: Vec<(Id, usize, bool)> = todo.into_iter().map(|(v, k)| (v, k, false)).collect();
             let live = &lives[usize::from(float)];
             // The code read it, though what was made of that no longer does.
-            let read = |k: &usize| self.abi.apart && !float && b.read.contains(k);
+            let read = |k: &usize| (self.abi.apart || self.abi.short) && !float && b.read.contains(k);
             let (mut some, mut size, mut seen) = (false, 0, BTreeSet::new());
             while let Some((id, k, put)) = todo.pop() {
                 let put = put || !float && b.copied.contains(&k);
@@ -1060,7 +1065,13 @@ impl Front {
                             self.abi.short
                                 && s.nodes.iter().enumerate().any(|(j, m)| live.get(j) == Some(&true) && m.addr == n.addr && matches!(m.kind, Kind::Const(_)))
                         };
-                        some |= !live[id as usize] && !read(&k) && !used() || put && self.abi.flags;
+                        // Or that's only what was put somewhere last.
+                        let stored = s.blocks[n.block as usize]
+                            .effects
+                            .iter()
+                            .map(|e| s.node(*e))
+                            .any(|m| m.kind == Kind::Store && m.addr > n.addr && s.put_from.contains(&m.addr) && s.constant(m.ins[1]) == Some(*c));
+                        some |= !live[id as usize] && !read(&k) && !used() && !stored || put && self.abi.flags;
                         size = size.max(if n.size > 4 && *c >> 32 != 0 { 8 } else { 4 });
                     }
                     // Clearing the upper half comes with any change of the lower one.
@@ -1169,6 +1180,10 @@ impl Front {
         }
         let mut at = self.past();
         for (k, size) in sizes.range(at..ARGUMENTS) {
+            // The upper word of a far address, looked at by itself too.
+            if self.abi.short && *k < at {
+                continue;
+            }
             // Ones it never looks at still take their room.
             while at < *k && !(self.abi.pushes == 0 && word == 4 && *size == 8 && at + 4 == *k && (k - self.past()) % 8 == 0) {
                 out.push(Param { slot: at, size: self.abi.address, float: false });
@@ -2338,7 +2353,7 @@ impl Build<'_> {
                 if let Loc::Reg(r) = l
                     && k == 0
                     && self.front.steady
-                    && !self.weave.s.held.get(&v).is_some_and(|r| crate::short::VARIABLES.contains(r))
+                    && !self.weave.s.held.get(&v).is_some_and(|r| crate::short::is_home(*r))
                 {
                     self.weave.s.held.insert(v, r);
                 }
@@ -2569,6 +2584,7 @@ impl Build<'_> {
                     if self.front.steady && k < self.front.base() && !self.moves.contains(&addr) {
                         let v = self.another(v, true, addr);
                         self.slotted.insert(v);
+                        self.weave.s.held.insert(v, crate::short::place(k));
                         return self.weave.set(l, o, v, addr);
                     }
                     return self.weave.set(l, o, v, addr);

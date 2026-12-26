@@ -1009,6 +1009,11 @@ impl<'a> Printer<'a> {
         let s = self.s;
         let mut used = BTreeSet::new();
         outside(&s.body, &mut used);
+        crate::tree::each_stmt(&s.body, &mut |x| {
+            if let Stmt::Here(v) = x {
+                used.remove(v);
+            }
+        });
         self.variables(&used);
     }
 
@@ -1176,7 +1181,14 @@ impl<'a> Printer<'a> {
                     if c.default {
                         self.line(depth, "default:");
                     }
-                    self.body(&c.body, depth + 1);
+                    let block = matches!(c.body.first(), Some(Stmt::Here(_)));
+                    if block {
+                        self.line(depth + 1, "{");
+                    }
+                    self.body(&c.body, depth + 1 + usize::from(block));
+                    if block {
+                        self.line(depth + 1, "}");
+                    }
                     if c.body.is_empty() {
                         self.line(depth + 1, ";");
                     }
@@ -1194,6 +1206,10 @@ impl<'a> Printer<'a> {
                 self.line(depth, &t);
             }
             Stmt::Goto(l) => self.line(depth, &format!("goto L{l:x};")),
+            Stmt::Here(v) => {
+                let t = format!("{} {};", self.var_type(*v), self.var(*v));
+                self.line(depth, &t);
+            }
             Stmt::Label(l) => self.line(depth.saturating_sub(1), &format!("L{l:x}:;")),
             Stmt::Mark(k, up) => self.line(depth, &format!("// {} {k}", if *up { "+" } else { "-" })),
             Stmt::Give(make) => {

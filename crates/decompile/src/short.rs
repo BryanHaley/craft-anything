@@ -34,6 +34,26 @@ const DS: u64 = 3;
 
 /// SI and DI.
 pub const VARIABLES: [u32; 2] = [0x18, 0x1c];
+/// From here on a home is a place on the stack, by how far down it is.
+pub const PLACES: u32 = 0x1000;
+
+/// The home that's so far from where the stack was on the way in.
+pub fn place(k: i32) -> u32 {
+    PLACES + (0x10_0000 - k).max(0) as u32
+}
+
+/// The home a place is, for a variable.
+pub fn home(l: crate::ssa::Loc) -> Option<u32> {
+    match l {
+        crate::ssa::Loc::Reg(r) => Some(r).filter(|r| VARIABLES.contains(r)),
+        crate::ssa::Loc::Slot(k) => Some(place(k)),
+    }
+}
+
+/// Whether a home is one a variable of the source has, and not a register things pass through.
+pub fn is_home(r: u32) -> bool {
+    VARIABLES.contains(&r) || r >= PLACES
+}
 /// The registers that hold the segment near data is in, which a function leaves alone.
 pub const NEAR: [(u32, u32); 2] = [((NEW + 4 * SS) as u32, 4), ((NEW + 4 * DS) as u32, 4)];
 /// The one that far data is reached through.

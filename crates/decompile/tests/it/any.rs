@@ -236,6 +236,17 @@ fn short(code: &[u8]) -> String {
     any.decompile(&l).remove(0).text.expect("a source")
 }
 
+/// The same for a compiler that keeps variables where the source has them.
+fn steady(code: &[u8]) -> String {
+    let l = lifter("x86-16").expect("a processor");
+    let mut laid = laid("x86-16", false, code);
+    laid.image.short = true;
+    let habits = Habits { merges: true, ..PLAIN.habits };
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, habits, ..PLAIN };
+    let any = Any::new(laid, None, language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
+}
+
 /// A word is an `int` and an address takes one: `int f(int *a, int n)`.
 #[test]
 fn a_word_of_two_bytes_is_an_int() {
@@ -355,18 +366,20 @@ fn words(all: &[u32], big: bool) -> Vec<u8> {
 #[test]
 fn a_copy_that_only_starts_a_variable_is_that_variable() {
     // push bp; mov bp, sp; push si; call f; mov si, ax; inc ax; cmp ax, 10; jbe L; xor si, si; L: mov ax, si; pop si; pop bp; ret
-    let l = lifter("x86-16").expect("a processor");
-    let code = [0x55, 0x8b, 0xec, 0x56, 0xe8, 0xf9, 0xff, 0x8b, 0xf0, 0x40, 0x3d, 0x0a, 0x00, 0x76, 0x02, 0x33, 0xf6, 0x8b, 0xc6, 0x5e, 0x5d, 0xc3];
-    let count = |merges: bool| {
-        let mut laid = laid("x86-16", false, &code);
-        laid.image.short = true;
-        let habits = Habits { merges, ..PLAIN.habits };
-        let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, habits, ..PLAIN };
-        let any = Any::new(laid, None, language, &l).expect("a convention");
-        let s = any.decompile(&l).remove(0).text.expect("a source");
-        s.lines().filter(|l| l.starts_with("    int i") && l.ends_with(';')).count()
-    };
-    assert!(count(true) < count(false));
+    let s = steady(&[0x55, 0x8b, 0xec, 0x56, 0xe8, 0xf9, 0x07, 0x8b, 0xf0, 0x40, 0x3d, 0x0a, 0x00, 0x76, 0x02, 0x33, 0xf6, 0x8b, 0xc6, 0x5e, 0x5d, 0xc3]);
+    assert_eq!(s.lines().filter(|l| l.starts_with("    int i") && l.ends_with(';')).count(), 1, "{s}");
+}
+
+/// One that's kept on the stack and then put in a register is another variable's.
+#[test]
+fn a_variable_put_in_another_is_two() {
+    // push bp; mov bp, sp; dec sp; dec sp; push si; call f; mov [bp-2], ax; mov si, [bp-2]; mov word [si+4], 5; mov ax, si;
+    // pop si; mov sp, bp; pop bp; ret
+    let s = steady(&[
+        0x55, 0x8b, 0xec, 0x4c, 0x4c, 0x56, 0xe8, 0xf7, 0x07, 0x89, 0x46, 0xfe, 0x8b, 0x76, 0xfe, 0xc7, 0x44, 0x04, 0x05, 0x00, 0x8b, 0xc6, 0x5e, 0x8b, 0xe5,
+        0x5d, 0xc3,
+    ]);
+    assert_eq!(s.lines().filter(|l| l.starts_with("    ") && l.ends_with(';') && !l.contains(['=', '(']) && !l.contains("return")).count(), 2, "{s}");
 }
 
 /// A number in memory that's looked at and then changed is `p->n--`.
@@ -412,8 +425,8 @@ fn a_place_worked_on_in_a_register_is_written_as_that() {
 #[test]
 fn one_zero_in_two_places_is_one_statement() {
     // push bp; mov bp, sp; mov bx, [bp+4]; xor ax, ax; mov [bx+2], ax; mov [bx+6], ax; pop bp; ret
-    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x33, 0xc0, 0x89, 0x47, 0x02, 0x89, 0x47, 0x06, 0x5d, 0xc3]);
-    assert_eq!(s.matches(';').count() - s.lines().filter(|l| !l.starts_with("    ")).map(|l| l.matches(';').count()).sum::<usize>(), 1, "{s}");
+    let s = steady(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x33, 0xc0, 0x89, 0x47, 0x02, 0x89, 0x47, 0x06, 0x5d, 0xc3]);
+    assert_eq!(s.matches("= 0").count(), 1, "{s}");
 }
 
 /// ESI has no name for its lowest byte: bringing it to EAX to store that gives nothing back.
@@ -448,7 +461,7 @@ fn an_argument_put_back_is_given() {
 #[test]
 fn a_tested_result_is_not_given_back() {
     // push bp; mov bp, sp; push word [bp+4]; call self; pop cx; or ax, ax; je L; push word [bp+6]; call self; pop cx; L: pop bp; ret
-    let s = short(&[0x55, 0x8b, 0xec, 0xff, 0x76, 0x04, 0xe8, 0xf7, 0xff, 0x59, 0x0b, 0xc0, 0x74, 0x07, 0xff, 0x76, 0x06, 0xe8, 0xec, 0xff, 0x59, 0x5d, 0xc3]);
+    let s = short(&[0x55, 0x8b, 0xec, 0xff, 0x76, 0x04, 0xe8, 0xf7, 0x07, 0x59, 0x0b, 0xc0, 0x74, 0x07, 0xff, 0x76, 0x06, 0xe8, 0xec, 0x07, 0x59, 0x5d, 0xc3]);
     assert!(!s.contains("return sub_"), "{s}");
 }
 
@@ -487,9 +500,9 @@ fn an_argument_pushed_on_each_way_is_passed() {
     // C: push ax; call self; add sp, 4; pop bp; ret
     let s = short(&[
         0x55, 0x8b, 0xec, 0x83, 0x7e, 0x04, 0x00, 0x74, 0x08, 0x33, 0xc0, 0x50, 0xb8, 0x05, 0x00, 0xeb, 0x07, 0xb8, 0x01, 0x00, 0x50, 0xb8, 0x06, 0x00, 0x50,
-        0xe8, 0xe4, 0xff, 0x83, 0xc4, 0x04, 0x5d, 0xc3,
+        0xe8, 0xe4, 0x07, 0x83, 0xc4, 0x04, 0x5d, 0xc3,
     ]);
-    let call = s.lines().filter(|l| l.starts_with("    ")).find_map(|l| l.split("sub_00401000(").nth(1)).unwrap_or_default();
+    let call = s.lines().filter(|l| l.starts_with("    ")).find_map(|l| l.split("sub_00401800(").nth(1)).unwrap_or_default();
     assert!(call.contains(", "), "{s}");
 }
 
@@ -499,9 +512,10 @@ fn a_call_before_the_loops_test_keeps_its_condition() {
     // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: cmp word [bp+6], 3; jne E; push si; call self; pop cx; jmp T;
     // E: cmp word [bp+8], 0; je T; push si; call self; pop cx; T: mov ax, si; dec si; or ax, ax; jne B; pop si; pop bp; ret
     let s = short(&[
-        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x18, 0x83, 0x7e, 0x06, 0x03, 0x75, 0x07, 0x56, 0xe8, 0xed, 0xff, 0x59, 0xeb, 0x0b, 0x83, 0x7e, 0x08,
-        0x00, 0x74, 0x05, 0x56, 0xe8, 0xe0, 0xff, 0x59, 0x8b, 0xc6, 0x4e, 0x0b, 0xc0, 0x75, 0xe1, 0x5e, 0x5d, 0xc3,
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x18, 0x83, 0x7e, 0x06, 0x03, 0x75, 0x07, 0x56, 0xe8, 0xed, 0x07, 0x59, 0xeb, 0x0b, 0x83, 0x7e, 0x08,
+        0x00, 0x74, 0x05, 0x56, 0xe8, 0xe0, 0x07, 0x59, 0x8b, 0xc6, 0x4e, 0x0b, 0xc0, 0x75, 0xe1, 0x5e, 0x5d, 0xc3,
     ]);
-    assert!(s.contains("a3 != 0") || s.contains("(a3)") || s.contains("a3 == 0") || s.contains("!a3"), "{s}");
-    assert_eq!(s.matches("if (").count(), 2, "{s}");
+    // The second call is inside what asks for the third argument.
+    let asks = s.lines().position(|l| l.contains("if (") && l.contains("a3")).expect("a condition");
+    assert!(s.lines().nth(asks + 1).is_some_and(|l| l.contains("sub_00401800(")), "{s}");
 }

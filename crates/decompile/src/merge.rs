@@ -63,7 +63,7 @@ fn pair(s: &Source, whole: &[Stmt], b: &[Stmt], to: &BTreeSet<u32>, result: u32)
         let (x, y) = (*x, *y);
         let kept = |v: Var| {
             s.places.contains_key(&v)
-                || s.homes.get(&v).is_some_and(|r| if s.steady { crate::short::VARIABLES.contains(r) } else { *r != result })
+                || s.homes.get(&v).is_some_and(|r| if s.steady { crate::short::is_home(*r) } else { *r != result })
                 || s.vars[v].role != Role::Local
         };
         if s.vars[x].ty != s.vars[y].ty || taken(whole, x) || taken(whole, y) {

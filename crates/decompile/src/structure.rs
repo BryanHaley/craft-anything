@@ -27,6 +27,7 @@ struct Shaper<'a> {
     budget: u32,
     /// See [`Raised::still`].
     still: bool,
+    tests_last: bool,
     hops: BTreeSet<u32>,
     outward: bool,
     short: bool,
@@ -92,6 +93,7 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         wanted: BTreeSet::new(),
         budget: 4000,
         still: r.still,
+        tests_last: r.tests_last,
         hops: r.hops.clone(),
         outward: r.outward,
         short: r.short,
@@ -637,6 +639,12 @@ impl Shaper<'_> {
                 && !step.is_empty()
                 && step.iter().all(|s| matches!(s, Stmt::Set(..)))
                 && body.ends_with(step);
+            // The test comes first in the code, where the compiler puts one after.
+            if self.tests_last && at < first && self.b[latch].start > at {
+                body.insert(0, Stmt::If(c.opposite(), vec![Stmt::Break], Vec::new()));
+                out.push(Stmt::Loop(Loop::Forever, Expr::num(1), body));
+                return follow;
+            }
             out.push(Stmt::Loop(if before { Loop::For(step.len()) } else { Loop::While }, c, body));
             return follow;
         }
