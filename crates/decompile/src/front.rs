@@ -3403,6 +3403,13 @@ impl Build<'_> {
         }
     }
 
+    /// How many bytes of a value count, in this register: one for whole numbers has no more than a word
+    /// for a call, though a processor with wider ones may have copied it all.
+    fn room(&self, v: Id, r: u32) -> u32 {
+        let n = self.width(v, 0);
+        if self.front.ints.iter().any(|x| whole(self.widths, *x).0 == r) { n.min(self.front.abi.word) } else { n }
+    }
+
     /// What a register that arguments come in holds here, but for whether something else uses it.
     fn holds(&self, v: Id, r: u32, seen: &mut BTreeSet<Id>) -> Seen {
         let v = self.weave.s.resolve(v);
@@ -3427,7 +3434,7 @@ impl Build<'_> {
                 }
                 if least == Seen::Lost { least } else { most.max(Seen::Kept) }
             }
-            _ => Seen::Used(self.width(v, 0)),
+            _ => Seen::Used(self.room(v, r)),
         }
     }
 
@@ -3556,7 +3563,7 @@ impl Build<'_> {
                 let mut x = if to == Some(v) { Seen::Lost } else { self.holds(v, a, &mut BTreeSet::new()) };
                 // Put back where it came from.
                 if x == Seen::Kept && plain {
-                    x = Seen::Used(self.width(v, 0));
+                    x = Seen::Used(self.room(v, a));
                 }
                 if let Seen::Used(n) = &mut x
                     && self.wholes.contains(&(self.weave.s.node(s.call).addr, r.0))

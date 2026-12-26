@@ -762,6 +762,18 @@ fn an_argument_put_back_is_given() {
     assert!(s.contains("sub_00409000(a1)"), "{s}");
 }
 
+/// Copying all of a wide register doesn't make what's in it two arguments.
+#[test]
+fn a_wide_copy_is_one_argument() {
+    // addiu sp, -32; sw ra, 28(sp); sw s0, 16(sp); sw s1, 20(sp); daddu s0, a0, zero; jal A; daddu s1, a1, zero;
+    // daddu a0, s0, zero; jal B; daddu a1, s1, zero; lw ra; lw s0; lw s1; jr ra; addiu sp, 32
+    let s = mips(&[
+        0x27bd_ffe0, 0xafbf_001c, 0xafb0_0010, 0xafb1_0014, 0x0080_802d, 0x0c10_2000, 0x00a0_882d, 0x0200_202d, 0x0c10_2400, 0x0220_282d,
+        0x8fbf_001c, 0x8fb0_0010, 0x8fb1_0014, RETURN, 0x27bd_0020,
+    ]);
+    assert!(s.contains("sub_00409000(a1, a2)"), "{s}");
+}
+
 /// `or ax, ax` looks at a result: it doesn't put it there to be given back.
 #[test]
 fn a_tested_result_is_not_given_back() {
