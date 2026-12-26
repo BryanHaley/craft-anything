@@ -242,4 +242,5 @@ held-out numbers.
 - `(int)((__int64)x >> 32)` makes 6.0 write `sar r, 32`, which does nothing: write `x >> 31`.
 - `/Od` keeps every variable in the frame, so each store is one statement of the source, and `for` puts its step before the test.
 - At `/O2` names and the order of declarations don't move locals; sizes and first uses do.
+- 4.2 gives `cmp` its two registers in one order whichever way round the source compares two variables. What decides the order isn't known.
 - A function called in the same file is looked into (7.0 on): what it leaves alone stays in registers across the call.

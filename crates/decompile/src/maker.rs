@@ -165,8 +165,6 @@ impl Maker {
             scales: gcc && !is("clang") && places == Places::Up && !has("-O0"),
             plain: !flags.iter().any(|f| optimises(f)),
             names: self.names(),
-            // Seen in what each version makes of one `a == b`.
-            mirrors: visual && x86 && self.visual() == Some(4),
             twice: self.convention() == Some("x86-visual"),
             takes: self.convention() == Some("x86-visual"),
             apart: if visual && self.visual() >= Some(7) { VISUAL.habits.apart } else { "" },

@@ -260,9 +260,6 @@ impl Any {
             return Err("a value whose place wasn't found".into());
         }
         plain::used_results(&mut source.body);
-        if habits.mirrors && !habits.plain {
-            tree::each_expr_mut(&mut source.body, &mut mirrored);
-        }
         Ok(())
     }
 
@@ -1270,27 +1267,6 @@ fn picked_at_once(body: &mut Vec<Stmt>) {
             }
         }
     });
-}
-
-/// `a < b` as `b > a`, for two variables.
-fn mirrored(e: &mut Expr) {
-    fn leaf(e: &Expr) -> bool {
-        matches!(e, Expr::Var(_)) || matches!(e, Expr::Cast(Ty::Int(4, _), x) if leaf(x))
-    }
-    if let Expr::Bin(o, a, b) = e
-        && leaf(a)
-        && leaf(b)
-    {
-        *o = match o {
-            Bin::Lt => Bin::Gt,
-            Bin::Le => Bin::Ge,
-            Bin::Gt => Bin::Lt,
-            Bin::Ge => Bin::Le,
-            Bin::Eq | Bin::Ne => *o,
-            _ => return,
-        };
-        std::mem::swap(a, b);
-    }
 }
 
 /// `v = w; if (w < 0) v = -v;` is `v = abs(w);`, which GCC does itself; it's written where it's
