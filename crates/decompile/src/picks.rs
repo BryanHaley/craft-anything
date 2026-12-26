@@ -252,6 +252,14 @@ fn one(
             c.each(&mut |e| unsigned |= matches!(e, Expr::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge, a, b) if **a == bare || **b == bare));
         }
     }
+    // Three or more from nothing up, and no test for less: a type that has nothing below has no need of one.
+    let mut less = false;
+    for k in &tests {
+        if let Out::If(c, ..) = &b[*k].out {
+            c.each(&mut |e| less |= matches!(e, Expr::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge, ..)));
+        }
+    }
+    unsigned |= !less && tests.len() > 2 && cases.keys().min() == Some(&0);
     b[h].out = Out::Pick(if unsigned { bare } else { x }, to, default);
     for p in b.iter_mut() {
         p.preds.retain(|x| !gone.contains(x));

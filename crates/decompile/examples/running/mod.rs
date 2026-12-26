@@ -3,15 +3,19 @@
 //! functions aren't run; each call gives a number back that depends only on how many there were.
 
 use craft_anything_decompile::any::Any;
+use craft_anything_decompile::front::Taken;
 use craft_anything_decompile::laid::Laid;
 use craft_anything_decompile::shape::Gives;
-use unicorn_engine::{Arch, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};
+use unicorn_engine::{Arch, HookType, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Same,
     /// The first thing that wasn't the same.
-    Different(&'static str),
+    Different(String),
+    /// The same but where things that different arguments point to lie over each other, which a
+    /// compiler that goes by types takes to be impossible.
+    Overlap(String),
     /// No run got to the end, so there was nothing to compare.
     Unknown,
 }
@@ -131,10 +135,14 @@ struct Seen {
     steps: u64,
     /// It called something that never comes back.
     over: bool,
+    /// The address nothing is at that it read or wrote.
+    astray: Option<u64>,
 }
 
 struct Outcome {
     finished: bool,
+    /// Where and how it stopped otherwise.
+    stopped: String,
     calls: Vec<Called>,
     result: u64,
     memory: Vec<u8>,
@@ -171,15 +179,17 @@ fn page(a: u64) -> u64 {
     a & !(PAGE - 1)
 }
 
-/// Memory everything is found in: small numbers, and addresses in it.
-fn scratch(m: &Machine, trial: u64) -> Vec<u8> {
+/// Memory everything is found in: small numbers, and addresses in it. With `apart` nothing starts
+/// within a small structure that starts elsewhere.
+fn scratch(m: &Machine, trial: u64, apart: bool) -> Vec<u8> {
     let Room { scratch, size, .. } = m.room;
     let mut seed = 0x1234_5678 ^ trial.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let each = if apart { 256 } else { 16 };
     let mut out = Vec::new();
     while (out.len() as u64) < size {
         let r = next(&mut seed);
         let v = match r % 4 {
-            0 | 1 => scratch + size / 4 + (r >> 8) % (size / 2) / 16 * 16,
+            0 | 1 => scratch + size / 4 + (r >> 8) % (size / 2) / each * each,
             2 => (r >> 8) % 9,
             _ => (r >> 8) & 0xffff,
         };
@@ -193,7 +203,7 @@ fn scratch(m: &Machine, trial: u64) -> Vec<u8> {
     out
 }
 
-fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool, trial: u64) -> Option<Outcome> {
+fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool, (trial, apart): (u64, bool)) -> Option<Outcome> {
     let mut uc = Unicorn::new_with_data(m.arch, m.mode, Seen::default()).ok()?;
     let Room { scratch: memory_at, size: memory_size, stack, stack_size, end, bits, .. } = m.room;
     let one = bits != u64::MAX;
@@ -228,13 +238,13 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     for (a, n) in [(memory_at, memory_size), (stack, stack_size), (end, PAGE)].into_iter().filter(|_| !one) {
         uc.mem_map(a, n, Prot::ALL).ok()?;
     }
-    uc.mem_write(memory_at, &scratch(m, trial)).ok()?;
+    uc.mem_write(memory_at, &scratch(m, trial, apart)).ok()?;
     // Arguments: addresses first, as most functions take one, then small numbers too.
     let mut seed = trial.wrapping_mul(77) + 5;
     let mut argument = |k: u64| {
         let r = next(&mut seed);
         if k == 0 || !(r + trial).is_multiple_of(3) {
-            memory_at + memory_size / 4 + memory_size / 128 * k
+            memory_at + if apart { 0 } else { memory_size / 4 } + memory_size / 128 * k
         } else {
             r % (4 << (if one { trial } else { 3 * trial.min(4) }))
         }
@@ -281,17 +291,17 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     let functions: std::collections::BTreeSet<u64> =
         any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|a| u64::from(a) & bits).collect();
     let (pc, sp_register, link, result, word, big, arguments) = (m.pc, m.sp, m.link, m.result, m.word, m.big, m.arguments.clone());
-    let counts: std::collections::BTreeMap<u32, usize> =
-        any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|f| ((u64::from(f) & bits) as u32, any.takes(f))).collect();
-    let beside: std::collections::BTreeMap<u32, (u32, (bool, bool))> = any
-        .laid
-        .functions
-        .iter()
-        .map(|f| f.at)
-        .chain(any.laid.missing.keys().copied())
-        .map(|f| ((u64::from(f) & bits) as u32, (any.pops(f), any.registers(f))))
-        .collect();
+    let known = || any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|f| ((u64::from(f) & bits) as u32, f));
+    let counts: std::collections::BTreeMap<u32, Vec<Taken>> = known().map(|(at, f)| (at, any.takes(f))).collect();
+    let others: Vec<(i32, u64)> = match m.arch {
+        Arch::MIPS => vec![(m.result + 1, 3), (RegisterMIPS::F0 as i32, 0x3ff8_0000), (RegisterMIPS::F1 as i32, 0x3ff8_0000)],
+        Arch::ARM | Arch::ARM64 | Arch::PPC => vec![(m.result + 1, 3)],
+        _ => Vec::new(),
+    };
+    let beside: std::collections::BTreeMap<u32, (u32, (bool, bool))> = known().map(|(at, f)| (at, (any.pops(f), any.registers(f)))).collect();
     let odd = u64::from(thumb);
+    // Where the function's caller's part of the stack starts.
+    let top = sp;
     // Where numbers and text that never change are kept, in both objects.
     let own = sections
         .iter()
@@ -319,16 +329,20 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         if at == u64::from(start) && back == end {
             return;
         }
-        let n = counts.get(&(at as u32)).copied().unwrap_or(0);
         let (pops, (ecx, edx)) = beside.get(&(at as u32)).copied().unwrap_or_default();
-        let mut given: Vec<u64> =
-            (0..n).map(|k| arguments.get(k).map_or_else(|| read(uc, sp + word * (k as u64 + 1)), |r| uc.reg_read(*r).unwrap_or(0)) & 0xffff_ffff).collect();
+        let word_at = |t: &Taken| match t {
+            Taken::Register(k) => arguments.get(*k).map_or(0, |r| uc.reg_read(*r).unwrap_or(0)),
+            Taken::Stack(k) => read(uc, sp.wrapping_add_signed(i64::from(*k))),
+        };
+        let mut given: Vec<u64> = counts.get(&(at as u32)).into_iter().flatten().map(|t| word_at(t) & 0xffff_ffff).collect();
         for (_, r) in [(ecx, RegisterX86::ECX), (edx, RegisterX86::EDX)].into_iter().filter(|x| x.0) {
             given.push(uc.reg_read(r as i32).unwrap_or(0));
         }
+        // A variable of its own is as deep in the stack as the frame is big, which may differ.
+        let given = given.into_iter().map(|v| if (sp..top).contains(&v) { stack } else { v });
         // A constant of the made object's own is somewhere else than the original's: what's there
         // is what counts.
-        let given = given.into_iter().map(|v| (v, if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v })).collect();
+        let given = given.map(|v| (v, if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v })).collect();
         let d = uc.get_data_mut();
         d.calls.push((at as u32, given));
         if never.contains(&at) {
@@ -343,22 +357,32 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
             _ => 7,
         };
         let _ = uc.reg_write(result, gives);
+        // The other registers for a result: what a function left there is its own business.
+        for (r, v) in &others {
+            let _ = uc.reg_write(*r, *v);
+        }
         if link.is_none() {
             let _ = uc.reg_write(sp_register, sp + word + u64::from(pops));
         }
         let _ = uc.reg_write(pc, back | if back == end { 0 } else { odd });
     })
     .ok()?;
+    uc.add_mem_hook(HookType::MEM_INVALID, 1, 0, |uc, _, at, _, _| {
+        uc.get_data_mut().astray = Some(at);
+        false
+    })
+    .ok()?;
     let ran = uc.emu_start(u64::from(start) | odd, end, 0, 200_000);
     let over = uc.get_data().over;
     let finished = ran.is_ok() && (over || uc.reg_read(m.pc).is_ok_and(|p| p & !1 == end));
+    let stopped = format!("{ran:?} at {:x} after {} steps, looking at {:x?}", uc.reg_read(m.pc).unwrap_or(0), uc.get_data().steps, uc.get_data().astray);
     let mut memory = uc.mem_read_as_vec(memory_at, memory_size as usize).ok()?;
     for s in sections.iter().filter(|s| s.writable && s.name != "outside") {
         memory.extend(uc.mem_read_as_vec(u64::from(s.va) & bits, s.size as usize).ok()?);
     }
     let of = |r: i32| uc.reg_read(r).unwrap_or(0);
     let result = if over { 0 } else { m.upper.map_or_else(|| of(m.result), |r| of(m.result) & 0xffff | (of(r) & 0xffff) << 16) };
-    Some(Outcome { finished, result, memory, calls: std::mem::take(&mut uc.get_data_mut().calls) })
+    Some(Outcome { finished, stopped, result, memory, calls: std::mem::take(&mut uc.get_data_mut().calls) })
 }
 
 /// Run both, and compare.
@@ -382,9 +406,21 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         image.sections.iter().filter_map(|s| Some((s.va, image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?.to_vec()))).collect();
     let like = |a: u64, b: u64| alike(&old_sections, &sections, a, b);
     let word = |b: &[u8]| if image.big { b.iter().fold(0, |v, x| v << 8 | u64::from(*x)) } else { b.iter().rev().fold(0, |v, x| v << 8 | u64::from(*x)) };
+    let each = |t: u64, apart: bool| Some((run(any, &[], entry, &a, old, (t, apart))?, run(any, &sections, at + room.beside, &b, new, (t, apart))?));
+    match compared(&each, false, mask, &like, &word) {
+        Verdict::Different(_) if any.chosen(entry) => Verdict::Unknown,
+        Verdict::Different(why) if compared(&each, true, mask, &like, &word) == Verdict::Same => Verdict::Overlap(why),
+        v => v,
+    }
+}
+
+/// Whether two numbers are the same in the two objects.
+type Like<'a> = &'a dyn Fn(u64, u64) -> bool;
+
+fn compared(each: &dyn Fn(u64, bool) -> Option<(Outcome, Outcome)>, apart: bool, mask: u64, like: Like<'_>, word: &dyn Fn(&[u8]) -> u64) -> Verdict {
     let mut verdict = Verdict::Unknown;
     for t in 0..TRIALS {
-        let (Some(x), Some(y)) = (run(any, &[], entry, &a, old, t), run(any, &sections, at + room.beside, &b, new, t)) else { continue };
+        let Some((x, y)) = each(t, apart) else { continue };
         if !x.finished && !y.finished {
             continue;
         }
@@ -397,7 +433,15 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
             ((x.result ^ y.result) & mask != 0 && !like(x.result, y.result), "result"),
         ];
         if let Some(d) = differs.iter().find(|d| d.0) {
-            return if any.chosen(entry) { Verdict::Unknown } else { Verdict::Different(d.1) };
+            let k = x.calls.iter().zip(&y.calls).position(|(a, b)| a.0 != b.0 || a.1.iter().zip(&b.1).any(|(a, b)| a.1 != b.1 && !like(a.0, b.0))).unwrap_or(0);
+            let call = |o: &Outcome| o.calls.get(k).map(|c| format!("{:x}{:x?}", c.0, c.1.iter().map(|v| v.0).collect::<Vec<_>>())).unwrap_or_default();
+            let m = x.memory.iter().zip(&y.memory).position(|(a, b)| a != b).unwrap_or(0);
+            return Verdict::Different(match d.1 {
+                w @ ("calls" | "arguments") => format!("{w}: {} for {}", call(&y), call(&x)),
+                "memory" => format!("memory at {m:x}"),
+                "only one gets to its end" => format!("{} for {}", y.stopped, x.stopped),
+                w => w.into(),
+            });
         }
         verdict = Verdict::Same;
     }

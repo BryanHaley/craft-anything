@@ -37,7 +37,10 @@ pub enum Gives {
 pub struct Param {
     pub slot: i32,
     pub size: u32,
+    /// It goes in a register for fractions.
     pub float: bool,
+    /// It's a fraction, wherever it goes.
+    pub fraction: bool,
 }
 
 /// How to call a function.

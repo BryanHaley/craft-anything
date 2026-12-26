@@ -138,7 +138,19 @@ impl Maker {
         let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || self.id.starts_with("agbcc") || clang;
         let has = |l: &str| flags.iter().any(|f| f == l);
         let level = flags.iter().rev().find_map(|f| f.strip_prefix("-O")).unwrap_or("0");
-        let version: Vec<u32> = self.version.split('.').map_while(|n| n.parse().ok()).collect();
+        // Sony's kits have numbers of their own; the compiler in each says which it is.
+        let own = [
+            ("psyq_2", "2.6.3"),
+            ("psyq3", "2.6.3"),
+            ("psyq4.0", "2.7.2"),
+            ("psyq4.1", "2.7.2"),
+            ("psyq4.3", "2.8.0"),
+            ("psyq4.4", "2.8.1"),
+            ("psyq4.5", "2.91.66"),
+            ("psyq4.6", "2.95.2"),
+        ];
+        let version = own.iter().find(|k| self.id.starts_with(k.0)).map_or(&*self.version, |k| k.1);
+        let version: Vec<u32> = version.split('.').map_while(|n| n.parse().ok()).collect();
         let since = |v: [u32; 2]| version[..] >= v[..];
         let modern = has("-std=c23")
             || has("-std=gnu23")
@@ -179,6 +191,10 @@ impl Maker {
             takes: self.convention() == Some("x86-visual"),
             apart: if visual && self.visual() >= Some(7) { VISUAL.habits.apart } else { "" },
             tails: gcc && !has("-O0"),
+            // Seen in small samples of each: 2.96 does it no more. x86 adds three at once, which hides it.
+            regroups: gcc && !clang && !version.is_empty() && !since([2, 96]) && processor.starts_with("mips"),
+            // Seen in small samples: a value kept in one variable is loaded into that one's register.
+            again: gcc && !clang && !has("-O0") && processor.starts_with("mips"),
             reverses: gcc && level != "0" && (clang || level != "1" && (processor.starts_with("mips") || !since([4, 0]))),
             // Seen by compiling an early `return` against a wrapped body.
             late: match level {
@@ -291,6 +307,12 @@ impl Maker {
         Some(all.iter().map(|c| c.iter().flat_map(|a| if a == "{flags}" { flags.to_vec() } else { vec![fill(a)] }).collect()).collect())
     }
 
+    /// Whether the compiler is given the source as it is, with nothing in front that takes comments out.
+    fn bare(&self) -> bool {
+        let first = self.steps.as_ref().and_then(|s| s.first()).and_then(|c| c.first());
+        first.and_then(|p| p.rsplit(['/', '\\']).next()).is_some_and(|p| p.starts_with("cc1"))
+    }
+
     /// Compile each on its own: an object's bytes, or what the compiler said.
     pub fn compile(&self, units: &[Unit], flags: &[String], work: &Path) -> Vec<Result<Vec<u8>, String>> {
         let dir = work.join(format!("m{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -311,7 +333,8 @@ impl Maker {
         let at_once = self.all.as_ref();
         for (k, u) in units.iter().enumerate() {
             let name = format!("u{k}.{}", if u.cpp { "cpp" } else { "c" });
-            if let Err(e) = std::fs::write(dir.join(&name), &u.text) {
+            let text = if self.bare() { older_comments(&u.text) } else { u.text.clone() };
+            if let Err(e) = std::fs::write(dir.join(&name), text) {
                 return fail(format!("{name}: {e}"));
             }
             if at_once.is_some() {
@@ -558,4 +581,33 @@ pub fn joined(commands: &[Vec<Vec<String>>], from: usize) -> Option<Vec<String>>
     let mut whole = whole?;
     whole.extend(sources);
     Some(whole)
+}
+
+/// The same source for a compiler from before `//` started a comment in C.
+fn older_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        // As far as a comment, a text or a character goes.
+        let long = match c {
+            '/' if rest.starts_with("//") => {
+                rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+                continue;
+            }
+            '/' if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |k| k + 4),
+            '"' | '\'' => {
+                let mut kept = false;
+                let end = rest[1..].char_indices().find(|(_, x)| {
+                    let ends = !kept && (*x == c || *x == '\n');
+                    kept = !kept && *x == '\\';
+                    ends
+                });
+                end.map_or(rest.len(), |(k, x)| 1 + k + x.len_utf8())
+            }
+            c => c.len_utf8(),
+        };
+        out.push_str(&rest[..long]);
+        rest = &rest[long..];
+    }
+    out
 }

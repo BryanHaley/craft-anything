@@ -188,6 +188,15 @@ fn mips(words: &[u32]) -> String {
     with(words, Habits::default())
 }
 
+/// With functions that are in another file.
+fn calling(missing: &[u32], words: &[u32]) -> String {
+    let l = lifter("mips").expect("a processor");
+    let mut file = laid("mips", true, &words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>());
+    file.missing = missing.iter().map(|a| (*a, format!("sub_{a:08x}"))).collect();
+    let mut all = Any::new(file, None, PLAIN, &l).expect("a convention").decompile(&l);
+    all.remove(0).text.expect("a source")
+}
+
 fn with(words: &[u32], habits: Habits) -> String {
     let l = lifter("mips").expect("a processor");
     let language = Language { habits, ..PLAIN };
@@ -248,6 +257,117 @@ fn a_counter_cut_to_a_byte_is_one() {
     let code = [0x0000_1021, 0x0082_7021, 0x2442_0001, 0x3042_00ff, 0x1445_fffc, 0xa1c0_0000, RETURN, 0];
     let s = with(&code, Habits { places: Places::Up, ..Habits::default() });
     assert!(s.contains("unsigned char c") && !s.contains("& 255"), "{s}");
+}
+
+/// An argument that's only handed on to a function that takes a fraction is one.
+#[test]
+fn a_fraction_handed_on_is_a_fraction() {
+    // addiu sp, sp, -24; sw ra, 20(sp); jal +0x1c; nop; lw ra, 20(sp); jr ra; addiu sp, sp, 24; then: jr ra; add.s f0, f12, f14
+    let code = [0x27bd_ffe8, 0xafbf_0014, 0x0c10_0407, 0, 0x8fbf_0014, RETURN, 0x27bd_0018, RETURN, 0x460e_6000];
+    let bytes = code.iter().flat_map(|w: &u32| w.to_be_bytes()).collect::<Vec<u8>>();
+    let mut l = laid("mips", true, &bytes);
+    l.functions[0].size = 0x1c;
+    l.functions.push(Named { at: AT + 0x1c, size: 8, name: "g".into(), local: false, shared: false });
+    let lift = lifter("mips").expect("a processor");
+    let s = Any::new(l, None, PLAIN, &lift).expect("a convention").decompile(&lift).remove(0).text.expect("a source");
+    assert!(s.contains("float a1, float a2"), "{s}");
+}
+
+/// A test that goes round a way out of its own, and one before it that goes to the same elsewhere, are
+/// one condition.
+#[test]
+fn two_tests_for_one_way_out_are_one_condition() {
+    // bltz a0, R; nop; bgez a1, C; nop; j E; li v0, 1; C: sw a0, 0(a2); R: li v0, 1; E: jr ra; nop
+    let code = [0x0480_0006, 0, 0x04a1_0003, 0, 0x0810_0408, 0x2402_0001, 0xacc4_0000, 0x2402_0001, RETURN, 0];
+    let s = with(&code, Habits { tails: true, ..Habits::default() });
+    assert!(s.contains("||") && s.matches("return 1;").count() == 2, "{s}");
+}
+
+/// A number of two words that comes in two registers and is looked at in memory is one argument.
+#[test]
+fn an_argument_of_two_words_in_memory_is_one() {
+    // addiu sp, sp, -24; sw ra, 20(sp); sw a2, 32(sp); sw a3, 36(sp); move t9, a0; jalr t9; addiu a0, sp, 32;
+    // lw ra, 20(sp); ldc1 f0, 32(sp); jr ra; addiu sp, sp, 24
+    let code = [0x27bd_ffe8, 0xafbf_0014, 0xafa6_0020, 0xafa7_0024, 0x0080_c821, 0x0320_f809, 0x27a4_0020, 0x8fbf_0014, 0xd7a0_0020, RETURN, 0x27bd_0018];
+    let s = mips(&code);
+    assert!(s.contains("(int a1, double a2)"), "{s}");
+}
+
+/// An object in the format MIPS systems had before ELF is read as one in ELF.
+#[test]
+fn an_older_object_is_read() {
+    let mut b: Vec<u8> = Vec::new();
+    let words = |b: &mut Vec<u8>, l: &[u32]| l.iter().for_each(|w| b.extend(w.to_be_bytes()));
+    // The file's head, an empty one for a program, and one section.
+    words(&mut b, &[0x0160_0001, 0, 124, 96, 0x0038_0000]);
+    b.resize(76, 0);
+    b.extend(b".text\0\0\0");
+    words(&mut b, &[0, 0, 8, 116, 0, 0, 0, 0x20, RETURN, 0x0085_1021]);
+    // Where the names and the one symbol are, and those.
+    let mut table = [0u32; 24];
+    (table[0], table[16], table[17], table[22], table[23]) = (0x7009_0000, 2, 236, 1, 220);
+    words(&mut b, &table);
+    words(&mut b, &[0, 0, 0, 0x1820_0000]);
+    b.extend(b"f\0");
+    let l = craft_anything_decompile::laid::read(&b).expect("an object").remove(0);
+    assert_eq!((l.processor, l.functions[0].name.as_str()), ("mips", "f"));
+    // One that's cut short is refused.
+    assert!((0..230).all(|n| craft_anything_decompile::laid::read(&b[..n]).is_err()));
+}
+
+/// An argument put back into its register for a call, after ways with other calls met, is passed.
+#[test]
+fn an_argument_put_back_is_passed() {
+    // addiu sp, sp, -24; sw ra, 20(sp); sw s0, 16(sp); beq a0, zero, L; move s0, a0; jal +0x100; li a0, 1;
+    // L: jal +0x100; move a0, s0; lw ra, 20(sp); lw s0, 16(sp); jr ra; addiu sp, sp, 24
+    let code = [
+        0x27bd_ffe8,
+        0xafbf_0014,
+        0xafb0_0010,
+        0x1080_0003,
+        0x0080_8021,
+        0x0c10_0440,
+        0x2404_0001,
+        0x0c10_0440,
+        0x0200_2021,
+        0x8fbf_0014,
+        0x8fb0_0010,
+        RETURN,
+        0x27bd_0018,
+    ];
+    let s = mips(&code);
+    assert!(s.contains("(1);") && s.contains("(a1);"), "{s}");
+}
+
+/// A register copied from one that memory was read into is what's left of reading it twice.
+#[test]
+fn a_copied_read_was_a_second_one() {
+    // lw v0, 0(a0); beq v0, zero, E; move v1, v0; sw v1, 4(a0); E: jr ra; nop
+    let code = [0x8c82_0000, 0x1040_0002, 0x0040_1821, 0xac83_0004, RETURN, 0];
+    let s = with(&code, Habits { again: true, ..Habits::default() });
+    assert_eq!(s.matches("->field_0").count(), 2, "{s}");
+}
+
+/// A compiler that moves a number from one side of a sum to the other had it on the other.
+#[test]
+fn a_number_goes_back_to_its_side() {
+    // addiu v0, a1, 5; jr ra; addu v0, a0, v0
+    let s = with(&[0x24a2_0005, RETURN, 0x0082_1021], Habits { regroups: true, ..Habits::default() });
+    assert!(s.contains("a1 + 5"), "{s}");
+}
+
+/// Code behind a call that nothing else gets to says that the compiler took the call to come back.
+#[test]
+fn a_call_comes_back_when_code_is_behind_it() {
+    // addiu sp, sp, -24; sw ra, 20(sp); jal +0x20; nop; li v0, 2; lw ra, 20(sp); jr ra; addiu sp, sp, 24; then: b itself; nop
+    let code = [0x27bd_ffe8, 0xafbf_0014, 0x0c10_0408, 0, 0x2402_0002, 0x8fbf_0014, RETURN, 0x27bd_0018, 0x1000_ffff, 0];
+    let bytes = code.iter().flat_map(|w: &u32| w.to_be_bytes()).collect::<Vec<u8>>();
+    let mut l = laid("mips", true, &bytes);
+    l.functions[0].size = 0x20;
+    l.functions.push(Named { at: AT + 0x20, size: 8, name: "g".into(), local: false, shared: false });
+    let lift = lifter("mips").expect("a processor");
+    let s = Any::new(l, None, PLAIN, &lift).expect("a convention").decompile(&lift).remove(0).text.expect("a source");
+    assert!(s.contains("return 2;"), "{s}");
 }
 
 /// Names of the functions a compiler calls for fractions end alike whether they compare or convert.
@@ -706,6 +826,39 @@ fn a_counted_loop_counts_up() {
     let code = [0x2c04_0000, 0x4c81_0020, 0x3800_0000, 0x7c89_03a6, 0x9803_0000, 0x3863_0001, 0x4200_fff8, 0x4e80_0020];
     let s = source("powerpc", true, &words(&code, true));
     assert!(s.contains(" + 1;") && !s.contains(" - 1"), "{s}");
+}
+
+/// A fraction made a whole number and then compared isn't what a comparison of two gave.
+#[test]
+fn a_converted_fraction_is_no_comparison() {
+    // trunc.w.s f0, f12; mfc1 v0, f0; jr ra; slt v0, v0, zero
+    let s = mips(&[0x4600_600d, 0x4402_0000, RETURN, 0x0040_102a]);
+    assert!(s.contains("(int)a1"), "{s}");
+}
+
+/// Copying all of a wide register doesn't make what's in it two arguments.
+#[test]
+fn a_wide_copy_is_one_argument() {
+    // addiu sp, -32; sw ra, 28(sp); sw s0, 16(sp); sw s1, 20(sp); daddu s0, a0, zero; jal A; daddu s1, a1, zero;
+    // daddu a0, s0, zero; jal B; daddu a1, s1, zero; lw ra; lw s0; lw s1; jr ra; addiu sp, 32
+    let s = calling(&[0x0040_8000, 0x0040_9000], &[
+        0x27bd_ffe0,
+        0xafbf_001c,
+        0xafb0_0010,
+        0xafb1_0014,
+        0x0080_802d,
+        0x0c10_2000,
+        0x00a0_882d,
+        0x0200_202d,
+        0x0c10_2400,
+        0x0220_282d,
+        0x8fbf_001c,
+        0x8fb0_0010,
+        0x8fb1_0014,
+        RETURN,
+        0x27bd_0020,
+    ]);
+    assert!(s.contains("sub_00409000(a1, a2)"), "{s}");
 }
 
 /// `or ax, ax` looks at a result: it doesn't put it there to be given back.

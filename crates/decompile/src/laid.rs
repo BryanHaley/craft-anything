@@ -114,6 +114,9 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Laid>, String> {
     if crate::omf::is(bytes) {
         return crate::omf::read(bytes);
     }
+    if crate::ecoff::is(bytes) {
+        return one(&crate::ecoff::as_elf(bytes)?).map(|l| vec![l]);
+    }
     if crate::xcoff::is(bytes) {
         return crate::xcoff::read(bytes).map(|l| vec![l]);
     }
@@ -144,6 +147,8 @@ fn rank(s: &object::Section<'_, '_>) -> Option<u8> {
         SectionKind::ReadOnlyData | SectionKind::ReadOnlyString | SectionKind::ReadOnlyDataWithRel => 1,
         SectionKind::Data | SectionKind::Tls => 2,
         SectionKind::UninitializedData | SectionKind::UninitializedTls | SectionKind::Common => 5,
+        // Some old assemblers leave out that it's in memory at all.
+        _ if matches!(name, ".rodata" | ".rdata") => 1,
         _ => return None,
     })
 }

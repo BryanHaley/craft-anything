@@ -86,12 +86,28 @@ impl Any {
             Program { image: laid.image.clone(), wide, plain: true, fixed: laid.fixes.keys().copied().collect(), functions, ..Program::default() };
         program.small = laid.fixes.values().filter(|x| matches!(x.form, Form::Small(_)) && !x.slot).map(Fix::to).collect();
         // What's outside is a function when something calls it.
-        let mut called = BTreeSet::new();
+        let (mut called, mut back) = (BTreeSet::new(), BTreeSet::new());
         for f in program.functions.values() {
             let Some(c) = Code::read(&program.image, f, &BTreeMap::new(), &BTreeSet::new(), lifter) else { continue };
-            called.extend(
-                c.ops.iter().filter(|o| matches!(o.code, OpCode::Call | OpCode::Branch)).filter_map(|o| Some(o.ins.first()?.offset as u32 & !front.abi.odd)),
-            );
+            if front.abi.apart {
+                back.extend(c.comes_back(front.given_back_in(), &program.image));
+            }
+            let to = |o: &crate::pcode::Op| Some(o.ins.first().filter(|_| matches!(o.code, OpCode::Call | OpCode::Branch))?.offset as u32 & !front.abi.odd);
+            called.extend(c.ops.iter().filter_map(to));
+            // What's behind a jump through a table isn't read yet: its calls are found one instruction
+            // after another.
+            let least = match front.abi.processor {
+                "x86" | "x64" => 1,
+                "thumb" | "sh" | "shel" | "68k" => 2,
+                _ => 4,
+            };
+            let mut at = f.entry;
+            while at < f.end && c.ops.iter().any(|o| o.code == OpCode::BranchIndirect) {
+                let one = program.image.from(at).and_then(|b| lifter.lift(b.get(..32).unwrap_or(b), u64::from(at)).ok());
+                let (ops, n) = one.unwrap_or_default();
+                called.extend(ops.iter().filter_map(to));
+                at += n.max(least);
+            }
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
         let short = laid.image.short;
@@ -105,6 +121,7 @@ impl Any {
         front.plain = language.habits.plain || front.abi.short;
         front.spares = language.habits.spares;
         front.last_store = language.habits.last_store;
+        front.again = language.habits.again;
         front.numbers = language.habits.numbers;
         front.spelled = language.habits.spelled;
         front.echoes = language.habits.echoes;
@@ -116,7 +133,13 @@ impl Any {
         front.steady = front.abi.short && language.habits.merges && !language.habits.alone;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
-        program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_'))).map(|n| *n.0).chain(laid.never.iter().copied()).collect();
+        program.never = program
+            .names
+            .iter()
+            .filter(|n| NEVER.contains(&n.1.trim_matches('_')) && !back.contains(n.0))
+            .map(|n| *n.0)
+            .chain(laid.never.iter().copied())
+            .collect();
         loop {
             let mut more = BTreeSet::new();
             for f in program.functions.values() {
@@ -127,7 +150,7 @@ impl Any {
                     more.insert(f.entry);
                 }
             }
-            more.retain(|a| !program.never.contains(a));
+            more.retain(|a| !program.never.contains(a) && !back.contains(a));
             if more.is_empty() {
                 break;
             }
@@ -192,6 +215,17 @@ impl Any {
         raised.shares = self.language.habits.tails;
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
+        if built.ssa.soft > 0 {
+            plain::asked(&mut source.body);
+        }
+        if raised.shares && raised.together {
+            plain::either(&mut source.body);
+            plain::two_ways(&mut source.body);
+            plain::own_endings(&mut source.body);
+            plain::own_tails(&mut source.body);
+            plain::own_values(&mut source.body, self.language.habits.last_store > 0);
+            structure::tidy(&mut source.body);
+        }
         let whole = self.laid.processor.starts_with("mips");
         if self.language.short {
             crate::short::choices(&mut source, self.front.result.0);
@@ -288,6 +322,9 @@ impl Any {
             }
         }
         picked_at_once(&mut source.body);
+        if habits.numbers {
+            plain::chosen(&mut source.body);
+        }
         plain::empties(&mut source.body);
         if habits.late != Late::Never {
             plain::late(&mut source.body, habits.late == Late::Straight);
@@ -300,6 +337,9 @@ impl Any {
         }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
+        if habits.regroups {
+            tree::each_expr_mut(&mut source.body, &mut plain::regrouped);
+        }
         if whole && never_set(source) {
             return Err("a value whose place wasn't found".into());
         }
@@ -718,10 +758,15 @@ impl Any {
         self.proto(entry).map_or(Gives::Nothing, |p| p.gives)
     }
 
-    /// How many arguments it takes in order; none for one that isn't known.
-    pub fn takes(&self, entry: u32) -> usize {
-        let count = |p: &Proto| if self.visual.is_some() { p.stack as usize } else { p.params.iter().filter(|a| !a.float).count() };
-        self.proto(entry).filter(|p| !p.open && !p.varargs && p.chosen == 0).map_or(0, count)
+    /// Where the words it's given are; none for one that isn't known.
+    pub fn takes(&self, entry: u32) -> Vec<crate::front::Taken> {
+        let words = |p: &Proto| -> Vec<crate::front::Taken> {
+            if self.visual.is_some() {
+                return (1..=p.stack as i32).map(|k| crate::front::Taken::Stack(4 * k)).collect();
+            }
+            p.params.iter().flat_map(|a| self.front.words_of(a)).collect()
+        };
+        self.proto(entry).filter(|p| !p.open && !p.varargs && p.chosen == 0).map_or(Vec::new(), words)
     }
 
     /// Whether its compiler chose the registers it takes arguments in: it may choose others for

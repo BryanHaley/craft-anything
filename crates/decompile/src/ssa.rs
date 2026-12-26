@@ -147,6 +147,9 @@ pub struct Ssa {
     pub zeroed: BTreeSet<i32>,
     /// A comparison is an instruction of its own: a difference that's looked at was worked out.
     pub apart: bool,
+    /// Fractions of this many bytes or more are worked on by functions, not by the processor; 0 when
+    /// none are.
+    pub soft: u32,
     /// See [`crate::abi::Abi::flags`].
     pub flags: bool,
     /// The stack pointer's value at the entry.
@@ -369,6 +372,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             whole: BTreeSet::new(),
             step: 1,
             fractions: BTreeSet::new(),
+            soft: 0,
             helped: BTreeSet::new(),
         };
         let mut b = Build {
@@ -560,7 +564,8 @@ impl Ssa {
     }
 
     pub fn number(&mut self, v: u64, size: u32, like: Id) -> Id {
-        let (addr, block, at) = (self.nodes[like as usize].addr, self.nodes[like as usize].block, self.nodes[like as usize].at);
+        // A function that only goes round has nothing to be like.
+        let (addr, block, at) = self.nodes.get(like as usize).map_or((self.entry, 0, 0), |n| (n.addr, n.block, n.at));
         let v = if size >= 8 { v } else { v & ((1u64 << (8 * size)) - 1) };
         let id = self.raw(Kind::Const(v), Vec::new(), size, addr, block);
         self.nodes[id as usize].at = at;
@@ -903,6 +908,16 @@ impl Ssa {
                 let new = self.derived(OpCode::Float(o), x, 1, id);
                 Some(if not { self.derived(OpCode::Bool(BoolOp::Negate), vec![new], 1, id) } else { new })
             }
+            // Its sign alone says whether it's less than nothing.
+            OpCode::Int(IntOp::ShiftRight(IntSign::Unsigned))
+                if cb == Some(u64::from(self.node(a).size) * 8 - 1)
+                    && let Some((o, x, not)) = self.ordered(IntOp::LessThan(Signed), &[a, a], &[None, Some(0)]) =>
+            {
+                let size = self.node(id).size;
+                let new = self.derived(OpCode::Float(o), x, 1, id);
+                let new = if not { self.derived(OpCode::Bool(BoolOp::Negate), vec![new], 1, id) } else { new };
+                Some(self.derived(OpCode::Int(IntOp::Extension(IntSign::Unsigned)), vec![new], size, id))
+            }
             OpCode::Int(IntOp::Equal | IntOp::NotEqual) if let Some(x) = self.halves_together(a, b?, id) => Some(x),
             OpCode::Int(IntOp::Equal | IntOp::NotEqual) => self.equality(op == OpCode::Int(IntOp::Equal), a, b?, cb, id),
             OpCode::Int(IntOp::LessThan(Signed)) if cb == Some(0) => {
@@ -1169,7 +1184,10 @@ impl Ssa {
             let n = self.node(ins[k]);
             let n = if n.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) { self.node(n.ins[0]) } else { return None };
             match n.kind {
-                Kind::Op(OpCode::Float(f)) if matches!(n.size, 2 | 3) => Some((f, n.size == 3, n.ins.iter().map(|i| self.resolve(*i)).collect())),
+                // Not a fraction made a number of four bytes.
+                Kind::Op(OpCode::Float(f @ (FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual))) if matches!(n.size, 2..=4) => {
+                    Some((f, n.size == 3, n.ins.iter().map(|i| self.resolve(*i)).collect()))
+                }
                 _ => None,
             }
         };
@@ -1189,6 +1207,19 @@ impl Ssa {
                 _ => a <= b,
             }
         });
+        // One that says all three is any of them.
+        let whole = |k: usize| self.node(ins[k]).ins.first().is_some_and(|i| self.node(*i).size == 4);
+        if whole(usize::from(!left)) {
+            return Some(match lets {
+                [true, false, false] => (FloatOp::LessThan, x, false),
+                [false, true, true] => (FloatOp::LessThan, x, true),
+                [true, true, false] => (FloatOp::LessThanOrEqual, x, false),
+                [false, false, true] => (FloatOp::LessThanOrEqual, x, true),
+                [false, true, false] => (FloatOp::Equal, x, false),
+                [true, false, true] => (FloatOp::Equal, x, true),
+                _ => return None,
+            });
+        }
         let own = match (f, turned) {
             (FloatOp::Equal, _) => [false, true, false],
             (FloatOp::NotEqual, _) => [true, false, true],

@@ -12,6 +12,7 @@ pub mod compiler;
 pub mod copies;
 pub mod dated;
 pub mod divide;
+pub mod ecoff;
 pub mod facts;
 pub mod field;
 pub mod first;

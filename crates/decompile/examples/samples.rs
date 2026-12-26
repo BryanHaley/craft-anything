@@ -384,9 +384,9 @@ fn main() {
             if !d.why.is_empty() {
                 *whys.entry(d.why.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect()).or_default() += 1;
             }
-            let does = d.does.map_or(String::new(), |v| format!("{v:?}"));
+            let does = d.does.as_ref().map_or(String::new(), |v| format!("{v:?}"));
             lines.push_str(&format!("{stem}\t{}\t{}\t{:.3}\t{}\t{}\t{does}\n", d.name, if n.exact { "exact" } else { "-" }, n.share, n.instructions, d.why));
-            if let Some(v) = d.does {
+            if let Some(v) = &d.does {
                 *whys.entry(format!("runs: {v:?}{}", if n.exact { " (exact)" } else { "" })).or_default() += 1;
             }
         }

@@ -150,7 +150,7 @@ pub fn again(s: &mut Ssa, code: &Code, ring: &[u32]) {
                 continue;
             }
             for u in users {
-                let load = s.raw(Kind::Load, vec![n.ins[0]], 4, s.nodes[u].addr, b as u32);
+                let load = s.raw(Kind::Load, vec![n.ins[0]], 4, n.addr, b as u32);
                 s.nodes[load as usize].at = n.at;
                 let place = s.blocks[b].effects.iter().position(|o| *o == e).map_or(0, |k| k + 1);
                 s.blocks[b].effects.insert(place, load);

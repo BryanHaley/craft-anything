@@ -11,6 +11,8 @@ pub struct Does {
     pub gives: u32,
     /// Gives a number that compares with zero as the two arguments compare.
     pub order: bool,
+    /// The same, and each of its three answers is sure: less, the same and more.
+    pub whole: bool,
     /// The arguments go into the operation the other way round.
     pub turned: bool,
     /// What it leaves after its result: the remainder of a division.
@@ -22,7 +24,7 @@ pub struct Does {
 }
 
 const fn does(op: OpCode, takes: &'static [u32], gives: u32) -> Option<Does> {
-    Some(Does { op, takes, gives, order: false, turned: false, also: None, unsigned: false, same: 0 })
+    Some(Does { op, takes, gives, order: false, whole: false, turned: false, also: None, unsigned: false, same: 0 })
 }
 
 /// What the function of that name does; the underscores before it are the format's own business.
@@ -68,6 +70,9 @@ pub fn helper(name: &str) -> Option<Does> {
         "floatdidf" | "ll_to_d" | "cvt_sll_dbl" => does(OpCode::Float(IntToFloat), &[8], 8),
         "floatunsisf" => does(OpCode::Float(IntToFloat), &[4], 4).map(|d| Does { unsigned: true, ..d }),
         "floatunsidf" => does(OpCode::Float(IntToFloat), &[4], 8).map(|d| Does { unsigned: true, ..d }),
+        // The PlayStation 2's library has one function for every comparison.
+        "fpcmp" => does(OpCode::Float(FloatOp::LessThan), &[4, 4], 4).map(|d| Does { order: true, whole: true, ..d }),
+        "dpcmp" => does(OpCode::Float(FloatOp::LessThan), &[8, 8], 4).map(|d| Does { order: true, whole: true, ..d }),
         "mulsi3" => does(OpCode::Int(IntOp::Multiply), &[4, 4], 4),
         "divsi3" => does(OpCode::Int(IntOp::Divide(Signed)), &[4, 4], 4),
         "udivsi3" => does(OpCode::Int(IntOp::Divide(Unsigned)), &[4, 4], 4),

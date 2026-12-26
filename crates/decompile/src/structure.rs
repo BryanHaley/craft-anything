@@ -547,6 +547,18 @@ impl Shaper<'_> {
             return self.a_switch(b, &v, &to, Some((c, yes)), around, out);
         }
         let (mut first, mut second) = (self.edge(b, no), self.edge(b, yes));
+        // The way out that tests before this one go to as well ([`Self::like`]) is written here.
+        let own = self.b[no].start;
+        if self.wanted.contains(&own) && first.is_empty() && self.b[no].preds == [b] && !self.done.contains(&no) {
+            let written = self.way_out(no).map(|(body, e)| (body.to_vec(), e.clone()));
+            if let Some((body, e)) = written {
+                self.done.insert(no);
+                let list = [vec![Stmt::Label(own)], body, vec![Stmt::Return(Some(e))]].concat();
+                out.push(Stmt::If(c.opposite(), list, Vec::new()));
+                out.extend(second);
+                return Some(yes);
+            }
+        }
         // `continue` or `break` by itself is a jump of its own.
         if self.plain
             && first.is_empty()
@@ -572,6 +584,18 @@ impl Shaper<'_> {
             }
             out.push(Stmt::If(c, second, Vec::new()));
             out.extend(first);
+            return Some(no);
+        }
+        // Tests that go to a way out like one written further on, which only the last falls into, were
+        // one condition with that.
+        if self.together
+            && self.shares
+            && first.is_empty()
+            && second.is_empty()
+            && let Some(own) = self.like(b, no, yes)
+        {
+            self.wanted.insert(self.b[own].start);
+            out.push(Stmt::If(c, vec![Stmt::Goto(self.b[own].start)], Vec::new()));
             return Some(no);
         }
         // One that also ends this list is reached by saying nothing, which is no way out.
@@ -640,6 +664,32 @@ impl Shaper<'_> {
             out.push(Stmt::If(c.opposite(), first, second));
         }
         end
+    }
+
+    /// What a block does and gives back that only leaves the function, by itself or by the one place all
+    /// ways out with the same result go to.
+    fn way_out(&self, k: usize) -> Option<(&[Stmt], &Expr)> {
+        let x = &self.b[k];
+        let end = match x.out {
+            Out::To(t) if x.body.is_empty() && !self.edges.contains_key(&(k, t)) => t,
+            _ => k,
+        };
+        let Out::Return(Some(e)) = &self.b[end].out else { return None };
+        self.cheap(end).then_some((self.b[end].body.as_slice(), e))
+    }
+
+    /// The first way out from `no` on that's the same as `yes`, and that a test falls into.
+    fn like(&self, b: usize, no: usize, yes: usize) -> Option<usize> {
+        let given = self.way_out(yes)?;
+        (b + 1..yes).find(|k| {
+            let x = &self.b[*k];
+            let falls = |p: &usize| matches!(self.b[*p].out, Out::If(_, y, n) if n == *k && y != *k);
+            self.way_out(*k) == Some(given)
+                && matches!(x.preds.as_slice(), [p] if falls(p))
+                && !self.done.contains(k)
+                && self.dominates(no, *k)
+                && !self.edges.contains_key(&(x.preds[0], *k))
+        })
     }
 
     /// Whether a branch goes to a way out of its own, and the other way ends in one too that says more
