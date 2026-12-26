@@ -2694,7 +2694,9 @@ impl<'a> Raise<'a> {
         }
         for a in &proto.params {
             let home = self.homes.iter().find(|h| h.1 == a.slot).map(|h| h.2);
-            let object = home.or_else(|| self.objects.iter().find(|o| o.0 == a.slot).map(|o| o.2));
+            // With the register read by itself and never put there, what's in its place is a variable.
+            let other = self.p.wide && self.params.contains_key(&a.slot);
+            let object = home.or_else(|| self.objects.iter().find(|o| o.0 == a.slot && !other).map(|o| o.2));
             if let Some(v) = object {
                 self.vars[v].role = Role::Param(out.len() as u32);
             }

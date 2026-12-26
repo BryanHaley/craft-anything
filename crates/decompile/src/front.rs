@@ -176,6 +176,18 @@ struct Site {
     open: bool,
 }
 
+/// Whether something is done with an argument, other than handing it on.
+fn works(s: &Ssa, live: &[bool], k: i32) -> bool {
+    let takes = |n: &crate::ssa::Node| !matches!(n.kind, Kind::Phi | Kind::Call(_)) && n.ins.iter().any(|i| s.node(*i).kind == Kind::Entry(Loc::Slot(k)));
+    s.nodes.iter().enumerate().any(|(i, n)| live.get(i) == Some(&true) && takes(n))
+}
+
+/// Whether a value is an argument as it came, or the lower part of it.
+fn came(s: &Ssa, v: Id, k: i32) -> bool {
+    let n = s.node(v);
+    n.kind == Kind::Entry(Loc::Slot(k)) || n.kind == Kind::Op(OpCode::Subpiece) && s.node(n.ins[0]).kind == Kind::Entry(Loc::Slot(k))
+}
+
 /// Whether calls of one function pass it different numbers of arguments: what's on the stack is there
 /// for the call, where a register may have something left in it.
 fn torn(sites: &[Site]) -> bool {
@@ -1281,7 +1293,12 @@ impl Front {
                 *e = (*e).max(n.size);
             }
         }
-        for (a, b) in s.objects.iter().filter(|(a, _)| *a >= 4) {
+        // Where arguments in registers have places too, one nothing was put in is a variable's.
+        let kept = |k: i32| {
+            s.blocks[0].effects.iter().map(|e| s.node(*e)).any(|n| n.kind == Kind::Store && s.node(n.ins[0]).kind == Kind::Stack(k) && came(s, n.ins[1], k))
+        };
+        let homes = if self.abi.vectors && self.abi.homes { self.base() + self.abi.first..self.past() } else { 0..0 };
+        for (a, b) in s.objects.iter().filter(|(a, _)| *a >= 4 && (!homes.contains(a) || kept(*a))) {
             sizes.entry(*a).or_insert(if self.plain { (b - a) as u32 } else { self.abi.word });
         }
         let word = self.abi.word;
