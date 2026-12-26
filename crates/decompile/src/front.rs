@@ -1325,7 +1325,7 @@ impl Front {
             let last = (0..regs).rev().find(|k| read.iter().any(|r| r.slot == self.slot(*k, float))).map_or(0, |k| k + 1);
             for k in 0..last.max(list.len()) {
                 let p = list.get(k).copied().unwrap_or(Param { slot: 0, size: self.abi.word, float });
-                let p = Param { slot: self.slot(k, p.float), size: if p.size == 0 { self.abi.word } else { p.size }, float: p.float };
+                let p = Param { slot: self.slot(k, p.float), size: if p.size == 0 { self.abi.address } else { p.size }, float: p.float };
                 // Its own reading of an argument says more than what a caller had at hand.
                 let swapped = Param { slot: self.slot(k, !p.float), ..p };
                 match own(&p).or_else(|| own(&swapped).filter(|_| self.abi.shared)) {
@@ -2759,11 +2759,30 @@ impl Build<'_> {
         }
     }
 
+    /// Whether a value in a register of eight bytes shows it needs them all.
+    fn eight(&self, v: Id, depth: u32) -> bool {
+        let s = &self.weave.s;
+        let n = s.node(v);
+        match &n.kind {
+            Kind::Load => n.size == 8,
+            Kind::Const(c) => crate::pcode::signed(*c, 8) != crate::pcode::signed(*c, 4),
+            Kind::Phi | Kind::Op(OpCode::Int(IntOp::Bitwise(_))) => depth < 4 && n.ins.iter().any(|i| self.eight(*i, depth + 1)),
+            Kind::Op(OpCode::Int(IntOp::Extension(_))) => false,
+            Kind::Op(_) => n.size == 8,
+            Kind::Gave(_) => matches!(&s.node(n.ins[0]).kind, Kind::Call(c) if c.proto.gives == Gives::Int(8) && !c.proto.open),
+            _ => false,
+        }
+    }
+
     /// How many bytes of a value count as the argument it is.
     fn width(&self, v: Id, depth: u32) -> u32 {
         let v = self.weave.s.resolve(v);
         let n = self.weave.s.node(v);
         let word = self.front.abi.word.min(n.size);
+        // With registers wider than addresses, only what shows it needs all of one is as wide.
+        if self.front.abi.address < self.front.abi.word {
+            return if self.eight(v, 0) { word } else { word.min(self.front.abi.address) };
+        }
         match n.kind {
             // An address of the program's is one, however it was put there.
             Kind::Const(c) if u32::try_from(c).is_ok_and(|a| a >= self.image.base + 0x1000 && self.image.mapped(a)) => word,
@@ -2808,6 +2827,10 @@ impl Build<'_> {
     /// The arguments of a call that has a format, by what that asks for.
     fn asked(&mut self, p: &Proto, addr: u32, depth: i32) -> Option<Vec<Param>> {
         let f = self.front;
+        // Where a word has two bytes, what was pushed says how many words each takes.
+        if f.abi.short {
+            return None;
+        }
         let k = crate::library::known(p.name.as_deref()?)?;
         let last = p.params.last().copied()?;
         let text = self.passed(&last, depth, addr);
@@ -2990,7 +3013,7 @@ impl Build<'_> {
                 let mut ins = vec![self.weave.s.node(s.call).ins[0]];
                 for p in a.iter().chain(&b) {
                     let k = p.slot as usize + if p.float { ints } else { 0 };
-                    let size = if p.size == 0 { self.front.abi.word } else { p.size };
+                    let size = if p.size == 0 { self.front.abi.address } else { p.size };
                     params.push(Param { slot: self.front.slot(p.slot as usize, p.float), size, float: p.float });
                     let v = given[k];
                     ins.push(self.weave.s.piece_of(v, 0, size.min(self.weave.s.node(v).size), s.call));
@@ -3280,7 +3303,7 @@ impl Build<'_> {
         }
         // What nothing was put in isn't passed, nor what would come after it, whatever others pass
         // or the function called hands on.
-        if f.abi.flags && !open && proto.name.is_none() && target != Target::Direct(self.weave.s.entry) {
+        if (f.abi.flags || f.abi.spares) && !open && proto.name.is_none() && target != Target::Direct(self.weave.s.entry) {
             let mut ended = [false; 2];
             let passed: Vec<(Param, Id)> = proto.params.iter().copied().zip(ins.split_off(1)).collect();
             let mut stays = |(a, v): &(Param, Id)| {
