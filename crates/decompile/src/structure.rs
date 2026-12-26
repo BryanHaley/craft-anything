@@ -1,6 +1,7 @@
 //! From blocks and jumps to `if`, loops and `switch`, keeping the original's order of blocks: the
 //! branch falls through to what's written first.
 
+use crate::cases;
 use crate::program::Program;
 use crate::raise::{Out, Piece, Raised};
 use crate::tree::{Bin, Case, Expr, Loop, Stmt, Ty, each_body_mut, each_expr, each_stmt};
@@ -89,13 +90,17 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         loops: BTreeMap::new(),
         done: HashSet::new(),
         wanted: BTreeSet::new(),
-        budget: 4000,
+        budget: if p.object { 100_000 } else { 4000 },
         still: r.still,
         outward: r.outward,
         short: r.short,
     };
+    if p.kept {
+        s.held_switches();
+        s.fold_tests();
+    }
     if r.picks {
-        crate::picks::find(&mut s.b, &mut s.edges, &r.early, p.image.short);
+        crate::picks::find(&mut s.b, &mut s.edges, &r.early, p.image.short, r.takes);
     }
     s.join_conditions();
     s.dominators = dominators(&s.b);
@@ -261,11 +266,18 @@ impl Shaper<'_> {
                 if self.still && self.b[next].start < self.b[a].start {
                     continue;
                 }
-                if next == a || next == other || !self.b[next].body.is_empty() || self.b[next].preds != [a] || self.edges.contains_key(&(a, next)) {
+                let folded = if self.b[next].body.is_empty() { None } else { self.folded(next, other) };
+                if next == a
+                    || next == other
+                    || !self.b[next].body.is_empty() && folded.is_none()
+                    || self.b[next].preds != [a]
+                    || self.edges.contains_key(&(a, next))
+                {
                     continue;
                 }
                 let Out::If(cb, y2, n2) = &self.b[next].out else { continue };
-                if y2 == n2 || self.edges.get(&(a, other)) != self.edges.get(&(next, other)) {
+                let cb = folded.as_ref().unwrap_or(cb);
+                if y2 == n2 || self.returns_apart(a, next, other) || self.edges.get(&(a, other)) != self.edges.get(&(next, other)) {
                     continue;
                 }
                 // What takes `a` on to the second test.
@@ -279,6 +291,97 @@ impl Shaper<'_> {
             }
         }
         None
+    }
+
+    /// Where nothing was optimised, a value kept past a change of its place was `v++`, and a loop's
+    /// test does what's before it: `while (++s < end)`.
+    fn fold_tests(&mut self) {
+        for k in 0..self.b.len() {
+            let Out::If(c, yes, no) = self.b[k].out.clone() else { continue };
+            let mut c = c;
+            let body = &mut self.b[k].body;
+            if let [.., Stmt::Set(t, old), Stmt::Store(ty, a, Expr::Bin(o @ (Bin::Add | Bin::Sub), x, n), _)] = &body[..]
+                && matches!(**n, Expr::Num(1 | -1, _))
+                && matches!(old, Expr::At(u, b) if u.size() == ty.size() && **b == *a)
+                && **x == *old
+                && let Some(first) = first_read(&mut c, &Expr::Var(*t))
+            {
+                let up = (*o == Bin::Add) == matches!(**n, Expr::Num(1, _));
+                *first = Expr::Step(Box::new(old.clone()), up);
+                let n = body.len() - 2;
+                body.truncate(n);
+            }
+            // The first block of a loop is gone back to from further on.
+            let again = self.b[k].preds.iter().any(|p| *p >= k);
+            if again && !self.b[k].body.is_empty() && self.b[k].body.len() <= 2 {
+                self.b[k].out = Out::If(c.clone(), yes, no);
+                if let Some(whole) = self.with_sets(k) {
+                    self.b[k].body.clear();
+                    c = whole;
+                }
+            }
+            self.b[k].out = Out::If(c, yes, no);
+        }
+    }
+
+    /// A block's test with what it sets first written inside it: `a || (x = f()) != 0`.
+    fn folded(&self, k: usize, other: usize) -> Option<Expr> {
+        let p = &self.b[k];
+        let Out::If(_, yes, _) = &p.out else { return None };
+        // With nothing but the way past it shared, it's an `if` inside another.
+        let either = *yes == other;
+        let apart = self.b[other].preds.iter().all(|q| *q == k || p.preds.contains(q));
+        if !self.p.object || p.body.len() > 2 || !(either || apart) {
+            return None;
+        }
+        self.with_sets(k)
+    }
+
+    fn with_sets(&self, k: usize) -> Option<Expr> {
+        let p = &self.b[k];
+        let Out::If(c, ..) = &p.out else { return None };
+        let mut c = c.clone();
+        for s in p.body.iter().rev() {
+            let (to, e) = match s {
+                Stmt::Set(v, e) => (Expr::Var(*v), e),
+                Stmt::Store(t, a, e, _) => (Expr::At(*t, Box::new(a.clone())), e),
+                _ => return None,
+            };
+            let first = first_read(&mut c, &to)?;
+            *first = Expr::Assign(Box::new(to), Box::new(e.clone()));
+        }
+        Some(c)
+    }
+
+    /// Where the two ways of a branch come together, when some of the paths return before.
+    fn later_join(&self, b: usize, inside: Option<&Natural>) -> Option<usize> {
+        let Out::If(_, yes, no) = self.b[b].out else { return None };
+        if !self.p.object {
+            return None;
+        }
+        let stays = |t: usize| inside.is_none_or(|l| l.blocks.contains(&t) && !l.latches.is_empty()) && t > b;
+        let reach = |from: usize, but: usize| {
+            let (mut seen, mut todo) = (BTreeSet::new(), vec![from]);
+            while let Some(x) = todo.pop() {
+                if x != but && stays(x) && seen.insert(x) {
+                    todo.extend(succs(&self.b[x].out));
+                }
+            }
+            seen
+        };
+        let (one, two) = (reach(yes, usize::MAX), reach(no, usize::MAX));
+        let mut both = one.intersection(&two).copied().filter(|j| self.p.kept || !matches!(self.b[*j].out, Out::Return(_))).take(40);
+        both.find(|j| reach(yes, *j).intersection(&reach(no, *j)).all(|x| !self.p.kept && matches!(self.b[*x].out, Out::Return(_))))
+    }
+
+    /// Whether two tests go to one return that stands right after one of them. The compiler puts
+    /// what `a || b` returns after everything else, and joins the returns of two `if`s where one is.
+    fn returns_apart(&self, a: usize, next: usize, other: usize) -> bool {
+        self.p.object
+            && !self.p.kept
+            && (other == a + 1 || other == next + 1)
+            && self.b[other].body.is_empty()
+            && matches!(self.b[other].out, Out::Return(Some(_)))
     }
 
     fn dominates(&self, a: usize, mut b: usize) -> bool {
@@ -480,7 +583,7 @@ impl Shaper<'_> {
             return Some(no);
         }
         let inside = around.header.and_then(|h| self.loops.get(&h)).cloned();
-        let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j)));
+        let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j))).or_else(|| self.later_join(b, inside.as_ref()));
         // Where one way goes on with the other's code from inside too, the rest of it `return`s.
         let short = |j: &usize| self.cheap(*j) && self.b[*j].preds.len() > 1;
         let shared =
@@ -600,7 +703,15 @@ impl Shaper<'_> {
             }
             return follow;
         }
-        let inner = around.inside(Some(h), follow, Some(h));
+        // What's done after each time is put before the test where nothing was optimised.
+        let step = (self.p.kept
+            && l.latches.len() == 1
+            && latch < h
+            && matches!(self.b[latch].out, Out::To(_))
+            && plain(&self.b[latch].body)
+            && self.edge(latch, h).is_empty())
+        .then_some(latch);
+        let inner = around.inside(step.or(Some(h)), follow, Some(h));
         self.done.insert(h);
         out.push(Stmt::Label(self.b[h].start));
         let mut body = Vec::new();
@@ -616,6 +727,12 @@ impl Shaper<'_> {
             if matches!(body.last(), Some(Stmt::Continue)) {
                 body.pop();
             }
+            let mut kind = Loop::While;
+            if let Some(k) = step.filter(|k| self.done.insert(*k)) {
+                let after = self.b[k].body.clone();
+                kind = Loop::For(after.len());
+                body.extend(after);
+            }
             // Where nothing moves blocks, a `for` has its step before its test.
             let step = &self.b[latch].body;
             let [at, first] = [h, into].map(|k| self.b[k].start);
@@ -627,9 +744,13 @@ impl Shaper<'_> {
                 && !step.is_empty()
                 && step.iter().all(|s| matches!(s, Stmt::Set(..)))
                 && body.ends_with(step);
-            out.push(Stmt::Loop(if before { Loop::For(step.len()) } else { Loop::While }, c, body));
+            if before {
+                kind = Loop::For(step.len());
+            }
+            out.push(Stmt::Loop(kind, c, body));
             return follow;
         }
+        let inner = if step.is_some() { around.inside(Some(h), follow, Some(h)) } else { inner };
         body.extend(self.b[h].body.clone());
         let at = self.after(h, &inner, &mut body);
         self.walk(at, &inner, &mut body);
@@ -659,6 +780,37 @@ impl Shaper<'_> {
             cases.remove(&d);
         }
         self.cases(b, value, cases, default, around, out)
+    }
+
+    /// Where nothing was optimised, a `switch` puts its value in a place of its own first.
+    fn held_switches(&mut self) {
+        for b in 0..self.b.len() {
+            let Some(Stmt::Store(t, a, e, _)) = self.b[b].body.last() else { continue };
+            let Expr::Local(v, 0) = a else { continue };
+            let (v, held, value) = (*v, Expr::At(*t, Box::new(a.clone())), e.clone());
+            let Some(c) = matches!(self.b[b].out, Out::If(..)).then(|| cases::find(&self.b, b, &held)).flatten() else { continue };
+            let all = cases::seen(self.b.iter(), v);
+            let own = cases::seen(c.tests.iter().map(|k| &self.b[*k]), v);
+            let stores = self.b[b].body.iter().flat_map(Stmt::exprs).filter(|x| *x == a).count();
+            if all != own || stores != 1 || c.to.is_empty() {
+                continue;
+            }
+            self.b[b].body.pop();
+            self.make_switch(b, value, c);
+        }
+    }
+
+    fn make_switch(&mut self, b: usize, value: Expr, c: cases::Cases) {
+        for t in &c.tests[1..] {
+            self.done.insert(*t);
+            self.b[*t].out = Out::Stop;
+            self.b[*t].preds.clear();
+        }
+        for t in c.to.keys().chain([&c.other]) {
+            self.b[*t].preds.retain(|p| !c.tests.contains(p));
+            self.b[*t].preds.push(b);
+        }
+        self.b[b].out = Out::Pick(value, c.to.iter().flat_map(|(t, l)| l.iter().map(|n| (*n, *t))).collect(), c.other);
     }
 
     /// Where a `switch`'s cases go on together, when some of them `return` and so nothing comes
@@ -738,6 +890,23 @@ impl Shaper<'_> {
         }
         out.push(Stmt::Switch(value, list));
         join
+    }
+}
+
+/// Whether statements can stand between a `for`'s parentheses.
+fn plain(b: &[Stmt]) -> bool {
+    b.iter().all(|s| matches!(s, Stmt::Set(..) | Stmt::Store(..) | Stmt::Do(_)))
+}
+
+/// Where an expression reads a place, if it's the first thing it does.
+fn first_read<'e>(e: &'e mut Expr, to: &Expr) -> Option<&'e mut Expr> {
+    if e == to {
+        return Some(e);
+    }
+    match e {
+        Expr::Bin(_, a, _) | Expr::Un(_, a) | Expr::Cast(_, a) | Expr::At(_, a) => first_read(a, to),
+        Expr::Assign(_, x) => first_read(x, to),
+        _ => None,
     }
 }
 

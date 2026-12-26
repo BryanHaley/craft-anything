@@ -103,7 +103,7 @@ impl Code {
         let mut loose = BTreeSet::new();
         let (mut fractions, mut moves, mut states) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         while let Some(mut at) = todo.pop() {
-            while at >= f.entry && at < f.end && !lifted.contains_key(&at) {
+            while f.holds(at) && !lifted.contains_key(&at) {
                 let bytes = image.from(at)?;
                 let (mut ops, n) = lifter.lift(bytes.get(..32).unwrap_or(bytes), u64::from(at)).ok()?;
                 if let Some(s) = strings(bytes, long, image.short).filter(|_| x86) {
@@ -193,15 +193,17 @@ impl Code {
                 c.ops.push(Op { addr: u64::from(at), code: OpCode::Copy, out: None, ins: vec![nothing] });
             }
         }
-        // A jump out of the function under a condition is one to a place that only goes on there.
-        let mut away: BTreeMap<u32, usize> = BTreeMap::new();
+        // A conditional jump out of the function goes on elsewhere on one of its ways: that way gets
+        // a place of its own, past all others.
+        let mut leaves: BTreeMap<usize, usize> = BTreeMap::new();
         for k in 0..c.ops.len() {
-            let Some(v) = c.ops[k].ins.first().copied().filter(|v| v.space != Space::Const && c.ops[k].code == OpCode::BranchConditional) else { continue };
-            let to = v.offset as u32;
-            if (to < f.entry || to >= f.end) && !first.contains_key(&to) && !away.contains_key(&to) {
-                away.insert(to, c.ops.len());
-                each.push((c.ops.len(), 0));
-                c.ops.push(Op { addr: c.ops[k].addr + 1, code: OpCode::Branch, out: None, ins: vec![v] });
+            let o = &c.ops[k];
+            if o.code == OpCode::BranchConditional
+                && let Some(v) = o.ins.first().copied().filter(|v| v.space != Space::Const && !first.contains_key(&(v.offset as u32)))
+            {
+                let away = Op { addr: o.addr, code: OpCode::Branch, out: None, ins: vec![v] };
+                leaves.insert(k, c.ops.len());
+                c.ops.push(away);
             }
         }
         // The end of the instruction an operation is in, as a place in the list and an address.
@@ -228,7 +230,7 @@ impl Code {
         for (k, o) in c.ops.iter().enumerate() {
             let go = match o.code {
                 OpCode::Branch => to(k).map_or_else(|a| Go::Out(Some(a)), Go::To),
-                OpCode::BranchConditional => match (to(k).or_else(|a| away.get(&a).copied().ok_or(a)), next(k)) {
+                OpCode::BranchConditional => match (leaves.get(&k).map_or_else(|| to(k), |a| Ok(*a)), next(k)) {
                     (Ok(a), Some(b)) => Go::If(a, b),
                     _ => Go::Stop,
                 },

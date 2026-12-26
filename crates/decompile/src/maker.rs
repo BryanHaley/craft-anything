@@ -1,7 +1,7 @@
 //! Running a compiler from a description of it: one JSON file for each version says what to start
 //! and how its arguments go, so a new compiler needs no code here.
 
-use crate::language::{Habits, Language, Late, Own, PLAIN, Places};
+use crate::language::{Habits, Language, Late, Own, PLAIN, Places, TO_SIX, TO_TEN, VISUAL};
 use craft_anything_platform::process::Process;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -85,11 +85,27 @@ impl Maker {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Which Visual C++ it is, by the number before the point.
+    pub fn visual(&self) -> Option<u32> {
+        let rest = self.id.strip_prefix("msvc")?.trim_start_matches('-');
+        rest.split('.').next()?.parse().ok()
+    }
+
+    /// The names its compiler keeps in one list ([`crate::language::Habits::names`]).
+    fn names(&self) -> &'static [u16] {
+        match self.visual() {
+            Some(..=6) => TO_SIX,
+            Some(7..=10) => TO_TEN,
+            _ => &[],
+        }
+    }
+
     /// Its calling convention's name, when not its processor's usual one.
     pub fn convention(&self) -> Option<&str> {
         self.abi.as_deref().or(match (self.family.as_str(), self.processor.as_str()) {
             ("gcc" | "egcs" | "mingw-gcc", "x86") => Some("x86-gcc"),
             ("clang" | "mingw-clang", "x86") => Some("x86-clang"),
+            ("msvc", "x86") => Some("x86-visual"),
             _ => None,
         })
     }
@@ -148,6 +164,10 @@ impl Maker {
             places,
             scales: gcc && !is("clang") && places == Places::Up && !has("-O0"),
             plain: !flags.iter().any(|f| optimises(f)),
+            names: self.names(),
+            twice: self.convention() == Some("x86-visual"),
+            takes: self.convention() == Some("x86-visual"),
+            apart: if visual && self.visual() >= Some(7) { VISUAL.habits.apart } else { "" },
             tails: gcc && !has("-O0"),
             reverses: gcc && level != "0" && (clang || level != "1" && (processor.starts_with("mips") || !since([4, 0]))),
             // Seen by compiling an early `return` against a wrapped body.
@@ -210,6 +230,9 @@ impl Maker {
         let aligns = !never.1.is_empty() && matches!(processor, "arm" | "thumb");
         // Not every one has it: those only say so.
         let ours = if never.1.is_empty() { "" } else { " __attribute__((visibility(\"hidden\")))" };
+        if self.convention() == Some("x86-visual") {
+            return Language { plus: false, never, habits: self.habits(processor, flags), ..VISUAL };
+        }
         let plain = Language {
             size,
             never,

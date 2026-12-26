@@ -80,6 +80,9 @@ pub fn read(b: &[u8]) -> Result<Laid, String> {
     let texts = symbols + 18 * count;
     let text = |at: usize, most: usize| -> String { b.get(at..).unwrap_or(&[]).iter().take(most).take_while(|c| **c != 0).map(|c| *c as char).collect() };
     let mut pieces: BTreeMap<usize, Piece> = BTreeMap::new();
+    // Names of places in a piece, which GCC has one of for all code: the piece, the place, whether
+    // it's the file's own.
+    let mut inside: BTreeMap<usize, (usize, u32, String, bool)> = BTreeMap::new();
     let mut k = 0;
     while k < count {
         let s = symbols + 18 * k;
@@ -88,8 +91,9 @@ pub fn read(b: &[u8]) -> Result<Laid, String> {
             let a = s + 18 * more;
             let kind = get(a + 10, 1)?;
             let name = if get(s, 4)? == 0 { text(texts + get(s + 4, 4)? as usize, 4096) } else { text(s, 8) };
-            // A name inside a piece is only another name for a place in it.
-            if kind & 7 != 2 {
+            if kind & 7 == 2 {
+                inside.insert(k, (get(a, 4)? as usize, get(s + 8, 4)?, name, class == 107));
+            } else {
                 pieces.insert(
                     k,
                     Piece {
@@ -138,7 +142,14 @@ pub fn read(b: &[u8]) -> Result<Laid, String> {
         l.image.sections.push(Section { name: p.name.clone(), va: at, size: p.size, offset, raw: data.len() as u32, code, writable: rank(p) >= 2 });
         l.image.data.extend(data);
         placed.insert(*k, at);
-        if code {
+        let named: Vec<_> = inside.values().filter(|n| n.0 == *k && n.1 >= p.at).collect();
+        if code && !named.is_empty() {
+            for (_, place, name, local) in named.iter().copied() {
+                let next = named.iter().map(|n| n.1).filter(|n| n > place).min().unwrap_or(p.at + p.size);
+                let own = data.get((place - p.at) as usize..(next - p.at) as usize).unwrap_or(&[]);
+                l.functions.push(Named { at: at + (place - p.at), size: end_of(own), name: plain(name).into(), local: *local, shared: false });
+            }
+        } else if code {
             l.functions.push(Named { at, size: end_of(data), name: plain(&p.name).into(), local: p.local, shared: false });
         } else {
             l.data.insert(at, p.name.clone());
@@ -166,6 +177,10 @@ pub fn read(b: &[u8]) -> Result<Laid, String> {
     // Where a symbol is here, where the file has it, and what it's called.
     let find = |k: usize| -> Option<(u32, u32, String)> {
         let k = described.get(&k).copied().unwrap_or(k);
+        if let Some((home, place, name, _)) = inside.get(&k) {
+            let p = pieces.get(home)?;
+            return Some((placed.get(home)?.wrapping_add(place.wrapping_sub(p.at)), *place, plain(name).into()));
+        }
         let p = pieces.get(&k)?;
         Some((*placed.get(&k)?, if p.outside { 0 } else { p.at }, plain(&p.name).into()))
     };
@@ -202,6 +217,8 @@ pub fn read(b: &[u8]) -> Result<Laid, String> {
         let add = if slot { 0 } else { i64::from(held.wrapping_sub(own) as i32) };
         l.fixes.insert(here, Fix { at: here, form, kind: u32::from(r.kind), name: Some(name), symbol, add, slot });
     }
+    l.functions.sort_by_key(|f| (f.at, f.local));
+    l.functions.dedup_by_key(|f| f.at);
     laid::fill(&mut l, ORDER, table)?;
     Ok(l)
 }
