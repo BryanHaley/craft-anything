@@ -7,10 +7,12 @@
 //! share a slot. A constant is widened with its sign, which keeps every comparison as it was.
 
 mod blocks;
+mod places;
 mod settle;
 mod whole;
 
-pub use blocks::thread;
+pub use blocks::{asked, hops, thread};
+pub use places::{adds, choices, stores};
 pub use settle::{beyond, settle, tidy, upward};
 pub use whole::{gives_two, half, whole};
 
@@ -30,6 +32,36 @@ const CS: u64 = 1;
 const SS: u64 = 2;
 const DS: u64 = 3;
 
+/// SI and DI.
+pub const VARIABLES: [u32; 2] = [0x18, 0x1c];
+/// From here on a home is a register that a variable of a block has.
+pub const BLOCKS: u32 = 0x800;
+/// From here on a home is a place on the stack, by how far down it is.
+pub const PLACES: u32 = 0x1000;
+
+/// The home that's so far from where the stack was on the way in.
+pub fn place(k: i32) -> u32 {
+    PLACES + (0x10_0000 - k).max(0) as u32
+}
+
+/// The home a place is, for a variable.
+pub fn home(l: crate::ssa::Loc) -> Option<u32> {
+    match l {
+        crate::ssa::Loc::Reg(r) => Some(r).filter(|r| VARIABLES.contains(r)),
+        crate::ssa::Loc::Slot(k) => Some(place(k)),
+    }
+}
+
+/// Whether an instruction and the next step SI or DI the same way by one: what's there between them
+/// is on the way to a step of two.
+pub fn halfway(b: Option<&[u8]>) -> bool {
+    matches!(b, Some([a @ (0x46 | 0x47 | 0x4e | 0x4f), b]) if a == b)
+}
+
+/// Whether a home is one a variable of the source has, and not a register things pass through.
+pub fn is_home(r: u32) -> bool {
+    VARIABLES.contains(&r) || r >= BLOCKS
+}
 /// The registers that hold the segment near data is in, which a function leaves alone.
 pub const NEAR: [(u32, u32); 2] = [((NEW + 4 * SS) as u32, 4), ((NEW + 4 * DS) as u32, 4)];
 /// The one that far data is reached through.

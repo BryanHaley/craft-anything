@@ -127,11 +127,14 @@ fn first_test(guard: &Expr, again: &Expr, sets: &[(Var, Expr)], body: &[Stmt]) -
     if entry == asked || shifted(&guard, &entry, body) {
         return Some(if entry == asked { again.clone() } else { guard });
     }
+    // One that asks for less, and is left before anything's done, had two tests: Visual C++ makes other
+    // code of `for (; a;) { if (b) break;`.
+    let left = matches!(again, Expr::Bin(Bin::Lt | Bin::Gt, ..)) && matches!(body.first(), Some(Stmt::If(_, out, _)) if matches!(out[..], [Stmt::Break]));
     for (v, e) in sets.iter().rev() {
         entry = canon(&with(&entry, *v, e));
         asked = canon(&with(&asked, *v, e));
         if entry == asked || entry == guard {
-            return Some(again.clone());
+            return (!left || !matches!(entry, Expr::Bin(Bin::Ne, ..))).then(|| again.clone());
         }
     }
     // Counted up to a number: "not there yet" is "less" when it starts below it.

@@ -34,6 +34,7 @@ pub mod library;
 pub mod linked;
 pub mod maker;
 pub mod mangled;
+pub mod merge;
 pub mod moves;
 pub mod narrow;
 pub mod numbered;

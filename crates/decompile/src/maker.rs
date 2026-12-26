@@ -119,7 +119,17 @@ impl Maker {
             let alone = flags.iter().any(whole);
             let rereads = alone || flags.iter().any(|f| f == "-Z");
             let tails = flags.iter().any(|f| optimises(f));
-            return Habits { leaves: true, last: true, alone, tails, rereads, plain: !flags.iter().any(|f| optimises(f)), ..Habits::NONE };
+            return Habits {
+                leaves: true,
+                last: true,
+                merges: true,
+                tests_last: !self.is_visual(),
+                alone,
+                tails,
+                rereads,
+                plain: !flags.iter().any(|f| optimises(f)),
+                ..Habits::NONE
+            };
         }
         let is = |n: &str| self.id.contains(n);
         let ido = self.family == "ido" || self.id.starts_with("ido");
@@ -181,10 +191,10 @@ impl Maker {
             takes: self.convention() == Some("x86-visual"),
             apart: if visual && self.visual() >= Some(7) { VISUAL.habits.apart } else { "" },
             tails: gcc && !has("-O0"),
-            // Seen in small samples: a value kept in one variable is loaded into that one's register.
             // Seen in small samples of each: 2.96 does it no more. x86 adds three at once, which hides it.
             regroups: gcc && !clang && !version.is_empty() && !since([2, 96]) && processor.starts_with("mips"),
-            merges: gcc && !clang && !has("-O0") && processor.starts_with("mips"),
+            // Seen in small samples: a value kept in one variable is loaded into that one's register.
+            again: gcc && !clang && !has("-O0") && processor.starts_with("mips"),
             reverses: gcc && level != "0" && (clang || level != "1" && (processor.starts_with("mips") || !since([4, 0]))),
             // Seen by compiling an early `return` against a wrapped body.
             late: match level {
@@ -207,6 +217,8 @@ impl Maker {
                 _ => None,
             },
             alone: false,
+            merges: false,
+            tests_last: false,
             next: gcc && !clang && !since([3, 0]),
             bare: (gcc && !clang && modern).then_some(if x86 && self.family.starts_with("mingw") { "_" } else { "" }),
         }

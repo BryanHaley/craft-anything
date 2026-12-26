@@ -119,7 +119,7 @@ impl Any {
         front.plain = language.habits.plain || front.abi.short;
         front.spares = language.habits.spares;
         front.last_store = language.habits.last_store;
-        front.merges = language.habits.merges;
+        front.again = language.habits.again;
         front.numbers = language.habits.numbers;
         front.spelled = language.habits.spelled;
         front.echoes = language.habits.echoes;
@@ -127,6 +127,7 @@ impl Any {
         let mut code = laid.functions.iter().filter_map(|f| laid.image.from(f.at)?.get(..laid.extent(f.at) as usize));
         front.nops = wide && language.habits.plain && code.any(|c| c.ends_with(&[0x90, 0x5d, 0xc3]) || c.ends_with(&[0x90, 0xc9, 0xc3]));
         front.alone = language.habits.alone;
+        front.steady = front.abi.short && language.habits.merges && !language.habits.alone;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_')) && !back.contains(n.0)).map(|n| *n.0).collect();
@@ -218,6 +219,7 @@ impl Any {
         }
         let whole = self.laid.processor.starts_with("mips");
         if self.language.short {
+            crate::short::choices(&mut source, self.front.result.0);
             crate::short::settle(&mut source, self.laid.missing.iter().find(|m| m.1 == "__fac").map(|m| *m.0));
         }
         if habits.plain && whole && !self.front.abi.homes {
@@ -225,7 +227,10 @@ impl Any {
             kept_arguments(&mut source);
         }
         let own = crate::frames::temporaries(&source);
-        crate::frames::scalars(&mut source);
+        // 16-bit code's were settled with its longs and far addresses ([`crate::short::settle`]).
+        if !self.language.short {
+            crate::frames::scalars(&mut source);
+        }
         if habits.plain && !whole && !self.language.short {
             crate::frames::joined(&mut source, &|v| own[v]);
         }
@@ -241,6 +246,9 @@ impl Any {
         // Those that only change what these compilers did themselves; others left loops as they were.
         let arrays = !self.language.short || habits.alone;
         tree::each_body_mut(&mut source.body, &mut |b| own_value(b));
+        if habits.merges {
+            crate::merge::copies(source, self.front.result.0);
+        }
         if habits.tails && whole {
             without_sign(&mut source.body);
         }
@@ -287,7 +295,7 @@ impl Any {
             plain::late(&mut source.body, habits.late == Late::Straight);
         }
         if self.language.short {
-            crate::short::tidy(source, habits.alone);
+            crate::short::tidy(source, habits.alone, self.front.result.0);
             if crate::short::beyond(source) {
                 return Err("more of a word than there is".into());
             }
@@ -1130,6 +1138,10 @@ fn tail(r: &Raised, k: usize, two: bool) -> Option<BTreeSet<Var>> {
         [x, y] => r.blocks[x].preds == r.blocks[y].preds && r.blocks[x].preds.iter().all(|p| matches!(r.blocks[*p].out, Out::If(..))),
         _ => false,
     };
+    // Where both sides come before it, what they made is one value: `a = c ? b : d`.
+    if two && b.preds.len() == 2 && b.preds.iter().all(|p| r.blocks[*p].start < b.start) && halves {
+        return None;
+    }
     let halves = halves && !(two && r.blocks[b.preds[0]].preds.iter().any(|p| matches!(r.blocks[*p].out, Out::Switch(..) | Out::Pick(..))));
     let least = if matches!(first, Stmt::Store(..)) || !halves { 2 } else { 3 };
     if b.preds.len() < least || b.preds.contains(&k) {
@@ -1161,7 +1173,7 @@ fn tail(r: &Raised, k: usize, two: bool) -> Option<BTreeSet<Var>> {
 
 fn reads_memory(e: &Expr) -> bool {
     let mut found = false;
-    e.each(&mut |x| found |= matches!(x, Expr::At(..) | Expr::Call(_) | Expr::Stepped(..)));
+    e.each(&mut |x| found |= matches!(x, Expr::At(..) | Expr::Call(_) | Expr::Stepped(..) | Expr::Step(..) | Expr::Assign(..)));
     found
 }
 

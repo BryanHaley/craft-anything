@@ -93,6 +93,12 @@ pub struct Raised {
     pub leaves: bool,
     /// Its blocks are in the source's order (16-bit code whose loops nobody turned round).
     pub still: bool,
+    /// See [`Habits::tests_last`].
+    pub tests_last: bool,
+    /// Blocks, by address, whose last jump goes to what comes right after it: `c ? f() : (void)0`.
+    pub hops: std::collections::BTreeSet<u32>,
+    /// Blocks, by address, that test a copy of what they choose by, where that shows: a `switch` makes one.
+    pub asked: Option<std::collections::BTreeSet<u32>>,
 }
 
 /// A use of a value, by the user's place and address, that has it change right after.
@@ -113,6 +119,8 @@ struct Raise<'a> {
     /// The registers its compiler chose to pass it arguments in.
     chosen: Vec<u32>,
     objects: Vec<(i32, i32, Var)>,
+    /// Variables that are in one place one after the other: the first, and another.
+    one_home: Vec<(Var, Var)>,
     /// Loads of one or two bytes that are made wider without a sign.
     unsigned: HashSet<Id>,
     /// Parameters that have a place on the stack: the store that puts each there, its slot and the place.
@@ -164,6 +172,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         params: BTreeMap::new(),
         chosen: s.regs.chosen(&proto).collect(),
         objects: Vec::new(),
+        one_home: Vec::new(),
         unsigned: HashSet::new(),
         homes: Vec::new(),
         floats: HashSet::new(),
@@ -190,12 +199,21 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     let early = std::mem::take(&mut r.early);
     let params = r.arguments(&proto);
     let things = r.things(guard);
+    let hops = crate::short::hops(&s, &p.image);
+    let asked = (s.step > 1 && choices.habits.merges && !choices.habits.alone).then(|| crate::short::asked(&s, &p.image));
+    let (anew, kept) = crate::short::stores(&s, &p.image);
     let source = Source {
         entry: s.entry,
         top: s.top,
         places: r.objects.iter().map(|(a, _, v)| (*v, *a)).collect(),
         homes: r.homes(),
         far: std::collections::BTreeSet::new(),
+        anew,
+        adds: crate::short::adds(&s, &p.image),
+        steady: !s.held.is_empty(),
+        one_home: std::mem::take(&mut r.one_home),
+        scoped: std::collections::BTreeSet::new(),
+        kept,
         vars: r.vars,
         gives,
         member: proto.convention == Convention::This,
@@ -226,6 +244,9 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         leaves: choices.habits.leaves,
         outward: s.flags,
         still: s.step > 1 && !choices.habits.alone,
+        tests_last: choices.habits.tests_last,
+        hops,
+        asked,
         short: choices.habits.late != Late::Never,
     }
 }
@@ -636,6 +657,12 @@ impl<'a> Raise<'a> {
                 *seen.entry((v, *r)).or_default() += 1;
             }
         }
+        for (id, r) in &self.s.held {
+            if let Some(v) = self.named.get(self.s.resolve(*id) as usize).copied().flatten() {
+                // A home of its own counts for more than wherever else it goes.
+                *seen.entry((v, *r)).or_default() += if crate::short::is_home(*r) { 1000 } else { 1 };
+            }
+        }
         let mut out: BTreeMap<Var, (u32, u32)> = BTreeMap::new();
         for ((v, r), n) in seen {
             out.entry(v).and_modify(|b| *b = if n > b.1 { (r, n) } else { *b }).or_insert((r, n));
@@ -895,6 +922,7 @@ impl<'a> Raise<'a> {
             Kind::Phi => true,
             Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
             Kind::Load | Kind::Op(_) if self.s.variables.contains(&id) => true,
+            Kind::Gave(_) if self.s.step > 1 && self.s.variables.contains(&id) => true,
             // A number read into a whole register was one in the source.
             Kind::Load if points.len() < 2 && self.widened(id).is_some() => false,
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) if points.len() < 2 && self.widened(self.s.resolve(n.ins[0])) == Some(id) => {
@@ -1376,9 +1404,14 @@ impl<'a> Raise<'a> {
                 let two_params = ma.iter().chain(&mb).filter(|m| self.is_param(**m)).count() > 1;
                 let cross = ma.iter().any(|x| mb.iter().any(|y| self.cross(&lives[x], &lives[y])));
                 // Moved from one register to another, it was put in another variable.
-                let apart = self.s.step > 1 && {
-                    let (x, y) = (self.born(*phi), self.born(*i));
-                    !x.is_empty() && !y.is_empty() && !x.iter().any(|r| y.contains(r))
+                let home = |i: &Id| self.s.held.get(i).copied().filter(|r| crate::short::is_home(*r));
+                let apart = if let (Some(x), Some(y)) = (home(phi), home(i)) {
+                    x != y
+                } else {
+                    self.s.step > 1 && {
+                        let (x, y) = (self.born(*phi), self.born(*i));
+                        !x.is_empty() && !y.is_empty() && !x.iter().any(|r| y.contains(r))
+                    }
                 };
                 if cross || two_params || apart {
                     continue;
@@ -1427,6 +1460,47 @@ impl<'a> Raise<'a> {
                 members.remove(&b);
             }
         }
+        // What one register for variables holds after another is one variable, set again.
+        let mut held: HashMap<Id, u32> = HashMap::new();
+        for (i, r) in &self.s.held {
+            let e = held.entry(self.s.resolve(*i)).or_insert(*r);
+            *e = if crate::short::is_home(*e) { *e } else { *r };
+        }
+        let places: std::collections::BTreeSet<u32> = held.values().copied().filter(|r| crate::short::is_home(*r)).collect();
+        let mut one: Vec<(Id, Id)> = Vec::new();
+        for home in &places {
+            // Where ways meet, it's where that value is afterwards.
+            let there = |m: Id| {
+                let end = self.s.at_end.get(self.s.nodes[m as usize].block as usize)?;
+                let at = |l: &Loc| match l {
+                    Loc::Reg(r) => *r,
+                    Loc::Slot(k) => crate::short::place(*k),
+                };
+                let mut homes = end.iter().filter(|x| self.s.resolve(*x.1) == m).map(|x| at(x.0)).filter(|r| crate::short::is_home(*r));
+                homes.next().filter(|h| homes.all(|x| x == *h))
+            };
+            let within = |m: &Id| match held.get(m) {
+                Some(r) => r == home,
+                None => self.s.nodes[*m as usize].kind == Kind::Phi && there(*m) == Some(*home),
+            };
+            let mut roots: Vec<Id> = members.iter().filter(|m| m.1.iter().all(within)).map(|m| *m.0).collect();
+            roots.sort_by_key(|g| members[g].iter().min().copied());
+            // The first, and what goes with it, as far as they never cross.
+            let mut whole: Option<(Id, Vec<Id>)> = None;
+            for g in roots {
+                let Some((first, all)) = &mut whole else {
+                    whole = Some((g, members[&g].clone()));
+                    continue;
+                };
+                let mine = &members[&g];
+                let same = self.s.nodes[g as usize].size == self.s.nodes[*first as usize].size && self.floats.contains(&g) == self.floats.contains(first);
+                let two_params = all.iter().chain(mine).filter(|m| self.is_param(**m)).count() > 1;
+                if same && !two_params && !all.iter().any(|x| mine.iter().any(|y| self.cross(&lives[x], &lives[y]))) {
+                    all.extend(mine);
+                    one.push((*first, g));
+                }
+            }
+        }
         let mut done: HashMap<Id, Var> = HashMap::new();
         for i in &kept {
             let g = root(&mut group, *i);
@@ -1455,6 +1529,7 @@ impl<'a> Raise<'a> {
             };
             self.named[*i as usize] = Some(v);
         }
+        self.one_home = one.iter().filter_map(|(a, b)| Some((self.named[*a as usize]?, self.named[*b as usize]?))).collect();
         let _ = proto;
     }
 
@@ -1876,7 +1951,10 @@ impl<'a> Raise<'a> {
             OpCode::Piece => {
                 let low = self.node(n.ins[1]).size;
                 let hi = Expr::cast(Ty::Int(n.size, true), a());
-                Expr::bin(Bin::Or, Expr::bin(Bin::Shl, hi, Expr::num(i64::from(8 * low))), self.unsigned(b()))
+                let lower = b();
+                // Worked out as an `int`, whose sign would be in the upper part too.
+                let lower = if self.s.step > 1 && low == 1 && lower.ty(&self.vars).size() > 1 { Expr::cast(Ty::Int(1, false), lower) } else { lower };
+                Expr::bin(Bin::Or, Expr::bin(Bin::Shl, hi, Expr::num(i64::from(8 * low))), self.unsigned(lower))
             }
             // All of a value's sign bits.
             OpCode::Subpiece
@@ -1945,6 +2023,7 @@ impl<'a> Raise<'a> {
                     // `neg` of a condition, from `sbb`.
                     Expr::Un(Un::Neg, Box::new(a()))
                 }
+                IntOp::Multiply if self.plain_product(n) => Expr::bin(Bin::Mul, self.unsigned(a()), self.unsigned(b())),
                 IntOp::Multiply => self.linear(n).unwrap_or_else(|| two(Bin::Mul)),
                 IntOp::Divide(s) => self.sided(n, Bin::Div, s, a(), b()),
                 IntOp::Remainder(s) => self.sided(n, Bin::Rem, s, a(), b()),
@@ -2534,6 +2613,8 @@ impl<'a> Raise<'a> {
                 }
             }
             list.sort_by_key(|l| l.0);
+            let mut ats: Vec<u32> = list.iter().map(|l| l.0).collect();
+            let mut early: HashMap<Var, u32> = HashMap::new();
             let mut body: Vec<Stmt> = list.into_iter().map(|l| l.1).collect();
             join_texts(&mut body);
             // What the blocks after this one expect in their variables.
@@ -2556,6 +2637,10 @@ impl<'a> Raise<'a> {
                         continue;
                     }
                     let e = self.value(*i);
+                    let from = self.node(self.s.resolve(*i));
+                    if self.s.step > 1 && from.block as usize == b {
+                        early.insert(v, from.at);
+                    }
                     if e != Expr::Var(v) {
                         let e = match (&e, self.vars[v].ty) {
                             (Expr::Num(x, Ty::Int(4, _)), Ty::Float(4)) => Expr::Real(f64::from(f32::from_bits(*x as u32)), 4),
@@ -2639,9 +2724,22 @@ impl<'a> Raise<'a> {
                 if busy { edges.entry((b, *t)).or_default().extend(stmts) } else { body.extend(stmts) }
             }
             body.extend(one_at_a_time(both).into_iter().map(|(v, e)| Stmt::Set(v, e)));
+            // A number put in a variable is there from then on.
+            for k in ats.len()..body.len() {
+                let Stmt::Set(v, e) = &body[k] else { continue };
+                let (v, number, Some(at)) = (*v, matches!(e, Expr::Num(..)), early.get(v)) else { continue };
+                let to = ats.iter().position(|a| a > at).unwrap_or(ats.len());
+                if number && to < k && crate::merge::occurs(&body[to..k], v) == 0 {
+                    let s = body.remove(k);
+                    body.insert(to, s);
+                    ats.insert(to, *at);
+                } else if k == ats.len() {
+                    ats.push(ats.last().map_or(*at, |l| *at.max(l)));
+                }
+            }
             let end = match &block.end {
                 End::To(t) => Out::To(*t),
-                End::If { cond, yes, no } => Out::If(self.value(*cond), *yes, *no),
+                End::If { cond, yes, no } => Out::If(self.above_zero(self.value(*cond), *yes, *no), *yes, *no),
                 End::Switch { value, to } => Out::Switch(self.value(*value), to.clone()),
                 End::Return { eax, edx, st0 } => Out::Return(gives.map(|t| match t {
                     Ty::Float(_) => self.value(*st0),
@@ -2662,6 +2760,50 @@ impl<'a> Raise<'a> {
             out.push(Piece { start: block.start, body, out: end, preds: block.preds.clone() });
         }
         (out, edges)
+    }
+
+    /// A byte that was made a word before it was asked whether it's nothing: `!x` does that, and
+    /// `x == 0` doesn't.
+    fn word_of_byte(&self, c: Expr, no: usize) -> Expr {
+        fn small(e: &Expr) -> bool {
+            match e {
+                Expr::Cast(_, x) | Expr::Bin(Bin::And, x, _) => small(x),
+                e => matches!(e, Expr::At(Ty::Int(1, _), _)),
+            }
+        }
+        let jump = self.s.blocks[no].start.wrapping_sub(2);
+        let before = |n: u32| jump.checked_sub(n).and_then(|a| self.p.image.read(a, n as usize));
+        // `or ax, ax`, or `test ax` with a number.
+        let word = before(2) == Some(&[0x0b, 0xc0][..]) || before(3).is_some_and(|b| b[0] == 0xa9);
+        match c {
+            Expr::Bin(o @ (Bin::Eq | Bin::Ne), x, z) if word && matches!(*z, Expr::Num(0, _)) && small(&x) => {
+                let not = Expr::Un(Un::No, x);
+                if o == Bin::Eq { not } else { Expr::Un(Un::No, Box::new(not)) }
+            }
+            c => c,
+        }
+    }
+
+    /// Whether a product of words was made by the instruction for those without a sign.
+    fn plain_product(&self, n: &Node) -> bool {
+        self.s.step > 1 && n.size == 4 && self.p.image.read(n.addr, 2).is_some_and(|b| b[0] == 0xf7 && b[1] >> 3 & 7 == 4)
+    }
+
+    /// A number without a sign that's asked whether it's above zero: the flags say no more than that
+    /// it's not zero, but the jump is another one.
+    fn above_zero(&self, c: Expr, yes: usize, no: usize) -> Expr {
+        let next = self.s.blocks[no].start;
+        let jump = |b: &[u8]| next.wrapping_add(b[1] as i8 as u32) == self.s.blocks[yes].start && matches!(b[0], 0x76 | 0x77);
+        let c = if self.s.step > 1 && self.s.blocks[yes].start != next { self.word_of_byte(c, no) } else { c };
+        if self.s.step == 1 || !next.checked_sub(2).and_then(|a| self.p.image.read(a, 2)).is_some_and(jump) {
+            return c;
+        }
+        match c {
+            Expr::Bin(o @ (Bin::Eq | Bin::Ne), x, z) if matches!(*z, Expr::Num(0, _)) && x.ty(&self.vars).size() == 4 => {
+                Expr::bin(if o == Bin::Eq { Bin::Le } else { Bin::Gt }, self.unsigned(*x), *z)
+            }
+            c => c,
+        }
     }
 
     /// Whether the original read something again after a store, as if that could have changed it:
