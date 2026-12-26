@@ -2957,6 +2957,14 @@ pub fn without_own_copies(text: &str, entry: u64) -> String {
     text.replace(&format!("{}{entry:x}", super::hybrid::OWN_COPY), "")
 }
 
+/// The function's best C (`best`) by the names an answer written as `code` knows it by: its first
+/// session was shown it before its declarations had copies of their own. By those, an answer that
+/// left out `extern char DAT_00501908[]` as shown had matched.h's structure of that name instead,
+/// and one for FDNY's sub_4758f0 didn't compile.
+pub fn as_first_shown(best: &str, code: &str, entry: u64) -> String {
+    if code.contains(&format!("{}{entry:x}", super::hybrid::OWN_COPY)) { best.to_string() } else { without_own_copies(best, entry) }
+}
+
 /// Record `next`'s C in hybrid.json: built from `source` under `symbol`, with `symbols` added.
 /// `false` when the split has no hybrid.json yet (the first build makes it, from its call).
 pub fn register(folder: &Path, next: &Next, source: &Path, symbol: &str, symbols: &BTreeMap<String, u64>) -> Result<bool, ToolError> {
@@ -3890,6 +3898,12 @@ mod tests {
         assert!(own.contains("void sub_43d300_in_sub_43d330(Str_in_sub_43d330 *s);") && own.contains("{ sub_43d300_in_sub_43d330(s);"), "{own}");
         assert!(own.contains("struct Other {") && own.contains("int sub_43d330(") && own.contains("\"Str\"[0]; /* Str */"), "{own}");
         assert_eq!(without_own_copies(&own, 0x43d330), code);
+        // An answer to that which leaves the type out has it as it was shown, not matched.h's.
+        let header = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
+        let bare = "int sub_43d330(Str *s) { return s == 0; }\n";
+        let class = "class Str { char *p; ~Str();";
+        let lent = with_shown(&as_first_shown(&own, bare, 0x43d330), &header, bare);
+        assert!(lent.contains(class), "{lent}");
         let a = parse_answer(&own, &["sub_43d330"]).unwrap();
         splice(d.path(), &n, &a).unwrap();
         let header = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
