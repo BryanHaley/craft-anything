@@ -63,6 +63,7 @@ pub mod structure;
 pub mod style;
 pub mod tree;
 pub mod types;
+pub mod undone;
 pub mod untangle;
 pub mod visual;
 pub mod weave;

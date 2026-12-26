@@ -9,10 +9,7 @@ use std::collections::{HashMap, HashSet};
 const CONVERT: Kind = Kind::Op(OpCode::Float(FloatOp::FloatToFloat));
 
 fn works(k: &Kind) -> bool {
-    matches!(
-        k,
-        Kind::Op(OpCode::Float(FloatOp::Add | FloatOp::Subtract | FloatOp::Multiply | FloatOp::Divide | FloatOp::Negate | FloatOp::AbsoluteValue))
-    )
+    matches!(k, Kind::Op(OpCode::Float(FloatOp::Add | FloatOp::Subtract | FloatOp::Multiply | FloatOp::Divide | FloatOp::Negate | FloatOp::AbsoluteValue)))
 }
 
 struct Singles<'a> {
@@ -60,7 +57,8 @@ impl Singles<'_> {
         match &n.kind {
             _ if self.small.contains_key(&v) => true,
             k if *k == CONVERT => self.s.node(n.ins[0]).size == 4,
-            Kind::Entry(_) => true,
+            // Kept whole, it's one of eight.
+            Kind::Entry(_) => !self.s.nodes.iter().any(|n| n.kind == Kind::Store && n.size == 8 && self.s.resolve(n.ins[1]) == v),
             Kind::Phi => !seen.insert(v) || n.ins.iter().all(|i| self.can(*i, seen)),
             Kind::Const(c) => f64::from(f64::from_bits(*c) as f32).to_bits() == *c,
             _ => false,
@@ -111,10 +109,14 @@ impl Singles<'_> {
     fn compared(&mut self, ids: &[Id]) {
         for i in ids {
             let n = self.s.node(*i).clone();
-            let looks = matches!(n.kind, Kind::Op(OpCode::Float(FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::IsNaN)));
+            let looks =
+                matches!(n.kind, Kind::Op(OpCode::Float(FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::IsNaN)));
             let widened = |s: &Ssa, x: Id| s.node(x).kind == CONVERT && s.node(s.node(x).ins[0]).size == 4;
             // One that isn't only a number says what the other is.
-            let says = |s: &Ssa, x: Id| widened(s, x) && s.constant(s.node(s.node(x).ins[0]).ins.first().copied().unwrap_or(x)).is_none();
+            let says = |s: &Ssa, x: Id| {
+                let own = s.node(x).ins.first().map(|i| s.node(*i));
+                widened(s, x) && own.is_some_and(|n| !matches!(n.kind, Kind::Const(_)) && !(n.kind == Kind::Load && s.constant(n.ins[0]).is_some()))
+            };
             if !looks || !n.ins.iter().any(|x| says(self.s, *x)) || !n.ins.iter().all(|x| widened(self.s, *x) || self.can(*x, &mut HashSet::new())) {
                 continue;
             }

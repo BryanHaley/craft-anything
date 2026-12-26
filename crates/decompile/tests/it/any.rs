@@ -531,3 +531,20 @@ fn code_that_can_be_anywhere_knows_where_it_is() {
     let s = source("powerpc", true, &words(&[0x7c08_02a6, 0x429f_0009, 0x1234, 0x7d28_02a6, 0x7c08_03a6, 0x8069_0000, 0x4e80_0020], true));
     assert!(!s.contains("sub_00401008") && (s.contains("return 0x1234;") || s.contains("return 4660;")), "{s}");
 }
+
+/// Arithmetic that rounds to four bytes in registers of eight is arithmetic on numbers of four.
+#[test]
+fn rounded_fractions_are_small_ones() {
+    // fmuls f1,f1,f2; blr
+    let s = source("powerpc", true, &words(&[0xec21_00b2, 0x4e80_0020], true));
+    assert!(s.contains("float a1, float a2") && !s.contains("double"), "{s}");
+}
+
+/// The register that counts down is there for a loop that counts up.
+#[test]
+fn a_counted_loop_counts_up() {
+    // cmpwi r4,0; blelr; li r0,0; mtctr r4; stb r0,0(r3); addi r3,r3,1; bdnz -8; blr
+    let code = [0x2c04_0000, 0x4c81_0020, 0x3800_0000, 0x7c89_03a6, 0x9803_0000, 0x3863_0001, 0x4200_fff8, 0x4e80_0020];
+    let s = source("powerpc", true, &words(&code, true));
+    assert!(s.contains(" + 1;") && !s.contains(" - 1"), "{s}");
+}

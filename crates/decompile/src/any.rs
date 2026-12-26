@@ -223,7 +223,7 @@ impl Any {
         plain::empties(&mut source.body);
         if !habits.twice {
             plain::once(&mut source.body);
-        plain::known_result(&mut source.body);
+            plain::known_result(&mut source.body);
         }
         if habits.strict {
             plain::in_order(&mut source.body);
@@ -249,6 +249,12 @@ impl Any {
         tree::each_body_mut(&mut source.body, &mut |b| b.retain(|s| !matches!(s, Stmt::Do(e) if !reads_memory(e))));
         if habits.counts {
             tree::each_body_mut(&mut source.body, &mut |b| counted(b));
+        }
+        if self.front.abi.flags {
+            crate::undone::conditions(source);
+            if !habits.plain {
+                crate::undone::loops(source, self.laid.processor == "powerpc");
+            }
         }
         picked_at_once(&mut source.body);
         plain::empties(&mut source.body);
@@ -500,7 +506,8 @@ impl Any {
         }
         if self.laid.processor == "powerpc" {
             let side = |file, at| crate::pool::Side { file, at };
-            let same = |x: &Fix, there: u32| self.place(made, x, (at, entry), there, 0, 0).filter(|to| self.laid.fixes.get(&there).is_some_and(|f| f.to() == *to));
+            let same =
+                |x: &Fix, there: u32| self.place(made, x, (at, entry), there, 0, 0).filter(|to| self.laid.fixes.get(&there).is_some_and(|f| f.to() == *to));
             match crate::pool::found(side(made, at), side(&self.laid, entry), &mut code, original, &same) {
                 Some(l) => goes.extend(l.into_iter().map(|(k, to)| (k, Some(to)))),
                 None => known = false,

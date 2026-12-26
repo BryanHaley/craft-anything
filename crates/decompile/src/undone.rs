@@ -1,0 +1,237 @@
+//! What compilers for processors with flags do to conditions and loops, undone in the source.
+
+use crate::tree::{self, Bin, Expr, Loop, Role, Slot, Source, Stmt, Ty, Var};
+
+/// Conditions and what's done by them, as they're written.
+pub fn conditions(s: &mut Source) {
+    let vars = s.vars.clone();
+    let once: Vec<Var> = (0..vars.len()).filter(|v| count(&s.body, *v) == 1).collect();
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        ends_it_first(b);
+        either_way(b);
+        one_condition(b, &vars, &once);
+        same_tails(b);
+    });
+}
+
+/// Loops that count to a number, as such.
+pub fn loops(s: &mut Source, down: bool) {
+    if down {
+        counted_up(s);
+    }
+    to_the_end(s);
+}
+
+fn count(b: &[Stmt], v: Var) -> usize {
+    let mut n = 0;
+    tree::each_expr(b, &mut |e| n += usize::from(matches!(e, Expr::Var(x) | Expr::Local(x, _) | Expr::Stepped(x, _) if *x == v)));
+    n
+}
+
+fn sets(b: &[Stmt], v: Var) -> usize {
+    let mut n = 0;
+    tree::each_stmt(b, &mut |s| n += usize::from(matches!(s, Stmt::Set(x, _) if *x == v)));
+    n
+}
+
+/// `if (c) { f(); return 1; } g(); return 1;` has one `return` in the source.
+fn either_way(b: &mut Vec<Stmt>) {
+    let n = b.len();
+    let Some(k) = b.iter().rposition(|x| matches!(x, Stmt::If(..))) else { return };
+    let (Stmt::If(_, yes, no), Some(Stmt::Return(Some(last @ Expr::Num(..))))) = (&b[k], b.last()) else { return };
+    let straight = |b: &[Stmt]| b.iter().all(|x| matches!(x, Stmt::Do(_) | Stmt::Set(..) | Stmt::Store(..)));
+    let same = matches!(yes.last(), Some(Stmt::Return(Some(e))) if e == last);
+    if !same || !no.is_empty() || yes.len() < 2 || k + 2 >= n || !straight(&yes[..yes.len() - 1]) || !straight(&b[k + 1..n - 1]) {
+        return;
+    }
+    let end = b.pop();
+    let other = b.split_off(k + 1);
+    if let Some(Stmt::If(_, yes, no)) = b.last_mut() {
+        yes.pop();
+        *no = other;
+    }
+    b.extend(end);
+}
+
+/// `c = 1; if (a) c = b; if (c) ...` is `if (!a || b) ...`, and with 0 `if (a && b) ...`.
+fn one_condition(b: &mut Vec<Stmt>, vars: &[Slot], once: &[Var]) {
+    let mut k = 0;
+    while k + 2 < b.len() {
+        let all = match (&b[k], &b[k + 1], &b[k + 2]) {
+            (Stmt::Set(v, Expr::Num(first @ (0 | 1), _)), Stmt::If(a, yes, no), Stmt::If(c, ..)) if no.is_empty() => match (&yes[..], c) {
+                ([Stmt::Set(w, x)], Expr::Var(u)) if w == v && u == v => Some((*v, *first, a, x, false)),
+                ([Stmt::Set(w, x)], Expr::Un(tree::Un::No, u)) if w == v && **u == Expr::Var(*v) => Some((*v, *first, a, x, true)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let found = all.filter(|(v, _, a, x, _)| x.ty(vars) == Ty::Bool && once.contains(v) && !uses(a, *v) && !uses(x, *v)).map(|(_, first, a, x, not)| {
+            let both = if first == 0 { Expr::bin(Bin::Both, a.clone(), x.clone()) } else { Expr::bin(Bin::Either, a.clone().opposite(), x.clone()) };
+            if not { both.opposite() } else { both }
+        });
+        if let (Some(c), Stmt::If(old, ..)) = (found, &mut b[k + 2]) {
+            *old = c;
+            b.drain(k..k + 2);
+        }
+        k += 1;
+    }
+}
+
+fn uses(e: &Expr, v: Var) -> bool {
+    count(&[Stmt::Do(e.clone())], v) > 0
+}
+
+/// The end of a loop's body as what's done, and what it goes round again for.
+fn round(b: &[Stmt]) -> Option<(&[Stmt], Expr)> {
+    let [first @ .., Stmt::If(c, yes, no), last] = b else { return None };
+    match (&yes[..], last) {
+        ([Stmt::Break], Stmt::Continue) if no.is_empty() => Some((first, c.clone().opposite())),
+        ([Stmt::Continue], Stmt::Break) if no.is_empty() => Some((first, c.clone())),
+        _ => None,
+    }
+}
+
+/// `for (;;) { if (a) { if (b) return x; next; } next; }` where both go on the same way is
+/// `do { if (a && b) return x; next; } while (c);`.
+fn same_tails(b: &mut Vec<Stmt>) {
+    for x in b {
+        let Stmt::Loop(Loop::Forever, _, body) = x else { continue };
+        let Some(k) = body.iter().position(|x| matches!(x, Stmt::If(_, yes, _) if yes.len() > 2)) else { continue };
+        let Stmt::If(a, yes, no) = &body[k] else { continue };
+        let Stmt::If(c, out, none) = &yes[0] else { continue };
+        let (Some(one), Some(two)) = (round(&yes[1..]), round(&body[k + 1..])) else { continue };
+        let leaves = matches!(out.last(), Some(Stmt::Return(_)));
+        // Nothing before goes round by itself.
+        let mut others = false;
+        tree::each_stmt(&body[..k], &mut |x| others |= matches!(x, Stmt::Break | Stmt::Continue));
+        if one != two || !no.is_empty() || !none.is_empty() || !leaves || others {
+            continue;
+        }
+        let mut new = body[..k].to_vec();
+        new.push(Stmt::If(Expr::bin(Bin::Both, a.clone(), c.clone()), out.clone(), Vec::new()));
+        new.extend(two.0.iter().cloned());
+        *x = Stmt::Loop(Loop::Do, two.1, new);
+    }
+}
+
+/// Where a body knows that there's more than none of something: from which statement on, and of what.
+fn known_some(b: &mut Vec<Stmt>, f: &mut dyn FnMut(&mut Vec<Stmt>, Var)) {
+    let more = |c: &Expr, not: bool| -> Option<Var> {
+        let Expr::Bin(o, l, r) = c else { return None };
+        let (zero, n) = match (o, not) {
+            (Bin::Lt, false) | (Bin::Ge, true) => (l, r),
+            (Bin::Gt, false) | (Bin::Le, true) => (r, l),
+            _ => return None,
+        };
+        if let (Expr::Num(0, _), Expr::Var(v)) = (&**zero, &**n) { Some(*v) } else { None }
+    };
+    for x in b.iter_mut() {
+        if let Stmt::If(c, yes, _) = x
+            && let Some(v) = more(c, false)
+        {
+            f(yes, v);
+        }
+    }
+    let gone = |x: &Stmt| match x {
+        Stmt::If(c, yes, no) if no.is_empty() && matches!(yes.last(), Some(Stmt::Return(_))) => more(c, true),
+        _ => None,
+    };
+    if let Some((k, v)) = b.iter().enumerate().find_map(|(k, x)| Some((k, gone(x)?))) {
+        let mut rest = b.split_off(k + 1);
+        f(&mut rest, v);
+        b.extend(rest);
+    }
+}
+
+fn bare(e: &Expr) -> Expr {
+    if let Expr::Cast(_, x) = e { (**x).clone() } else { e.clone() }
+}
+
+fn steps(b: &[Stmt], v: Var) -> Option<i64> {
+    match b.last()? {
+        Stmt::Set(w, Expr::Bin(o @ (Bin::Add | Bin::Sub), x, by)) if *w == v && bare(x) == Expr::Var(v) => match **by {
+            Expr::Num(c, _) => Some(if *o == Bin::Add { c } else { -c }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Have the loop at `k` count to `n` in a new variable.
+fn count_to(b: &mut Vec<Stmt>, k: usize, n: Var, new: Var) {
+    if let Stmt::Loop(_, c, body) = &mut b[k] {
+        *c = Expr::bin(Bin::Lt, Expr::Var(new), Expr::Var(n));
+        body.push(Stmt::Set(new, Expr::bin(Bin::Add, Expr::Var(new), Expr::num(1))));
+    }
+    b.insert(k, Stmt::Set(new, Expr::num(0)));
+}
+
+/// `p = a; do { ... p = p + 16; } while (p != a + (n << 4));` where `n` is more than none counts to
+/// `n`: compilers have the pointer's last value say when to stop.
+fn to_the_end(s: &mut Source) {
+    let vars = s.vars.clone();
+    let mut new = vars.len();
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        known_some(b, &mut |b, n| {
+            if vars.get(n).is_none_or(|v| v.ty != Ty::Int(4, true)) || sets(b, n) > 0 {
+                return;
+            }
+            let found = b.iter().position(|x| {
+                let Stmt::Loop(Loop::Do, Expr::Bin(Bin::Ne, p, end), body) = x else { return false };
+                let (Expr::Var(p), Expr::Bin(Bin::Add, base, far)) = (bare(p), bare(end)) else { return false };
+                let (Expr::Var(base), Expr::Bin(Bin::Shl, m, by)) = (bare(&base), bare(&far)) else { return false };
+                let Expr::Num(by @ 0..=16, _) = bare(&by) else { return false };
+                let starts = b.iter().take_while(|y| !std::ptr::eq(*y, x)).filter_map(|x| if let Stmt::Set(w, e) = x { (*w == p).then(|| bare(e)) } else { None });
+                bare(&m) == Expr::Var(n)
+                    && steps(body, p) == Some(1 << by)
+                    && starts.last() == Some(Expr::Var(base))
+                    && sets(body, base) == 0
+                    && sets(body, p) == 1
+            });
+            if let Some(k) = found {
+                count_to(b, k, n, new);
+                new += 1;
+            }
+        });
+    });
+    s.vars.resize(new, Slot { role: Role::Local, ty: Ty::Int(4, true) });
+}
+
+/// `if (0 < n) { ... do { ... n = n - 1; } while (n != 0); }`: PowerPC has a register that counts
+/// down, which is used for loops that count up to a number too, and those are what people write.
+fn counted_up(s: &mut Source) {
+    let reads: Vec<usize> = (0..s.vars.len()).map(|v| count(&s.body, v)).collect();
+    let vars = s.vars.clone();
+    let mut new = vars.len();
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        known_some(b, &mut |b, n| {
+            // Looked at where it's tested, where it's counted and nowhere else.
+            if vars.get(n).is_none_or(|v| v.ty.size() != 4 || matches!(v.role, Role::Object(_))) || reads.get(n) != Some(&3) {
+                return;
+            }
+            let down = |x: &Stmt| {
+                matches!(x, Stmt::Loop(Loop::Do, Expr::Bin(Bin::Ne, a, z), body)
+                    if **a == Expr::Var(n) && matches!(**z, Expr::Num(0, _)) && steps(body, n) == Some(-1) && sets(body, n) == 1)
+            };
+            let Some(k) = b.iter().position(down) else { return };
+            if let Stmt::Loop(_, _, body) = &mut b[k] {
+                body.pop();
+            }
+            count_to(b, k, n, new);
+            new += 1;
+        });
+    });
+    s.vars.resize(new, Slot { role: Role::Local, ty: Ty::Int(4, true) });
+}
+
+/// `if (c) return x; stop();` is `if (!c) stop(); return x;`: that `stop` never comes back is
+/// nothing the one who wrote it looked at.
+fn ends_it_first(b: &mut Vec<Stmt>) {
+    let [.., Stmt::If(_, yes, no), Stmt::Do(Expr::Call(last))] = &b[..] else { return };
+    if last.returns || !no.is_empty() || !matches!(yes[..], [Stmt::Return(_)]) {
+        return;
+    }
+    let (Some(stop), Some(Stmt::If(c, yes, _))) = (b.pop(), b.pop()) else { return };
+    b.push(Stmt::If(c.opposite(), vec![stop], Vec::new()));
+    b.extend(yes);
+}

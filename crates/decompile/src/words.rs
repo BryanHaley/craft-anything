@@ -166,8 +166,7 @@ pub fn once(s: &mut Ssa) {
         if s.resolve(id) != id || !matches!(n.kind, Kind::Op(OpCode::Int(_) | OpCode::Subpiece)) {
             continue;
         }
-        let ins: Vec<String> =
-            n.ins.iter().map(|i| s.constant(*i).map_or_else(|| s.resolve(*i).to_string(), |c| format!("#{c}"))).collect();
+        let ins: Vec<String> = n.ins.iter().map(|i| s.constant(*i).map_or_else(|| s.resolve(*i).to_string(), |c| format!("#{c}"))).collect();
         let key = (n.addr, n.size, format!("{} {:?} {ins:?}", n.block, n.kind));
         match seen.get(&key) {
             Some(first) => s.moved[id as usize] = *first,

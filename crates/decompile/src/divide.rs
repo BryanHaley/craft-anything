@@ -15,7 +15,12 @@ pub fn undo(s: &mut Ssa) {
         if d.s.resolve(id) != id || d.s.node(id).size != 4 {
             continue;
         }
-        let found = d.by_product(id).or_else(|| d.by_shift(id)).or_else(|| by_sign(d.s, id)).or_else(|| d.by_carry(id)).map(|(x, by, sign)| (x, by, IntOp::Divide(sign)));
+        let found = d
+            .by_product(id)
+            .or_else(|| d.by_shift(id))
+            .or_else(|| by_sign(d.s, id))
+            .or_else(|| d.by_carry(id))
+            .map(|(x, by, sign)| (x, by, IntOp::Divide(sign)));
         let found = found.or_else(|| remainder(d.s, id).map(|(x, by)| (x, by, IntOp::Remainder(IntSign::Signed))));
         if let Some((x, by, o)) = found {
             let by = d.s.number(by, 4, id);
@@ -130,7 +135,9 @@ impl Divide<'_> {
             }
             let below = |c: Id| matches!(self.op(c), Some((IntOp::LessThan(IntSign::Signed), i, Some(0))) if i[0] == x[0]);
             let lost = |c: Id| match self.op(c) {
-                Some((IntOp::NotEqual, i, Some(0))) => matches!(self.op(i[0]), Some((IntOp::Bitwise(BoolOp::And), j, Some(m))) if j[0] == x[0] && m == (1 << k) - 1),
+                Some((IntOp::NotEqual, i, Some(0))) => {
+                    matches!(self.op(i[0]), Some((IntOp::Bitwise(BoolOp::And), j, Some(m))) if j[0] == x[0] && m == (1 << k) - 1)
+                }
                 _ => false,
             };
             let (a, b) = (self.s.resolve(both.ins[0]), self.s.resolve(both.ins[1]));

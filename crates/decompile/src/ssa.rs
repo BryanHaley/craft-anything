@@ -744,11 +744,11 @@ impl Ssa {
                     return Some(a);
                 }
                 match akind {
-                    // Widening and then going on is one step; so is giving back what was widened.
                     // Widened and rounded again.
-                    Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) if self.flags && self.node(self.nodes[a as usize].ins[0]).size == size => {
+                    Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) if self.flags && asize > size && self.node(self.nodes[a as usize].ins[0]).size == size => {
                         Some(self.resolve(self.nodes[a as usize].ins[0]))
                     }
+                    // Widening and then going on is one step; so is giving back what was widened.
                     Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) => {
                         let x = sub(self, 0)?;
                         (self.nodes[x as usize].size <= asize).then(|| self.derived(op, vec![x], size, id))
@@ -1067,6 +1067,13 @@ impl Ssa {
             }
             OpCode::Int(IntOp::Negate) => match akind {
                 Kind::Op(OpCode::Int(IntOp::Negate)) => sub(self, 0),
+                // A comparison made a number by taking it from another, with what was borrowed.
+                Kind::Op(OpCode::Int(IntOp::Subtract)) if self.flags => {
+                    let n = self.nodes[a as usize].clone();
+                    let k = self.constant(n.ins[0])?;
+                    let less = self.number(k.wrapping_neg() & (u64::MAX >> (64 - 8 * size.min(8))), size, id);
+                    Some(self.derived(OpCode::Int(IntOp::Add), vec![n.ins[1], less], size, id))
+                }
                 _ => None,
             },
             _ => None,

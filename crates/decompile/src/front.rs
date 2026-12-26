@@ -281,7 +281,9 @@ impl Front {
 
     /// Whether a call may change a register.
     fn lost(&self, r: u32) -> bool {
-        !(self.kept.iter().chain(self.small.iter().map(|s| &s.0)).chain(&self.zero).any(|x| inside(x, r)) || inside(&self.sp, r) || self.control.is_some_and(|c| inside(&c, r)))
+        !(self.kept.iter().chain(self.small.iter().map(|s| &s.0)).chain(&self.zero).any(|x| inside(x, r))
+            || inside(&self.sp, r)
+            || self.control.is_some_and(|c| inside(&c, r)))
     }
 
     /// Each register as wide as the widest thing done with it, so that a number of eight bytes in
@@ -643,6 +645,7 @@ impl Front {
                 put: HashMap::new(),
                 tails: BTreeSet::new(),
                 copied: BTreeSet::new(),
+                unread: self.never_read(code),
                 ends: Vec::new(),
             };
             for k in b.weave.order() {
@@ -788,6 +791,12 @@ impl Front {
             };
             s.blocks[k].end = End::Return { eax, edx, st0 };
         }
+    }
+
+    /// Registers for arguments that no instruction of a function looks at.
+    fn never_read(&self, code: &Code) -> BTreeSet<u32> {
+        let read = |r: &Reg| code.ops.iter().flat_map(|o| &o.ins).any(|v| v.space == Space::Register && inside(r, v.offset as u32));
+        self.ints.iter().filter(|r| self.abi.flags && !read(r)).map(|r| r.0).collect()
     }
 
     /// A block that only returns what others put in the result's register is each one's own
@@ -1968,6 +1977,8 @@ struct Build<'a> {
     unsure: Vec<(usize, Id, Vec<usize>, u32)>,
     tails: BTreeSet<usize>,
     copied: BTreeSet<usize>,
+    /// Registers for arguments that no instruction looks at.
+    unread: BTreeSet<u32>,
     ends: Vec<Way>,
 }
 
@@ -2472,7 +2483,8 @@ impl Build<'_> {
             && size <= 8
             && if self.front.abi.flags {
                 // Nor does a number kept among the code change, or one a fraction is read from.
-                self.image.is_fixed(a) && (self.front.abi.pools || self.front.abi.processor == "powerpc" || !self.image.is_code(a)) || self.fraction && self.image.is_constant(a)
+                self.image.is_fixed(a) && (self.front.abi.pools || self.front.abi.processor == "powerpc" || !self.image.is_code(a))
+                    || self.fraction && self.image.is_constant(a)
             } else {
                 size == self.front.abi.word && self.image.section(a).is_some_and(|s| s.name == SLOTS)
             }
@@ -2578,7 +2590,13 @@ impl Build<'_> {
         let n = self.weave.s.node(v);
         let low = match n.kind {
             // Where a register's halves have names, the one that's put there says how wide it is.
-            Kind::Const(c) => if self.front.abi.halves { self.put.get(&a) == Some(&4) } else { c >> 31 == 0 },
+            Kind::Const(c) => {
+                if self.front.abi.halves {
+                    self.put.get(&a) == Some(&4)
+                } else {
+                    c >> 31 == 0
+                }
+            }
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => self.weave.s.node(n.ins[0]).size <= 4,
             // Widened with its sign, as nearly all are.
             _ if self.front.abi.address < w => !self.eight(v, 0),
@@ -2650,6 +2668,37 @@ impl Build<'_> {
     /// left nothing in one before them, or by nothing having looked at one that would be passed on.
     /// Zero stands for one that's passed over so that the next number starts where it must.
     fn only_given(&mut self, list: &[Reg], given: &mut Vec<Option<u32>>, to: Option<Id>, addr: u32) {
+        self.really_given(list, given, to, addr);
+        let Some(to) = to.map(|t| self.weave.s.resolve(t)).filter(|_| list == &self.front.ints[..]) else { return };
+        // A call through a pointer may hand on what came in, where it came in.
+        let held = |b: &mut Self, r: &Reg| {
+            let (a, w) = whole(b.widths, *r);
+            b.widths.contains_key(&a).then(|| b.weave.get(Loc::Reg(a), 0, w, addr))
+        };
+        let known = self.protos.get(&self.weave.s.entry).map_or(0, |p| p.params.iter().filter(|a| !a.float).count());
+        // ARM64 compilers have the pointer in the first register that nothing's in.
+        let first = if self.front.abi.name == "arm64" { list.iter().position(|r| held(self, r) == Some(to)) } else { None };
+        while given.len() < list.len() {
+            let n = given.len();
+            let r = list[n];
+            let came = held(self, &r).is_some_and(|v| matches!(self.weave.s.node(v).kind, Kind::Entry(Loc::Reg(a)) if a == whole(self.widths, r).0));
+            // One that's there and never looked at is there for this.
+            if !came || !(first.is_some_and(|f| n < f) || n < known && self.unread.contains(&r.0)) {
+                break;
+            }
+            given.push(None);
+            // Those after it came for the same.
+            while first.is_none() && given.len() < known.min(list.len()) {
+                given.push(None);
+            }
+            if let Some(l) = given.last_mut() {
+                l.get_or_insert(self.front.abi.word);
+            }
+        }
+    }
+
+    /// Take off what other uses were made of, from the last on.
+    fn really_given(&mut self, list: &[Reg], given: &mut Vec<Option<u32>>, to: Option<Id>, addr: u32) {
         let held: Vec<Option<Id>> = list
             .iter()
             .map(|r| {
@@ -3248,6 +3297,11 @@ impl Build<'_> {
                 }
                 // As far as the last thing wider than a number in it goes.
                 let wide = large.range(k + 1..=k + 16).next().copied().unwrap_or(k + 1);
+                // Room for variables there is so many times eight bytes, and saved registers are above.
+                let eights = k + (end - k) / 8 * 8;
+                if self.front.abi.name.starts_with("powerpc-") && k % 8 == 0 && eights > *k && !self.touched.range(eights..end).any(|_| true) {
+                    end = eights;
+                }
                 end = filled.filter(|f| k < f && *f < end && !self.touched.range(f..&end).any(|_| true)).unwrap_or(end);
                 (*k, end.max(wide).max(runs.get(k).copied().unwrap_or(end)))
             })

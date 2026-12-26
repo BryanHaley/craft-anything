@@ -131,7 +131,10 @@ impl Ssa {
                         let moved = self.derived(op, vec![an.ins[0], b], small, id);
                         Some(self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![moved], size, id))
                     }
-                    Kind::Op(o) if o == and && let Some(m) = self.constant(an.ins[1]) => {
+                    Kind::Op(o)
+                        if o == and
+                            && let Some(m) = self.constant(an.ins[1]) =>
+                    {
                         let moved = self.derived(op, vec![an.ins[0], b], size, id);
                         let m = self.number(m >> c, size, id);
                         Some(self.derived(and, vec![moved, m], size, id))
@@ -233,8 +236,14 @@ impl Ssa {
         // All of its bits are zeros in front of the first one: it's zero.
         if op == OpCode::Int(IntOp::ShiftRight(Unsigned))
             && let Some(by) = self.constant(self.node(id).ins[1])
-            && let x = self.node(self.node(id).ins[0]).clone()
-            && x.kind == Kind::Op(OpCode::LzCount)
+            && let mut x = self.node(self.node(id).ins[0]).clone()
+            && (0..3).any(|_| {
+                let part = matches!(x.kind, Kind::Op(OpCode::Int(IntOp::Extension(Unsigned)) | OpCode::Subpiece));
+                if part && x.ins.get(1).is_none_or(|k| self.constant(*k) == Some(0)) {
+                    x = self.node(x.ins[0]).clone();
+                }
+                x.kind == Kind::Op(OpCode::LzCount)
+            })
             && by < 8
             && 1 << by == 8 * u64::from(self.node(x.ins[0]).size)
         {
@@ -244,7 +253,9 @@ impl Ssa {
         }
         if op == OpCode::Int(IntOp::ShiftRight(Unsigned)) && self.constant(self.node(id).ins[1]) == Some(8 * u64::from(size) - 1) {
             let x = self.resolve(self.node(id).ins[0]);
-            let ins = |s: &Self, v: Id, o: IntOp| (s.node(v).kind == Kind::Op(OpCode::Int(o))).then(|| s.node(v).ins.iter().map(|i| s.resolve(*i)).collect::<Vec<Id>>());
+            let ins = |s: &Self, v: Id, o: IntOp| {
+                (s.node(v).kind == Kind::Op(OpCode::Int(o))).then(|| s.node(v).ins.iter().map(|i| s.resolve(*i)).collect::<Vec<Id>>())
+            };
             let sides = ins(self, x, IntOp::Bitwise(BoolOp::Or))?;
             let less = |s: &Self, v: Id, of: Id| {
                 let zero = ins(s, v, IntOp::Subtract).is_some_and(|i| s.constant(i[0]) == Some(0) && i[1] == of);

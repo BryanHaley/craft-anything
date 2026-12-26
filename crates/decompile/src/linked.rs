@@ -409,8 +409,7 @@ fn set_at_start(l: &mut Laid, lifter: &Lifter) {
         _ => return,
     };
     let Some(bases) = l.bases.as_mut() else { return };
-    let wanted: Vec<(&'static str, u64)> =
-        names.iter().filter(|n| !bases.contains_key(*n)).filter_map(|n| Some((*n, lifter.register(n)?.offset))).collect();
+    let wanted: Vec<(&'static str, u64)> = names.iter().filter(|n| !bases.contains_key(*n)).filter_map(|n| Some((*n, lifter.register(n)?.offset))).collect();
     if wanted.is_empty() || l.image.entry == 0 {
         return;
     }
