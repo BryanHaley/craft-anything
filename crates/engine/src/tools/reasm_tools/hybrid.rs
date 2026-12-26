@@ -2715,7 +2715,9 @@ fn link_name(name: &str) -> String {
     if name.contains("@@") { name.replace('@', "~") } else { name.to_string() }
 }
 
-/// Renames the symbols of `object` that ld.lld would misread ([`link_name`]), in place.
+/// Renames the symbols of `object` that ld.lld would misread ([`link_name`]), in place. The names go
+/// in a file beside it: on the command line, a header shared by 1,700 functions came to more than
+/// the 32,767 characters Windows starts a program with, and none of its functions linked.
 fn rename_for_link(
     folder: &Path,
     objcopy: &str,
@@ -2731,17 +2733,18 @@ fn rename_for_link(
         if let Ok(n) = sym.name()
             && link_name(n) != n
         {
-            renames.insert(format!("--redefine-sym={n}={}", link_name(n)));
+            renames.insert(format!("{n} {}\n", link_name(n)));
         }
     }
     if renames.is_empty() {
         return Ok(None);
     }
-    let mut argv = vec![objcopy.to_string()];
-    argv.extend(renames);
-    argv.push(object.to_string());
+    let names = format!("{object}.names");
+    write(&folder.join(&names), renames.into_iter().collect::<String>().as_bytes())?;
+    let argv = vec![objcopy.to_string(), format!("--redefine-syms={names}"), object.to_string()];
     let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
-    Ok(Some((argv, ran.failed.map(|_| excerpt(&ran.output)).unwrap_or_default())))
+    // One that couldn't be started has no output: why goes first, or it would look like it worked.
+    Ok(Some((argv, ran.failed.map(|why| format!("{why} {}", excerpt(&ran.output))).unwrap_or_default())))
 }
 
 /// Each C function against its assembly in the moved build: the instructions that match.
@@ -3103,6 +3106,35 @@ mod tests {
         };
         assert!(ask(json!({"index": 0, "rebuild_offset": 0})).is_some_and(|w| w.contains("ido")));
         assert_eq!(ask(Value::Null), None);
+    }
+
+    /// A shared header's names go to objcopy in a file, as they can be more than a command line
+    /// holds, and an objcopy that can't be started is a failure though it printed nothing.
+    #[test]
+    fn many_names_to_rename_stay_off_the_command_line() {
+        use object::write::{Object, Symbol, SymbolSection};
+        let d = tempfile::tempdir().unwrap();
+        let mut o = Object::new(object::BinaryFormat::Elf, object::Architecture::I386, object::Endianness::Little);
+        for i in 0..1000 {
+            o.add_symbol(Symbol {
+                name: format!("?sub_{i:08x}@Class_{i:08x}@@QAEXPAH@Z").into_bytes(),
+                value: 0,
+                size: 0,
+                kind: object::SymbolKind::Text,
+                scope: object::SymbolScope::Dynamic,
+                weak: false,
+                section: SymbolSection::Undefined,
+                flags: object::SymbolFlags::None,
+            });
+        }
+        std::fs::write(d.path().join("a.o"), o.write().unwrap()).unwrap();
+        let cancel: craft_anything_platform::process::Cancel = std::sync::Arc::new(|| false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (argv, failed) = rename_for_link(d.path(), "no-such-objcopy", "a.o", deadline, &cancel).unwrap().unwrap();
+        assert!(argv.iter().map(String::len).sum::<usize>() < 1000, "{argv:?}");
+        assert!(!failed.trim().is_empty());
+        let names = std::fs::read_to_string(d.path().join("a.o.names")).unwrap();
+        assert_eq!(names.lines().filter(|l| l.split_once(' ').is_some_and(|(a, b)| link_name(a) == b && !b.contains('@'))).count(), 1000);
     }
 
     /// A call's own decoration of a name symbols give plainly is given the same place; names
