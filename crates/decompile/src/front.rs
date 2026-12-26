@@ -121,6 +121,8 @@ pub struct Built {
     lost: Option<usize>,
     /// It uses something nothing has set.
     unset: bool,
+    /// It jumps to one of several places that weren't found.
+    pub choices: bool,
     /// The code as it was followed.
     pub code: Code,
 }
@@ -621,6 +623,7 @@ impl Front {
                 goes: false,
                 fraction: false,
                 says: None,
+                choices: false,
                 jumps: Vec::new(),
                 put: HashMap::new(),
                 tails: BTreeSet::new(),
@@ -671,6 +674,7 @@ impl Front {
                     jumps: b.jumps,
                     odd_ends: Vec::new(),
                     unset: false,
+                    choices: b.choices,
                     lost: b.weave.clash.iter().copied().find(|m| crate::untangle::matters(code, *m, self.sp.0)).or(b.lost),
                     code: Code::default(),
                 });
@@ -1892,6 +1896,7 @@ struct Build<'a> {
     /// variables' where all of them are in memory.
     moves: &'a BTreeSet<u32>,
     placed: BTreeSet<i32>,
+    choices: bool,
     jumps: Vec<(u32, Id, usize)>,
     /// Words that only hold how a comparison of fractions came out, and what puts it there.
     states: BTreeSet<i32>,
@@ -2018,6 +2023,7 @@ impl Build<'_> {
                     let held = matches!(self.weave.s.node(sp).kind, Kind::Stack(k) if k != self.front.base());
                     if held || picks(&self.weave.s, to, self.image) {
                         self.odd.get_or_insert("a jump to one of several places that weren't found".into());
+                        self.choices = true;
                     }
                     self.ends.push(Way { at: addr, to, stack: to, kept: Vec::new() });
                     self.goes_on(Target::Pointer, Some(to), addr)

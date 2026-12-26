@@ -32,7 +32,7 @@ pub struct Any {
 }
 
 /// The C library's functions that never come back, without the underscores before them.
-const NEVER: &[&str] =
+pub(crate) const NEVER: &[&str] =
     &["exit", "Exit", "abort", "assert_fail", "assert_rtn", "assert", "longjmp", "siglongjmp", "stack_chk_fail", "cxa_throw", "cxa_rethrow", "Unwind_Resume"];
 
 /// A function's source, or why there is none.
@@ -56,7 +56,8 @@ pub struct Near {
 
 /// The processor a file's code is for, down to which of ARM's two kinds of code it is.
 pub fn mode(l: &Laid) -> &'static str {
-    if l.processor == "arm" && l.functions.iter().any(|f| l.is_thumb(f.at)) { "thumb" } else { l.processor }
+    let thumb = l.functions.iter().any(|f| l.is_thumb(f.at)) || l.functions.is_empty() && l.thumb.values().any(|t| *t);
+    if l.processor == "arm" && thumb { "thumb" } else { l.processor }
 }
 
 /// SLEIGH set up for a processor.
@@ -524,10 +525,7 @@ impl Any {
         // One with no name is known by what's there.
         let to = match self.laid.fixes.get(&here) {
             Some(f) => f.to(),
-            None => match x.form.read(Order { big: self.laid.image.big }, self.laid.image.from(here)?, 0, here, self.laid.gp)? {
-                crate::field::Part::Whole(a) => a,
-                _ => return None,
-            },
+            None => self.said(made, x, (at, entry))?,
         };
         // The function's own code is where it is in the function, as a table of its places is.
         let own = |a: u32| (at..at + made.extent(at)).contains(&a);
@@ -549,6 +547,25 @@ impl Any {
             return self.same_table(made, x.to(), to).then_some(to);
         }
         self.alike(made, x.to().wrapping_add(skip), to.wrapping_add(over)).then_some(to)
+    }
+
+    /// The address the original's code has where the made code has something's, put together from
+    /// all the places that have a part of it.
+    fn said(&self, made: &Laid, x: &Fix, (at, entry): (u32, u32)) -> Option<u32> {
+        let order = Order { big: self.laid.image.big };
+        let read = |y: &Fix| {
+            let here = y.at - at + entry;
+            y.form.read(order, self.laid.image.from(here)?, 0, here, self.laid.gp)
+        };
+        let own = read(x)?;
+        if let crate::field::Part::Whole(a) = own {
+            return Some(a);
+        }
+        // The other halves of the same thing, the nearest first.
+        let mut others: Vec<&Fix> = made.fixes.range(at..at + made.extent(at)).map(|f| f.1).filter(|y| y.symbol == x.symbol && y.add == x.add).collect();
+        others.sort_by_key(|y| y.at.abs_diff(x.at));
+        let parts: Vec<_> = others.into_iter().filter_map(read).collect();
+        parts.iter().find_map(|p| crate::field::together(&[*p, own]))
     }
 
     /// Whether two tables of virtual functions have the same ones, as far as names say.

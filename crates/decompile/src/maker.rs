@@ -324,6 +324,30 @@ impl Maker {
         out
     }
 
+    /// Put objects in a static library, with the toolchain's own tool: Visual C++'s `LIB`, which its
+    /// linker holds since version 7, or `ar`.
+    pub fn archive(&self, objects: &[Vec<u8>], work: &Path) -> Result<Vec<u8>, String> {
+        let first = self.link.as_ref().and_then(|l| l.first()).map(|a| self.fill(a, "")).ok_or("its description has no linker")?;
+        let (folder, _) = first.rsplit_once('/').unwrap_or(("", &first));
+        let dir = work.join(format!("a{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let names: Vec<String> = (0..objects.len()).map(|k| format!("u{k}.o")).collect();
+        for (n, o) in names.iter().zip(objects) {
+            std::fs::write(dir.join(n), o).map_err(|e| e.to_string())?;
+        }
+        let mut args: Vec<String> = if self.is_visual() {
+            vec![format!("{folder}/lib.exe"), "/nologo".into(), "/out:uout.o".into()]
+        } else {
+            vec![if self.is_linux() { "ar".into() } else { format!("{folder}/ar.exe") }, "rcs".into(), "uout.o".into()]
+        };
+        args.extend(names);
+        let commands = [vec![args]];
+        let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
+        let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
     /// Link objects into a program, or a shared library: what the linker said, when it made none.
     pub fn link(&self, objects: &[Vec<u8>], shared: bool, flags: &[String], more: &[String], work: &Path) -> Result<Vec<u8>, String> {
         let Some(line) = &self.link else { return Err("its description has no linker".into()) };

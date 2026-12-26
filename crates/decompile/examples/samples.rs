@@ -205,21 +205,35 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
 }
 
 /// Link a sample, and read what came out with its own names only for saying which function is which.
-fn together(maker: &Maker, object: &Vec<u8>, shared: bool, flags: &[String], out: &Path) -> Result<Vec<Laid>, String> {
+/// `how` is `shared`, `static` or `program`.
+fn together(maker: &Maker, object: &Vec<u8>, how: &str, flags: &[String], out: &Path) -> Result<Vec<Laid>, String> {
+    if how == "static" {
+        return laid::read(&maker.archive(std::slice::from_ref(object), &out.join("work"))?);
+    }
+    let shared = how == "shared";
     // Windows' files have only the names they offer.
     let offered = |l: &Laid| l.functions.iter().filter(|f| !f.local).map(|f| format!("/EXPORT:{}", f.name.trim_start_matches('_'))).collect::<Vec<_>>();
-    let more: Vec<String> = if maker.id.starts_with("msvc") { laid::read(object)?.iter().flat_map(offered).collect() } else { Vec::new() };
+    let mut more: Vec<String> = if maker.id.starts_with("msvc") { laid::read(object).unwrap_or_default().iter().flat_map(offered).collect() } else { Vec::new() };
+    // The linker's own flags, to see what each does.
+    more.extend(std::env::var("SAMPLES_LINK_WITH").unwrap_or_default().split_whitespace().map(str::to_string));
     let bytes = maker.link(std::slice::from_ref(object), shared, flags, &more, &out.join("work"))?;
     let named = linked::read(&bytes, true)?;
-    let l = lifter(mode(&named.laid)).ok_or("no processor definition")?;
+    let bare = linked::read(&bytes, false)?;
+    let l = lifter(mode(&bare.laid)).ok_or("no processor definition")?;
     let names: std::collections::BTreeMap<u32, String> = named.laid.functions.iter().map(|f| (f.at, f.name.clone())).collect();
-    let mut found = linked::read(&bytes, false)?.functions(&l);
-    let own: Vec<&laid::Named> = laid::read(object)?
-        .iter()
-        .flat_map(|l| l.functions.clone())
-        .map(|f| f.name)
-        .filter_map(|n| named.laid.functions.iter().find(|f| f.name == n || format!("_{}", f.name) == n))
-        .collect();
+    let mut found = bare.functions(&l);
+    // An object for optimisation at link time has no code: its functions are those the runtime
+    // hasn't, which a file linked without it tells.
+    let whole = laid::read(object).ok().filter(|l| l.iter().any(|l| !l.functions.is_empty()));
+    let own: Vec<&laid::Named> = match whole {
+        Some(l) => l
+            .iter()
+            .flat_map(|l| l.functions.clone())
+            .map(|f| f.name)
+            .filter_map(|n| named.laid.functions.iter().find(|f| f.name == n || format!("_{}", f.name) == n))
+            .collect(),
+        None => named.laid.functions.iter().filter(|f| f.size > 0 && !f.name.starts_with('_')).collect(),
+    };
     let right = own.iter().filter(|f| found.functions.iter().any(|g| g.at == f.at)).count();
     let _ = std::fs::write(out.join("found.txt"), format!("{right} of {} functions found, {} in all\n", own.len(), found.functions.len()));
     // Those the linker brought aren't the sample's.
@@ -272,7 +286,9 @@ fn main() {
         }
     };
     let all: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
-    let own: Vec<String> = all.iter().filter(|f| !f.starts_with("-I") && !f.starts_with("/I")).cloned().collect();
+    // What's decompiled is compiled a function at a time: nothing is left for the linker to do.
+    let left = |f: &&String| f.starts_with("-I") || f.starts_with("/I") || f.starts_with("-flto") || *f == "/GL";
+    let own: Vec<String> = all.iter().filter(|f| !left(f)).cloned().collect();
     let out = std::path::absolute(out).unwrap_or_else(|_| PathBuf::from(out));
     let units: Vec<Unit> =
         samples.iter().filter_map(|s| Some(Unit { text: std::fs::read_to_string(s).ok()?, cpp: Path::new(s).extension().is_some_and(|e| e != "c") })).collect();
@@ -296,7 +312,7 @@ fn main() {
                     why: format!("sample doesn't compile: {}", first_line(&e)),
                     again: false,
                 }],
-                Ok(b) => match linked.as_ref().map_or_else(|| laid::read(&b), |how| together(&maker, &b, how == "shared", &own, &folder)) {
+                Ok(b) => match linked.as_ref().map_or_else(|| laid::read(&b), |how| together(&maker, &b, how, &all, &folder)) {
                     Err(e) => vec![Done {
                         entry: 0,
                         name: format!("({stem})"),
