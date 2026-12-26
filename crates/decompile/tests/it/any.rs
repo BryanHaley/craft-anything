@@ -762,6 +762,14 @@ fn an_argument_put_back_is_given() {
     assert!(s.contains("sub_00409000(a1)"), "{s}");
 }
 
+/// A fraction made a whole number and then compared isn't what a comparison of two gave.
+#[test]
+fn a_converted_fraction_is_no_comparison() {
+    // trunc.w.s f0, f12; mfc1 v0, f0; jr ra; slt v0, v0, zero
+    let s = mips(&[0x4600_600d, 0x4402_0000, RETURN, 0x0040_102a]);
+    assert!(s.contains("(int)a1"), "{s}");
+}
+
 /// Copying all of a wide register doesn't make what's in it two arguments.
 #[test]
 fn a_wide_copy_is_one_argument() {

@@ -1173,7 +1173,8 @@ impl Ssa {
             let n = self.node(ins[k]);
             let n = if n.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) { self.node(n.ins[0]) } else { return None };
             match n.kind {
-                Kind::Op(OpCode::Float(f)) if matches!(n.size, 2..=4) => Some((f, n.size == 3, n.ins.iter().map(|i| self.resolve(*i)).collect())),
+                // Not a fraction made a number of four bytes.
+                Kind::Op(OpCode::Float(f @ (FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual))) if matches!(n.size, 2..=4) => Some((f, n.size == 3, n.ins.iter().map(|i| self.resolve(*i)).collect())),
                 _ => None,
             }
         };
