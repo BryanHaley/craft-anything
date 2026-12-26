@@ -836,28 +836,40 @@ fn a_converted_fraction_is_no_comparison() {
     assert!(s.contains("(int)a1"), "{s}");
 }
 
+/// A loop the function starts with has the arguments the first time round.
+#[test]
+fn a_loop_at_the_start_has_the_arguments() {
+    // 1: lea eax, [rdi+rsi*2]; add edi, esi; sub edx, 1; jne 1; ret
+    let s = source("x64", false, &[0x8d, 0x04, 0x77, 0x01, 0xf7, 0x83, 0xea, 0x01, 0x75, 0xf6, 0xc3]);
+    let body = &s[s.find('{').expect("a body")..];
+    assert!(["a1", "a2", "a3"].iter().all(|a| body.contains(a)), "{s}");
+}
+
 /// Copying all of a wide register doesn't make what's in it two arguments.
 #[test]
 fn a_wide_copy_is_one_argument() {
     // addiu sp, -32; sw ra, 28(sp); sw s0, 16(sp); sw s1, 20(sp); daddu s0, a0, zero; jal A; daddu s1, a1, zero;
     // daddu a0, s0, zero; jal B; daddu a1, s1, zero; lw ra; lw s0; lw s1; jr ra; addiu sp, 32
-    let s = calling(&[0x0040_8000, 0x0040_9000], &[
-        0x27bd_ffe0,
-        0xafbf_001c,
-        0xafb0_0010,
-        0xafb1_0014,
-        0x0080_802d,
-        0x0c10_2000,
-        0x00a0_882d,
-        0x0200_202d,
-        0x0c10_2400,
-        0x0220_282d,
-        0x8fbf_001c,
-        0x8fb0_0010,
-        0x8fb1_0014,
-        RETURN,
-        0x27bd_0020,
-    ]);
+    let s = calling(
+        &[0x0040_8000, 0x0040_9000],
+        &[
+            0x27bd_ffe0,
+            0xafbf_001c,
+            0xafb0_0010,
+            0xafb1_0014,
+            0x0080_802d,
+            0x0c10_2000,
+            0x00a0_882d,
+            0x0200_202d,
+            0x0c10_2400,
+            0x0220_282d,
+            0x8fbf_001c,
+            0x8fb0_0010,
+            0x8fb1_0014,
+            RETURN,
+            0x27bd_0020,
+        ],
+    );
     assert!(s.contains("sub_00409000(a1, a2)"), "{s}");
 }
 
