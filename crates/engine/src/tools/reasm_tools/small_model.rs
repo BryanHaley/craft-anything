@@ -576,6 +576,24 @@ pub fn without_given(header: &str, code: &str) -> String {
     out
 }
 
+/// Whether `code` uses `name` as only an array or a pointer can be: cast as it is (`(int *)name`) or
+/// indexed, and nowhere by a member of it or set as a whole.
+fn used_as_array(code: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut array = false;
+    for (at, _) in code.match_indices(name) {
+        let (before, after) = (code[..at].trim_end(), code[at + name.len()..].trim_start());
+        if code[..at].ends_with(part) || code[at + name.len()..].starts_with(part) {
+            continue;
+        }
+        if after.starts_with('.') || (after.starts_with('=') && !after.starts_with("==") && !before.ends_with(')')) {
+            return false;
+        }
+        array |= before.ends_with(')') || after.starts_with('[');
+    }
+    array
+}
+
 /// `code` with what it uses of matched.h as its brief showed it (`shown`) and neither it nor the
 /// file it is put into (`given`) declares that way: a brief shows a function's best C in place, and
 /// says its declarations are too, but an answer is built from the files without that C. FDNY's
@@ -600,7 +618,14 @@ pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
         let word = word(key);
         named.contains(&word) || of_class(key).is_some_and(|n| written.contains(&n)) || address_in_name(&word).is_some_and(|a| at.contains(&a))
     };
-    let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !is_own(&p.0)).collect();
+    // An array of bytes in the decompiler's version is often a structure in matched.h, and the brief
+    // shows both: which of them the answer means, its own use of it says. Lent the array whatever
+    // it wrote, five answers of FDNY's that said `DAT_00501908.m_nLength = 0` didn't compile.
+    let the_others = |(key, text): &(String, String)| {
+        let array = key.starts_with("decl ") && text.contains('[') && !text.contains('(');
+        array && was.iter().any(|(k, t)| k == key && !t.contains('[')) && !used_as_array(code, &word(key))
+    };
+    let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !is_own(&p.0) && !the_others(p)).collect();
     let mut used = vec![false; new.len()];
     let mut look = vec![code.to_string()];
     while let Some(text) = look.pop() {
@@ -3978,6 +4003,11 @@ mod tests {
         let class = "class Str { char *p; ~Str();";
         let lent = with_shown(&as_first_shown(&own, bare, 0x43d330), &header, bare);
         assert!(lent.contains(class), "{lent}");
+        // Data shown as bytes that matched.h has as a structure is whichever the answer uses it as.
+        let (given, shown) = ("struct Data { int n; };\nextern Data DAT_00501908;\n", "extern char DAT_00501908[];\n");
+        let lends = |c: &str| with_shown(shown, given, c).contains("char DAT_00501908[]");
+        assert!(lends("void f(void) { *(int *)DAT_00501908 = 2; g((Data *)DAT_00501908); }"));
+        assert!(!lends("void f(void) { DAT_00501908.n = 2; g((Data *)&DAT_00501908); }") && !lends("void f(void) { g(&DAT_00501908); }"));
         let a = parse_answer(&own, &["sub_43d330"]).unwrap();
         splice(d.path(), &n, &a).unwrap();
         let header = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
