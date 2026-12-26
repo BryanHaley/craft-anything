@@ -123,6 +123,7 @@ impl Any {
             }
             program.never.extend(more);
         }
+        apart(&mut program, &laid, lifter);
         program.changes = changes(&program, lifter);
         let protos = front.protos(&program, &BTreeMap::new(), lifter);
         program.own = protos.iter().filter_map(|(a, p)| Some((*a, front.own_arguments(p)?))).collect();
@@ -673,6 +674,37 @@ fn small(s: &mut Source) {
                 });
             }
             break;
+        }
+    }
+}
+
+/// Make what only one function jumps to, on a condition, a piece of it.
+fn apart(p: &mut Program, laid: &Laid, lifter: &Lifter) {
+    let (mut from, mut called): (BTreeMap<u32, BTreeSet<u32>>, BTreeSet<u32>) = (BTreeMap::new(), BTreeSet::new());
+    let mut maybe = BTreeSet::new();
+    for f in p.functions.values() {
+        let Some(c) = Code::read(&p.image, f, &BTreeMap::new(), &p.never, lifter) else { continue };
+        for o in &c.ops {
+            let Some(to) = o.ins.first().filter(|v| v.space == crate::pcode::Space::Ram).map(|v| v.offset as u32).filter(|a| *a != f.entry) else { continue };
+            match o.code {
+                OpCode::Call => _ = called.insert(to),
+                OpCode::Branch | OpCode::BranchConditional if p.functions.contains_key(&to) => {
+                    from.entry(to).or_default().insert(f.entry);
+                    if o.code == OpCode::BranchConditional {
+                        maybe.insert(to);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let own = |a: u32| laid.functions.iter().any(|f| f.at == a && f.local);
+    for (a, by) in from {
+        let ([f], true) = (&by.iter().copied().collect::<Vec<_>>()[..], maybe.contains(&a) && !called.contains(&a) && own(a)) else { continue };
+        // One that's a piece itself has gone already.
+        if let Some(g) = p.functions.get(f).and(p.functions.get(&a)).map(|g| (g.entry, g.end)) {
+            p.functions.remove(&a);
+            p.functions.entry(*f).and_modify(|f| f.pieces.push(g));
         }
     }
 }

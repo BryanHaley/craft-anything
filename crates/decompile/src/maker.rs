@@ -377,7 +377,8 @@ impl Maker {
             Ok(o) => o.stdout_text() + &o.stderr_text(),
             Err(e) => e.message,
         };
-        let said = |k: usize| std::fs::read(dir.join(format!("u{k}.log"))).map(|b| String::from_utf8_lossy(&b).into_owned()).ok().filter(|t| !t.trim().is_empty());
+        let said =
+            |k: usize| std::fs::read(dir.join(format!("u{k}.log"))).map(|b| String::from_utf8_lossy(&b).into_owned()).ok().filter(|t| !t.trim().is_empty());
         (0..count).map(|k| said(k).unwrap_or_else(|| trouble.clone())).collect()
     }
 

@@ -27,7 +27,7 @@ const ARGUMENTS: i32 = 0x10_0000;
 /// No register is here.
 const NOWHERE: u32 = u32::MAX - 0xff;
 /// The most entries a jump table is read for.
-const MOST: u32 = 1024;
+const MOST: u32 = 4096;
 
 /// A register's place and size.
 type Reg = (u32, u32);
@@ -113,6 +113,8 @@ pub struct Built {
     ends: Vec<Way>,
     /// Jumps written as something else, found and read as what they are.
     pub undone: BTreeSet<u32>,
+    /// Jumps through a table that was found: each one's address, where it goes, and its block.
+    jumps: Vec<(u32, Id, usize)>,
     /// What's wrong for a function with the ways back, as compilers make them.
     pub odd_ends: Vec<(u32, &'static str)>,
     /// The first block with a call where the stack's depth isn't known.
@@ -337,6 +339,9 @@ impl Front {
     fn follow(&self, p: &Program, f: &Function, protos: &BTreeMap<u32, Proto>, lifter: &Lifter, keeps: bool, handed: &BTreeSet<u32>) -> Option<Built> {
         // A jump through a table says where it goes only once its address is worked out.
         let (mut tables, mut undone) = (BTreeMap::new(), BTreeSet::new());
+        // Tables whose bounds are still to be found: what chooses looked like one number while the
+        // code that changes it wasn't read.
+        let mut open: BTreeSet<u32> = BTreeSet::new();
         loop {
             let mut code = Code::read(&p.image, f, &tables, &p.never, lifter)?;
             self.see_through(p, &mut code, lifter);
@@ -359,12 +364,29 @@ impl Front {
                     more |= tables.insert(code.ops[r.end - 1].addr as u32, t).is_none();
                 }
             }
+            for (at, to, b) in out.jumps.clone() {
+                if !open.contains(&at) {
+                    continue;
+                }
+                match entries(&out.ssa, to, b, &p.image, f, !self.abi.odd) {
+                    Some(t) => {
+                        open.remove(&at);
+                        more |= tables.insert(at, t.clone()) != Some(t);
+                    }
+                    None => _ = out.odd.get_or_insert("a choice whose ways weren't all found".into()),
+                }
+            }
             // One to a place that's known is a plain jump, hidden.
             // What a table that never changes holds is known too.
             let known = |v: Id| value_at(&out.ssa, v, Id::MAX, 0, &p.image, 0).map(|a| a as u32 & !self.abi.odd);
             let hidden = out.ends.iter().filter_map(|w| Some((w.at, known(w.to)?))).collect::<Vec<_>>();
-            for (at, to) in hidden.into_iter().filter(|(_, t)| *t >= f.entry && *t < f.end) {
-                if tables.insert(at, vec![to]).is_none() {
+            for (at, to) in hidden.into_iter().filter(|(_, t)| f.holds(*t)) {
+                // One of several places beside each other is the one a loop starts with.
+                let run = out.ends.iter().find(|w| w.at == at).map(|w| beside(&out.ssa, w.to, &p.image, f, !self.abi.odd)).unwrap_or_default();
+                if run.len() > 1 {
+                    more |= tables.insert(at, run).is_none();
+                    open.insert(at);
+                } else if tables.insert(at, vec![to]).is_none() {
                     undone.insert(at);
                     more = true;
                 }
@@ -598,6 +620,7 @@ impl Front {
                 goes: false,
                 fraction: false,
                 says: None,
+                jumps: Vec::new(),
                 put: HashMap::new(),
                 tails: BTreeSet::new(),
                 copied: BTreeSet::new(),
@@ -644,6 +667,7 @@ impl Front {
                     read: self.read_since(code),
                     ends: b.ends,
                     undone: BTreeSet::new(),
+                    jumps: b.jumps,
                     odd_ends: Vec::new(),
                     unset: false,
                     lost: b.weave.clash.iter().copied().find(|m| crate::untangle::matters(code, *m, self.sp.0)).or(b.lost),
@@ -995,7 +1019,7 @@ impl Front {
                     }
                     // Another way out says whether this one's is given back too.
                     Kind::Gave(_)
-                        if !put
+                        if (!put || !self.abi.apart)
                             && matches!(&s.node(n.ins[0]).kind, Kind::Call(c) if matches!(c.target, Target::Direct(t) if protos.get(&t).is_some_and(|p| p.gives == Gives::Nothing))) =>
                     {
                         continue;
@@ -1634,18 +1658,23 @@ pub fn jump_by(image: &Image, at: u32, word: u32, lifter: &Lifter) -> Option<Var
 
 /// What a value is when `index` is `n`, going by the program's own unchanging memory.
 fn value_at(s: &Ssa, id: Id, index: Id, n: u64, image: &Image, depth: u32) -> Option<u64> {
+    value_in(s, id, index, n, image, false, depth)
+}
+
+/// The same; `written` to go by what's in data the program could change, too.
+fn value_in(s: &Ssa, id: Id, index: Id, n: u64, image: &Image, written: bool, depth: u32) -> Option<u64> {
     let id = s.resolve(id);
     if id == index {
         return Some(n);
     }
     let node = s.node(id);
-    let get = |i: &Id| value_at(s, *i, index, n, image, depth + 1);
+    let get = |i: &Id| value_in(s, *i, index, n, image, written, depth + 1);
     match &node.kind {
         _ if depth > 24 => None,
         Kind::Const(c) => Some(*c),
         Kind::Load => {
             let at = get(node.ins.first()?)? as u32;
-            image.section(at).filter(|s| !s.writable)?;
+            image.section(at).filter(|s| !s.writable || written)?;
             if image.short && node.size == 4 {
                 return image.near.get(&at).map(|a| u64::from(*a)).or_else(|| crate::short::word(image, at));
             }
@@ -1671,50 +1700,132 @@ fn moves(s: &Ssa, id: Id, depth: u32) -> bool {
     }
 }
 
+/// What picks a table's entry: a value that's `step` for the second one, and how many there are
+/// when it can't be more.
+struct Chosen {
+    id: Id,
+    step: u32,
+    most: Option<u32>,
+}
+
 /// Where each entry of the table a jump reads goes.
 fn entries(s: &Ssa, to: Id, block: usize, image: &Image, f: &Function, mask: u32) -> Option<Vec<u32>> {
-    let index = chosen_by(s, to)?;
-    let most = guarded(s, index, block, image).or_else(|| bound(s, index)).unwrap_or(MOST);
-    let out: Vec<u32> =
-        (0..u64::from(most)).map_while(|n| value_at(s, to, index, n, image, 0).map(|v| v as u32 & mask).filter(|a| *a >= f.entry && *a < f.end)).collect();
-    (out.len() > 1).then_some(out)
+    let c = chosen_by(s, to)?;
+    let known = c.most.or_else(|| guarded(s, &c, block, image)).or_else(|| if c.step == 1 { bound(s, c.id) } else { None });
+    let most = known.unwrap_or(MOST);
+    // In data that could be changed it takes all of them to be places in this function.
+    for written in [false, true] {
+        let at = |n: u64| value_in(s, to, c.id, n * u64::from(c.step), image, written, 0).map(|v| v as u32 & mask).filter(|a| f.holds(*a));
+        let out: Vec<u32> = (0..u64::from(most)).map_while(at).collect();
+        // More or fewer than there are would be other code.
+        if out.len() > 1 && if known.is_some() { out.len() == most as usize } else { !written && out.len() < MOST as usize } {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// The entries on both sides of the one a jump reads when what chooses it is one number so far.
+fn beside(s: &Ssa, to: Id, image: &Image, f: &Function, mask: u32) -> Vec<u32> {
+    let mut todo = vec![to];
+    let mut loads = Vec::new();
+    while let Some(x) = todo.pop() {
+        let n = s.node(x);
+        match n.kind {
+            Kind::Load => loads.push(s.resolve(x)),
+            Kind::Op(_) if todo.len() < 24 => todo.extend(&n.ins),
+            _ => {}
+        }
+    }
+    let [load] = loads[..] else { return Vec::new() };
+    let (at, size) = (s.resolve(s.node(load).ins[0]), u64::from(s.node(load).size));
+    let Some(here) = value_at(s, at, Id::MAX, 0, image, 0) else { return Vec::new() };
+    let one = |a: u64| value_at(s, to, at, a, image, 0).map(|v| v as u32 & mask).filter(|a| f.holds(*a));
+    let mut before: Vec<u32> = (1..u64::from(MOST)).map_while(|k| one(here.checked_sub(k * size)?)).collect();
+    before.reverse();
+    before.extend((0..u64::from(MOST)).map_while(|k| one(here + k * size)));
+    before
+}
+
+/// Whether an address is read from a table, by something that isn't always the same.
+fn picks(s: &Ssa, to: Id, image: &Image) -> bool {
+    let (mut todo, mut seen) = (vec![to], BTreeSet::new());
+    while let Some(x) = todo.pop() {
+        let x = s.resolve(x);
+        let n = s.node(x);
+        if !seen.insert(x) || seen.len() > 24 {
+            continue;
+        }
+        if n.kind == Kind::Load {
+            let from = s.node(n.ins[0]);
+            let table = |i: &Id| s.constant(*i).is_some_and(|c| image.section(c as u32).is_some_and(|x| x.raw > 0));
+            if from.kind == Kind::Op(OpCode::Int(IntOp::Add)) && from.ins.iter().any(table) && moves(s, n.ins[0], 0) {
+                return true;
+            }
+        } else if matches!(n.kind, Kind::Op(_)) {
+            todo.extend(&n.ins);
+        }
+    }
+    false
 }
 
 /// The value that picks a table's entry, below any table of bytes that says which entry.
-fn chosen_by(s: &Ssa, to: Id) -> Option<Id> {
-    let mut index = scaled(s, to)?;
+fn chosen_by(s: &Ssa, to: Id) -> Option<Chosen> {
+    let mut c = scaled(s, to)?;
     for _ in 0..3 {
-        let n = s.node(bare(s, index));
-        let Some(at) = n.ins.first().copied().filter(|_| n.kind == Kind::Load && n.size <= 4) else { break };
+        let n = s.node(bare(s, c.id));
+        let Some(at) = n.ins.first().copied().filter(|_| n.kind == Kind::Load && n.size <= 4 && c.step == 1) else { break };
         let from = s.node(at);
         let table = matches!(from.kind, Kind::Op(OpCode::Int(IntOp::Add))) && from.ins.iter().any(|i| s.constant(*i).is_some_and(|c| c > 0x1000));
         let Some(inner) = table.then(|| from.ins.iter().copied().find(|i| moves(s, *i, 0))).flatten() else { break };
-        index = scaled(s, inner).unwrap_or(inner);
+        c = scaled(s, inner).unwrap_or(Chosen { id: inner, step: 1, most: None });
     }
-    Some(index)
+    Some(c)
 }
 
-/// Below the load from a table, what is multiplied by an entry's size.
-fn scaled(s: &Ssa, to: Id) -> Option<Id> {
+/// Below the load from a table, what is multiplied by an entry's size; or, when nothing is, what's
+/// added to the table's address.
+fn scaled(s: &Ssa, to: Id) -> Option<Chosen> {
     let mut at = s.resolve(to);
+    let mut read: Option<(Id, u32)> = None;
     for _ in 0..24 {
         let n = s.node(at);
-        let mut moving = n.ins.iter().map(|i| s.resolve(*i)).filter(|i| moves(s, *i, 0));
-        let one = moving.next().filter(|_| moving.next().is_none())?;
-        if matches!(n.kind, Kind::Op(OpCode::Int(IntOp::Multiply | IntOp::ShiftLeft))) {
-            return Some(one);
+        let mut moving: Vec<Id> = n.ins.iter().map(|i| s.resolve(*i)).filter(|i| moves(s, *i, 0)).collect();
+        let twice = moving.len() == 2 && moving[0] == moving[1] && n.kind == Kind::Op(OpCode::Int(IntOp::Add));
+        moving.dedup();
+        let whole = |id: Id| Chosen { id, step: 1, most: None };
+        if let ([one], true) = (&moving[..], twice || matches!(n.kind, Kind::Op(OpCode::Int(IntOp::Multiply | IntOp::ShiftLeft)))) {
+            return Some(whole(*one));
         }
-        if !matches!(n.kind, Kind::Op(_) | Kind::Load) {
-            return None;
+        // Some of its bits, already where they're to be: there can't be more than those say.
+        if let (Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And))), Some((_, size)), [_]) = (&n.kind, read, &moving[..])
+            && let Some(bits) = n.ins.iter().find_map(|i| s.constant(*i))
+            && let Some(most) = (bits / u64::from(size)).checked_add(1).filter(|m| m.is_power_of_two() && bits % u64::from(size) == 0 && *m <= u64::from(MOST))
+        {
+            return Some(Chosen { id: at, step: size, most: Some(most as u32) });
         }
-        at = one;
+        let goes_on = matches!(n.kind, Kind::Op(_) | Kind::Load) && moving.len() == 1;
+        if !goes_on {
+            // It's the last table's place that something was added to.
+            return read.map(|(id, step)| Chosen { id, step, most: None });
+        }
+        if n.kind == Kind::Load {
+            let from = s.node(moving[0]);
+            let added = from.ins.iter().map(|i| s.resolve(*i)).find(|i| moves(s, *i, 0));
+            let table = from.kind == Kind::Op(OpCode::Int(IntOp::Add)) && from.ins.iter().any(|i| s.constant(*i).is_some_and(|c| c > 0x1000));
+            if let (true, Some(x)) = (table, added) {
+                read = Some((x, n.size));
+            }
+        }
+        at = moving[0];
     }
     None
 }
 
 /// How many values an index can have where it's used: how long the conditions on the way there let
 /// it through, counting up.
-fn guarded(s: &Ssa, index: Id, block: usize, image: &Image) -> Option<u32> {
+fn guarded(s: &Ssa, c: &Chosen, block: usize, image: &Image) -> Option<u32> {
+    let index = c.id;
     let mut at = block;
     for _ in 0..6 {
         let [p] = s.blocks[at].preds[..] else { return None };
@@ -1722,7 +1833,7 @@ fn guarded(s: &Ssa, index: Id, block: usize, image: &Image) -> Option<u32> {
             && yes != no
         {
             for x in [s.resolve(index), bare(s, index)] {
-                let through = |n: u32| value_at(s, cond, x, u64::from(n), image, 0).map(|v| (v != 0) == (yes == at));
+                let through = |n: u32| value_at(s, cond, x, u64::from(n) * u64::from(c.step), image, 0).map(|v| (v != 0) == (yes == at));
                 if through(0) == Some(true)
                     && let Some(n) = (1..MOST).find(|n| through(*n) != Some(true))
                 {
@@ -1780,6 +1891,7 @@ struct Build<'a> {
     /// variables' where all of them are in memory.
     moves: &'a BTreeSet<u32>,
     placed: BTreeSet<i32>,
+    jumps: Vec<(u32, Id, usize)>,
     /// Words that only hold how a comparison of fractions came out, and what puts it there.
     states: BTreeSet<i32>,
     stated: &'a BTreeSet<u32>,
@@ -1899,13 +2011,34 @@ impl Build<'_> {
                     });
                     self.gives()
                 } else {
+                    // Going on in a function comes after the stack is given back, and doesn't choose one
+                    // of several by a number.
+                    let sp = self.register(self.front.sp.0, self.front.sp.1, addr);
+                    let held = matches!(self.weave.s.node(sp).kind, Kind::Stack(k) if k != self.front.base());
+                    if held || picks(&self.weave.s, to, self.image) {
+                        self.odd.get_or_insert("a jump to one of several places that weren't found".into());
+                    }
                     self.ends.push(Way { at: addr, to, stack: to, kept: Vec::new() });
                     self.goes_on(Target::Pointer, Some(to), addr)
                 }
             }
             Go::Table(t) => {
                 let to = self.input(&last.ins[0], addr);
-                chosen_by(&self.weave.s, to).map_or(End::Stop, |value| End::Switch { value, to: t.clone() })
+                self.jumps.push((addr, to, b));
+                match chosen_by(&self.weave.s, to) {
+                    Some(Chosen { id, step: 1, .. }) => End::Switch { value: id, to: t.clone() },
+                    // As it was before it was multiplied.
+                    Some(Chosen { id, step, .. }) => {
+                        let size = self.weave.s.node(id).size;
+                        let by = self.weave.put(Kind::Const(u64::from(step.trailing_zeros())), Vec::new(), size, addr);
+                        let value = self.weave.put(Kind::Op(OpCode::Int(IntOp::ShiftRight(IntSign::Unsigned))), vec![id, by], size, addr);
+                        End::Switch { value, to: t.clone() }
+                    }
+                    None => {
+                        self.odd.get_or_insert("a choice of what isn't known".into());
+                        End::Stop
+                    }
+                }
             }
             Go::Stop => End::Stop,
         };
@@ -2050,6 +2183,12 @@ impl Build<'_> {
         // Some processors copy by adding nothing.
         let nothing =
             |v: &Varnode| v.space == Space::Const && v.offset == 0 || self.front.zero.is_some_and(|z| v.space == Space::Register && z.0 == v.offset as u32);
+        // Half of x86's registers have no name for their lowest byte: one kept there is brought here to
+        // be put away as a byte.
+        let for_a_byte = |from: &Varnode| {
+            let byte = |v: &Varnode| v.space == Space::Register && v.size == 1 && inside(&self.front.result, v.offset as u32);
+            self.front.abi.processor == "x86" && from.offset >= 0x10 && ops[k + 1..].iter().any(|o| o.ins.iter().any(byte))
+        };
         // Back to a register through what the instruction does on the way.
         let mine: Vec<&Op> = all[..range.end].iter().rev().skip_while(|o| !std::ptr::eq(*o, last)).skip(1).take_while(|o| o.addr == last.addr).collect();
         let mut o = last;
@@ -2064,7 +2203,7 @@ impl Build<'_> {
             // Loading half a register clears the rest with a copy of what was just loaded.
             match mine.iter().rev().find(|x| x.out == Some(*v)) {
                 Some(before) => o = before,
-                None => return v.space == Space::Register,
+                None => return v.space == Space::Register && !for_a_byte(v),
             }
         }
         false
@@ -2153,7 +2292,7 @@ impl Build<'_> {
             }
             Space::Register => {
                 let (l, k) = self.piece(out.offset as u32, out.size);
-                if let (Loc::Reg(r), true) = (l, self.front.abi.flags) {
+                if let (Loc::Reg(r), true) = (l, self.front.abi.flags || self.front.abi.apart) {
                     let half = self.front.abi.halves && self.image.u32(addr).is_some_and(|w| w >> 31 == 0);
                     self.put.insert(r, if half { out.size.min(4) } else { out.size });
                 }

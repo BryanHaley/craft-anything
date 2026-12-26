@@ -369,3 +369,33 @@ fn a_step_moved_to_the_end_is_after_the_last_look() {
     let (step, look) = (s.find("a1++"), s.find("*a1"));
     assert!(s.contains("*a1++") || s.contains("[-1]") || look < step, "{s}");
 }
+
+/// ESI has no name for its lowest byte: bringing it to EAX to store that gives nothing back.
+#[test]
+fn a_byte_put_away_is_not_given_back() {
+    // push esi; mov esi, [esp+8]; mov eax, esi; mov ecx, [esp+12]; mov [ecx], al; pop esi; ret
+    let away = source("x86", false, &[0x56, 0x8b, 0x74, 0x24, 0x08, 0x89, 0xf0, 0x8b, 0x4c, 0x24, 0x0c, 0x88, 0x01, 0x5e, 0xc3]);
+    assert!(away.contains("void sub_") && !away.contains("return"), "{away}");
+    // The same without the store: then it's for the caller.
+    let back = source("x86", false, &[0x56, 0x8b, 0x74, 0x24, 0x08, 0x89, 0xf0, 0x5e, 0xc3]);
+    assert!(back.contains("return a1;"), "{back}");
+}
+
+/// A jump out of the function on a condition leaves the other way as it was.
+#[test]
+fn a_way_out_on_a_condition_is_one_of_two() {
+    // cmp dword ptr [esp+4], 7; ja out of here; mov eax, [esp+4]; ret
+    let s = source("x86", false, &[0x83, 0x7c, 0x24, 0x04, 0x07, 0x0f, 0x87, 0x00, 0x10, 0x00, 0x00, 0x8b, 0x44, 0x24, 0x04, 0xc3]);
+    assert!(s.contains("if (") && s.contains("return a1;"), "{s}");
+}
+
+/// An argument that's kept while something else is called is still the next call's.
+#[test]
+fn an_argument_put_back_is_given() {
+    // addiu sp, -24; sw ra, 20(sp); sw s0, 16(sp); jal A; move s0, a0; jal B; move a0, s0; lw ra;
+    // lw s0; jr ra; addiu sp, 24
+    let s = mips(&[
+        0x27bd_ffe8, 0xafbf_0014, 0xafb0_0010, 0x0c10_2000, 0x0080_8021, 0x0c10_2400, 0x0200_2021, 0x8fbf_0014, 0x8fb0_0010, RETURN, 0x27bd_0018,
+    ]);
+    assert!(s.contains("sub_00409000(a1)"), "{s}");
+}
