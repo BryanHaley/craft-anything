@@ -1454,6 +1454,7 @@ impl<'a> Printer<'a> {
             Expr::Num(v, t) => wrap(self.l.number(*v, *t), if *v < 0 { 11 } else { 20 }),
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
             Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s, self.l.returns)), 11),
+            Expr::Global(a) if self.l.wide && self.scalars.contains_key(a) => wrap(format!("({word})&DAT_{a:08x}"), 11),
             Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("({word}){}", self.name_of(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
@@ -1554,6 +1555,14 @@ impl<'a> Printer<'a> {
                 }
                 if self.l.short && *o == Bin::Eq && matches!(ta, Ty::Int(4, _)) && matches!(**b, Expr::Num(0, _)) {
                     return wrap(format!("!{}", self.tight(a)), 11);
+                }
+                // A small number declared without a sign is never below zero.
+                if self.l.wide
+                    && matches!(o, Bin::Eq | Bin::Ne)
+                    && let (Ty::Int(n @ (1 | 2), false), Expr::Num(v @ ..0, t)) = (self.shown(a), &**b)
+                {
+                    let v = Expr::Num(v & ((1 << (8 * n)) - 1), *t);
+                    return wrap(format!("{} {} {}", side(a, ta, tb, r), o.text(), self.e(&v, r + 1)), r);
                 }
                 // Half a number of two words is sixteen bits, thirty-two here.
                 if self.l.short && matches!(o, Bin::Shl | Bin::Shr) && ta.size() == 8 && **b == Expr::num(32) {
