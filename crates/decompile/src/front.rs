@@ -201,7 +201,9 @@ fn agreed(sites: &[&Site], shared: bool, outside: bool) -> (Vec<Param>, Vec<Para
         while !float && outside && !alone && least < most && every(least) {
             least += 1;
         }
-        let size = |k: usize| all(k).map(|x| if let Seen::Passed(n) | Seen::Used(n) = x { n } else { 0 }).max().unwrap_or(0);
+        let sizes = |k: usize| all(k).filter_map(|x| if let Seen::Passed(n) | Seen::Used(n) = x { Some(n) } else { None });
+        // Where one call puts less than a number there, that's all there is of it.
+        let size = |k: usize| sizes(k).min().filter(|n| (1..4).contains(n)).or_else(|| sizes(k).max()).unwrap_or(0);
         (0..least).map(|k| Param { slot: k as i32, size: size(k), float }).collect()
     };
     let lists = |of: &dyn Fn(&Site) -> Vec<Seen>| sites.iter().map(|s| of(s)).collect::<Vec<_>>();
@@ -2926,6 +2928,14 @@ impl Build<'_> {
         let v = self.weave.s.resolve(v);
         let n = self.weave.s.node(v);
         let word = self.front.abi.word.min(n.size);
+        // With only its low bytes put there, the rest is what was left in the register.
+        if let (Kind::Op(OpCode::Piece), true) = (&n.kind, self.front.abi.vectors) {
+            let low = self.weave.s.node(n.ins[1]).size;
+            let high = self.weave.s.node(n.ins[0]);
+            if low <= 2 && matches!(high.kind, Kind::Op(OpCode::Subpiece) | Kind::Undef) {
+                return low;
+            }
+        }
         // With registers wider than addresses, only what shows it needs all of one is as wide.
         if self.front.abi.address < self.front.abi.word {
             return if self.eight(v, 0) { word } else { word.min(self.front.abi.address) };

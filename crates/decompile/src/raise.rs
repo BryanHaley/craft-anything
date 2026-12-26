@@ -2309,6 +2309,8 @@ impl<'a> Raise<'a> {
         let mut args: Vec<Expr> = ins
             .map(|i| match self.value(self.passed_small(i).unwrap_or(i)) {
                 e if widened(i) && small(&e) => Expr::Cast(INT, Box::new(e)),
+                // A number put in a register's low bytes only is one of that size.
+                e @ Expr::Num(..) if self.p.wide && self.node(i).size < 4 => Expr::Cast(Ty::Int(self.node(i).size, true), Box::new(e)),
                 e => e,
             })
             .collect();
