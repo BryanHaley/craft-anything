@@ -163,6 +163,8 @@ struct Site {
     stack: Vec<Param>,
     /// How many whole numbers it takes at least.
     least: usize,
+    /// How many it can take, where the caller still needs what's in the next register.
+    most: usize,
     /// How many registers for fractions the call says it uses, to one that takes any number of arguments.
     reals: Option<usize>,
     /// Which argument is a text that says what the others are.
@@ -1330,11 +1332,13 @@ impl Front {
         let mut all: Vec<&Site> = sites.iter().collect();
         if self.abi.spares {
             // What a call shows there is only what was put in registers just before it: most of them
-            // have it right, and the more where as many do.
+            // have it right. Where as many say one as another, it's one whose next register the caller
+            // still needs, or else the more.
             let given = |s: &Site| s.ints.iter().position(|x| *x == Seen::Lost).unwrap_or(s.ints.len());
             let mut count: BTreeMap<usize, usize> = BTreeMap::new();
             all.iter().for_each(|s| *count.entry(given(s)).or_default() += 1);
-            let most = count.iter().max_by_key(|(n, c)| (**c, **n)).map(|(n, _)| *n);
+            let stops = |n: usize| all.iter().any(|s| given(s) == n && s.most == n && n < s.ints.len());
+            let most = count.iter().max_by_key(|(n, c)| (**c, stops(**n), **n)).map(|(n, _)| *n);
             all.retain(|s| Some(given(s)) == most);
         }
         let (mut ints, mut floats) = agreed(&all, self.abi.shared, outside);
@@ -3007,11 +3011,17 @@ impl Build<'_> {
         if self.cleaned(addr).is_some() {
             return vec![Seen::Lost; ints.len()];
         }
-        let end = (1..ints.len()).find(|n| self.kept_past.contains(&(addr, ints[*n].0))).unwrap_or(ints.len());
+        let end = self.unspoilt(addr);
         let put = |r: &Reg| self.just_put.get(&(addr, r.0)).copied();
         // One before the last that something was put in is handed on as it came.
         let last = ints[..end].iter().rposition(|r| put(r).is_some()).map_or(0, |n| n + 1);
         ints.iter().enumerate().map(|(n, r)| if n < last { Seen::Passed(put(r).unwrap_or(self.front.abi.word)) } else { Seen::Lost }).collect()
+    }
+
+    /// How many registers for arguments come before the first that's looked at after a call.
+    fn unspoilt(&self, addr: u32) -> usize {
+        let ints = &self.front.ints;
+        (1..ints.len()).find(|n| self.kept_past.contains(&(addr, ints[*n].0))).unwrap_or(ints.len())
     }
 
     /// How many bytes of arguments a call takes off the stack again itself.
@@ -3112,6 +3122,14 @@ impl Build<'_> {
                 }
                 let place = if float { &mut s.floats[k - ints] } else { &mut s.ints[k] };
                 *place = x;
+            }
+            // One this function takes and doesn't look at, though it looks at a later one, was handed on.
+            for (k, v) in given.iter().enumerate().take(ints.min(own.saturating_sub(1))) {
+                let v = self.weave.s.resolve(*v);
+                let mine = matches!(self.weave.s.node(v).kind, Kind::Entry(_)) && live.get(v as usize) != Some(&true);
+                if self.front.abi.apart && mine && s.ints[k] == Seen::Kept {
+                    s.ints[k] = Seen::Passed(self.front.abi.address);
+                }
             }
             // One that's only a variable's own register comes after those that are arguments.
             for k in (0..ints).rev().skip_while(|k| !matches!(s.ints[*k], Seen::Passed(_))).take_while(|k| s.spent[*k]).collect::<Vec<_>>() {
@@ -3413,7 +3431,20 @@ impl Build<'_> {
             let to = if let Target::Direct(t) = target { Some(t) } else { None };
             let spent = f.ints.iter().map(|r| f.abi.apart && self.spent.contains(&r.0)).collect();
             site = Some((
-                Site { target: to, call: 0, ints, floats, stack, least, reals, format: None, cleaned: self.cleaned(addr).is_some(), spent, open },
+                Site {
+                    target: to,
+                    call: 0,
+                    ints,
+                    floats,
+                    stack,
+                    least,
+                    most: self.unspoilt(addr),
+                    reals,
+                    format: None,
+                    cleaned: self.cleaned(addr).is_some(),
+                    spent,
+                    open,
+                },
                 given,
             ));
         }
