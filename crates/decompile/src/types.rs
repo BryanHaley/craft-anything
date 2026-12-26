@@ -248,7 +248,7 @@ pub struct Layout {
 impl Layout {
     /// What's at an address nothing looks at.
     fn bytes() -> Self {
-        Self { name: String::new(), fields: BTreeMap::from([(0, Field { ty: Ty::Int(1, true), to: None })]), plain: Some(Ty::Int(1, true)) }
+        Self { name: String::new(), fields: BTreeMap::from([(0, Field { ty: Ty::Int(1, true), to: None })]), plain: Some(Ty::Int(1, true)), short: false }
     }
 
     /// How a pointer to it is declared.

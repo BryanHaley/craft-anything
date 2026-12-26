@@ -473,9 +473,9 @@ impl<'a> Printer<'a> {
     }
 
     /// A pointer without what makes it a number.
-    fn bare(&self, e: &Expr) -> String {
+    fn unmade(&self, e: &Expr) -> String {
         match e {
-            Expr::Cast(t, x) if t.size() == self.l.word().size() && !t.is_float() && (x.is_address() || self.points(x).is_some()) => self.bare(x),
+            Expr::Cast(t, x) if t.size() == self.l.word().size() && !t.is_float() && (x.is_address() || self.points(x).is_some()) => self.unmade(x),
             Expr::Var(v) => self.var(*v),
             Expr::Text(s, _) => quoted(s, self.l.returns),
             Expr::Global(a) => format!("DAT_{a:08x}"),
@@ -1433,7 +1433,7 @@ impl<'a> Printer<'a> {
                 if self.l.wide
                     && let Some((a, b, size)) = self.between(d, k) =>
             {
-                format!("((S{size} *){} - (S{size} *){})", self.bare(a), self.bare(b))
+                format!("((S{size} *){} - (S{size} *){})", self.unmade(a), self.unmade(b))
             }
             Expr::Bin(Bin::Add, _, k)
                 if matches!(**k, Expr::Num(..))
@@ -1554,7 +1554,7 @@ impl<'a> Printer<'a> {
                 let a = if let (Expr::Cast(Ty::Far, x), true) = (a, self.l.far) { &**x } else { a };
                 return match (known.pointer(k), a) {
                     (Some(_), Expr::Text(s, _)) => quoted(s, self.l.returns),
-                    (Some(p), a) if self.l.wide && !self.ty(a).is_float() => format!("({p}){}", self.bare(a)),
+                    (Some(p), a) if self.l.wide && !self.ty(a).is_float() => format!("({p}){}", self.unmade(a)),
                     (Some(p), a) => format!("({p}){}", self.tight(a)),
                     (None, a) => self.as_type(a, known.takes(self.l.word().size()).get(k).copied().unwrap_or_else(|| self.arg_type(a))),
                 };

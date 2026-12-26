@@ -1299,7 +1299,16 @@ impl Front {
 
     /// What a function takes, from what it reads itself and what its callers put there for it.
     fn settled(&self, sites: &[Site], read: Vec<Param>, outside: bool) -> Vec<Param> {
-        let all: Vec<&Site> = sites.iter().collect();
+        let mut all: Vec<&Site> = sites.iter().collect();
+        if self.abi.spares {
+            // What a call shows there is only what was put in registers just before it: most of them
+            // have it right, and the more where as many do.
+            let given = |s: &Site| s.ints.iter().position(|x| *x == Seen::Lost).unwrap_or(s.ints.len());
+            let mut count: BTreeMap<usize, usize> = BTreeMap::new();
+            all.iter().for_each(|s| *count.entry(given(s)).or_default() += 1);
+            let most = count.iter().max_by_key(|(n, c)| (**c, **n)).map(|(n, _)| *n);
+            all.retain(|s| Some(given(s)) == most);
+        }
         let (mut ints, mut floats) = agreed(&all, self.abi.shared, outside);
         // Where memory is only reached by way of registers, those of arguments hold much else.
         if !outside && (self.abi.flags || self.abi.apart) {
@@ -2993,7 +3002,7 @@ impl Build<'_> {
                     }
                 }
                 let known = if let Kind::Call(c) = &self.weave.s.node(s.call).kind { c.proto.format } else { None };
-                if self.front.abi.variadic.is_none() && self.front.abi.flags {
+                if self.front.abi.variadic.is_none() && (self.front.abi.flags || self.front.abi.apart) {
                     s.format = known;
                     if let Some((k, n)) = self.formatted(&params, &ins[1..], known) {
                         s.format = Some(k);
