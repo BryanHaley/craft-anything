@@ -699,6 +699,34 @@ pub fn either(body: &mut Vec<Stmt>) {
     }
 }
 
+/// `if (a) { if (b) x; } else x;` is `if (!a || b) x;`: only one test for both has one place to go to.
+pub fn two_ways(body: &mut Vec<Stmt>) {
+    let bare = |b: &[Stmt]| b.iter().filter(|s| !matches!(s, Stmt::Label(_))).cloned().collect::<Vec<_>>();
+    let labels = |b: &[Stmt]| {
+        let mut any = false;
+        each_stmt(b, &mut |s| any |= matches!(s, Stmt::Label(_)));
+        any
+    };
+    each_body_mut(body, &mut |b| {
+        for s in b {
+            let Stmt::If(a, yes, no) = s else { continue };
+            let inner = |x: &[Stmt], other: &[Stmt]| match x {
+                [Stmt::If(c, y, n)] if n.is_empty() && !y.is_empty() && bare(y) == bare(other) => Some((c.clone(), y.clone())),
+                _ => None,
+            };
+            // The one with a place in it that's jumped to is kept.
+            let (first, second, one) = if let Some((c, y)) = inner(yes, no) {
+                (a.clone().opposite(), c, if labels(no) { std::mem::take(no) } else { y })
+            } else if let Some((c, y)) = inner(no, yes) {
+                (a.clone(), c, if labels(yes) { std::mem::take(yes) } else { y })
+            } else {
+                continue;
+            };
+            *s = Stmt::If(Expr::bin(Bin::Either, first, second), one, Vec::new());
+        }
+    });
+}
+
 /// A statement made of two or more values that both ways to it set, each only for it, was at the end
 /// of both: the compiler makes one of endings that are alike.
 pub fn own_endings(body: &mut Vec<Stmt>) {
@@ -744,9 +772,12 @@ pub fn own_endings(body: &mut Vec<Stmt>) {
     });
 }
 
+/// Where two tests for one way out are, and what's set between them.
+type Joined = (usize, usize, Vec<(Var, Expr)>);
+
 /// The second of two tests for one way out, and what's set between them, when each of those can be
 /// worked out where it's used instead.
-fn joined(b: &[Stmt], k: usize, total: &BTreeMap<Var, usize>) -> Option<(usize, usize, Vec<(Var, Expr)>)> {
+fn joined(b: &[Stmt], k: usize, total: &BTreeMap<Var, usize>) -> Option<Joined> {
     let Stmt::If(_, to, no) = &b[k] else { return None };
     let ([Stmt::Goto(l)], []) = (to.as_slice(), no.as_slice()) else { return None };
     let mut sets = Vec::new();
@@ -755,7 +786,11 @@ fn joined(b: &[Stmt], k: usize, total: &BTreeMap<Var, usize>) -> Option<(usize, 
             Stmt::Label(_) => {}
             Stmt::Set(v, e) if plain(e) => sets.push((*v, e.clone())),
             Stmt::If(_, to, no) if no.is_empty() => {
-                let here = matches!(to.as_slice(), [Stmt::Label(m), Stmt::Return(_)] | [Stmt::Goto(m)] if m == l);
+                let here = match to.as_slice() {
+                    [Stmt::Goto(m)] => m == l,
+                    [Stmt::Label(m), between @ .., Stmt::Return(_)] => m == l && between.iter().all(|s| matches!(s, Stmt::Label(_))),
+                    _ => false,
+                };
                 // Something else comes in between.
                 let labels = b[k + 1..j].iter().any(|s| matches!(s, Stmt::Label(_)));
                 return (here && !labels && sets.iter().all(|(v, e)| stays(&b[k + 1..], *v, e, total.get(v)))).then_some((k, j, sets));

@@ -81,6 +81,16 @@ pub struct Habits {
     pub echoes: bool,
     /// Nothing was optimised: each variable stays in memory.
     pub plain: bool,
+    /// Numbers of names its compiler puts in the frame the last declared first, where it goes by
+    /// names; none where it doesn't.
+    pub names: &'static [u16],
+    /// A `switch` takes each case's number off what's left after the one before: tests that don't
+    /// were written as conditions.
+    pub takes: bool,
+    /// Makes other code of two of the same `return`, one in a branch, than of the last alone.
+    pub twice: bool,
+    /// Keeps a `static` function from being put in its callers, where the compiler knows how.
+    pub apart: &'static str,
     pub late: Late,
     /// Takes numbers of different sizes to be at different places.
     pub strict: bool,
@@ -116,6 +126,10 @@ impl Habits {
         scales: false,
         spelled: false,
         plain: false,
+        names: &[],
+        takes: false,
+        twice: false,
+        apart: "",
         late: Late::Never,
         strict: false,
         own: Own::Nothing,
@@ -159,6 +173,22 @@ pub struct Language {
     pub habits: Habits,
 }
 
+/// Visual C++ up to 6 keeps a scope's names in sixteen lists by a sum of their letters, and gives
+/// them places list by list. These are in one list of 4.0's and of the later ones'.
+pub const TO_SIX: &[u16] = &[
+    1778, 1784, 1790, 1838, 1844, 1850, 1878, 1884, 1890, 1904, 1910, 1938, 1944, 1950, 1978, 1984, 1990, 2378, 2384, 2390, 2438, 2444, 2450, 2478, 2484, 2490,
+    2504, 2510, 2538, 2544, 2550, 2578, 2584, 2590, 2604, 2610, 2638, 2644, 2650, 2678, 2684, 2690, 2704, 2710, 2738, 2744, 2750, 2804, 2810, 3038, 3044, 3050,
+    3078, 3084, 3090, 3104, 3110, 3138, 3144, 3150, 3178, 3184, 3190, 3204, 3210, 3238, 3244, 3250, 3278, 3284, 3290, 3304, 3310, 3338, 3344, 3350, 3404, 3410,
+];
+
+/// The same for .NET 2002 to 2010, which sum them another way.
+pub const TO_TEN: &[u16] = &[
+    1, 23, 27, 47, 55, 62, 73, 86, 87, 100, 104, 108, 142, 146, 192, 196, 221, 225, 229, 230, 234, 238, 302, 306, 353, 357, 392, 396, 403, 407, 482, 486, 491,
+    495, 499, 510, 514, 518, 543, 547, 573, 577, 621, 625, 629, 651, 655, 659, 673, 677, 682, 686, 710, 714, 718, 730, 734, 738, 800, 804, 808, 813, 817, 832,
+    836, 843, 847, 872, 876, 881, 885, 889, 933, 937, 1000, 1082, 1093, 1104, 1109, 1112, 1119, 1123, 1135, 1146, 1163, 1165, 1175, 1187, 1190, 1203, 1221,
+    1228, 1234, 1272, 1282, 1305, 1320, 1352, 1393, 1397, 1398, 1406, 1417, 1429, 1441, 1462, 1475, 1498, 1517, 1525, 1541, 1604, 1633, 1657, 1660, 1665,
+];
+
 /// What Visual C++ takes as C++.
 pub const VISUAL: Language = Language {
     plus: true,
@@ -175,7 +205,7 @@ pub const VISUAL: Language = Language {
     short: false,
     far: false,
     returns: false,
-    habits: Habits::NONE,
+    habits: Habits { takes: true, apart: "__declspec(noinline) ", ..Habits::NONE },
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.

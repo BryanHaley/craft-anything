@@ -93,9 +93,13 @@ fn machine(l: &Laid, thumb: bool, convention: &str) -> Option<Machine> {
 }
 
 /// What the hook on each instruction keeps.
+/// A function called, and what it was given: each as it is, and as what's there when it leads to a
+/// constant.
+type Called = (u32, Vec<(u64, u64)>);
+
 #[derive(Default)]
 struct Seen {
-    calls: Vec<(u32, Vec<u64>)>,
+    calls: Vec<Called>,
     steps: u64,
     /// It called something that never comes back.
     over: bool,
@@ -107,9 +111,23 @@ struct Outcome {
     finished: bool,
     /// Where and how it stopped otherwise.
     stopped: String,
-    calls: Vec<(u32, Vec<u64>)>,
+    calls: Vec<Called>,
     result: u64,
     memory: Vec<u8>,
+}
+
+/// What's at an address in a file's sections, up to a zero or eight bytes: the made file has texts
+/// and numbers of its own at other addresses.
+fn held(sections: &[(u32, Vec<u8>)], v: u64) -> Option<Vec<u8>> {
+    let v = u32::try_from(v).ok()?;
+    let (at, b) = sections.iter().find(|(at, b)| v >= *at && v - at < b.len() as u32)?;
+    let b = &b[(v - at) as usize..];
+    Some(b[..b.iter().position(|c| *c == 0).map_or(b.len(), |n| n + 1).min(8)].to_vec())
+}
+
+/// Whether two numbers are the same, or lead to the same in the original and in what was made.
+fn alike(old: &[(u32, Vec<u8>)], new: &[(u32, Vec<u8>)], a: u64, b: u64) -> bool {
+    a == b || held(new, b).is_some_and(|n| held(old, a) == Some(n))
 }
 
 /// The text at an address, or the first bytes there, as one number that stands for it.
@@ -195,6 +213,17 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         }
         uc.mem_write(sp + m.word * (k + 1), &number(v)).ok()?;
     }
+    if m.arch == Arch::X86 && m.word == 4 {
+        // Any of these may hold an argument, by a convention or the compiler's choice.
+        use RegisterX86 as X;
+        for (k, r) in [X::ECX, X::EDX, X::EAX, X::EBX, X::ESI, X::EDI].into_iter().enumerate() {
+            uc.reg_write(r as i32, argument(16 + k as u64)).ok()?;
+        }
+        // A slot a loader fills in leads to itself, which is where the call is seen.
+        for a in any.laid.missing.iter().filter(|m| m.1.starts_with("__imp_")).map(|m| u64::from(*m.0)) {
+            uc.mem_write(a, &number(a)).ok()?;
+        }
+    }
     uc.reg_write(m.sp, sp).ok()?;
     uc.mem_write(sp, &number(END)).ok()?;
     if let Some(l) = m.link {
@@ -216,6 +245,8 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         Arch::ARM | Arch::ARM64 | Arch::PPC => vec![(m.result + 1, 3)],
         _ => Vec::new(),
     };
+    let beside: std::collections::BTreeMap<u32, (u32, (bool, bool))> =
+        functions.iter().map(|f| (*f as u32, (any.pops(*f as u32), any.registers(*f as u32)))).collect();
     let odd = u64::from(thumb);
     // Where the function's caller's part of the stack starts.
     let top = sp;
@@ -242,16 +273,20 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         if at == u64::from(start) && back == END {
             return;
         }
+        let (pops, (ecx, edx)) = beside.get(&(at as u32)).copied().unwrap_or_default();
         let word_at = |t: &Taken| match t {
             Taken::Register(k) => arguments.get(*k).map_or(0, |r| uc.reg_read(*r).unwrap_or(0)),
             Taken::Stack(k) => read(uc, sp.wrapping_add_signed(i64::from(*k))),
         };
-        let given: Vec<u64> = counts.get(&(at as u32)).into_iter().flatten().map(|t| word_at(t) & 0xffff_ffff).collect();
+        let mut given: Vec<u64> = counts.get(&(at as u32)).into_iter().flatten().map(|t| word_at(t) & 0xffff_ffff).collect();
+        for (_, r) in [(ecx, RegisterX86::ECX), (edx, RegisterX86::EDX)].into_iter().filter(|x| x.0) {
+            given.push(uc.reg_read(r as i32).unwrap_or(0));
+        }
         // A variable of its own is as deep in the stack as the frame is big, which may differ.
         let given = given.into_iter().map(|v| if (sp..top).contains(&v) { STACK } else { v });
         // A constant of the made object's own is somewhere else than the original's: what's there
         // is what counts.
-        let given = given.map(|v| if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v }).collect();
+        let given = given.map(|v| (v, if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v })).collect();
         let d = uc.get_data_mut();
         d.calls.push((at as u32, given));
         if never.contains(&at) {
@@ -271,7 +306,7 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
             let _ = uc.reg_write(*r, *v);
         }
         if link.is_none() {
-            let _ = uc.reg_write(sp_register, sp + word);
+            let _ = uc.reg_write(sp_register, sp + word + u64::from(pops));
         }
         let _ = uc.reg_write(pc, back | if back == END { 0 } else { odd });
     })
@@ -305,14 +340,23 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         Gives::Int(8) => u64::MAX,
         _ => 0xffff_ffff,
     };
+    let image = &any.laid.image;
+    let old_sections: Vec<(u32, Vec<u8>)> =
+        image.sections.iter().filter_map(|s| Some((s.va, image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?.to_vec()))).collect();
+    let like = |a: u64, b: u64| alike(&old_sections, &sections, a, b);
+    let word = |b: &[u8]| if image.big { b.iter().fold(0, |v, x| v << 8 | u64::from(*x)) } else { b.iter().rev().fold(0, |v, x| v << 8 | u64::from(*x)) };
     let each = |t: u64, apart: bool| Some((run(any, &[], entry, &a, old, (t, apart))?, run(any, &sections, at + BESIDE, &b, new, (t, apart))?));
-    match compared(&each, false, mask) {
-        Verdict::Different(why) if compared(&each, true, mask) == Verdict::Same => Verdict::Overlap(why),
+    match compared(&each, false, mask, &like, &word) {
+        Verdict::Different(_) if any.chosen(entry) => Verdict::Unknown,
+        Verdict::Different(why) if compared(&each, true, mask, &like, &word) == Verdict::Same => Verdict::Overlap(why),
         v => v,
     }
 }
 
-fn compared(each: &dyn Fn(u64, bool) -> Option<(Outcome, Outcome)>, apart: bool, mask: u64) -> Verdict {
+/// Whether two numbers are the same in the two objects.
+type Like<'a> = &'a dyn Fn(u64, u64) -> bool;
+
+fn compared(each: &dyn Fn(u64, bool) -> Option<(Outcome, Outcome)>, apart: bool, mask: u64, like: Like<'_>, word: &dyn Fn(&[u8]) -> u64) -> Verdict {
     let mut verdict = Verdict::Unknown;
     for t in 0..TRIALS {
         let Some((x, y)) = each(t, apart) else { continue };
@@ -323,13 +367,13 @@ fn compared(each: &dyn Fn(u64, bool) -> Option<(Outcome, Outcome)>, apart: bool,
         let differs = [
             (x.finished != y.finished, "only one gets to its end"),
             (calls(&x) != calls(&y), "calls"),
-            (x.calls != y.calls, "arguments"),
-            (x.memory != y.memory, "memory"),
-            ((x.result ^ y.result) & mask != 0, "result"),
+            (x.calls.iter().zip(&y.calls).any(|(p, q)| p.1.iter().zip(&q.1).any(|(a, b)| a.1 != b.1 && !like(a.0, b.0))), "arguments"),
+            (x.memory != y.memory && x.memory.chunks(4).zip(y.memory.chunks(4)).any(|(a, b)| a != b && !like(word(a), word(b))), "memory"),
+            ((x.result ^ y.result) & mask != 0 && !like(x.result, y.result), "result"),
         ];
         if let Some(d) = differs.iter().find(|d| d.0) {
-            let k = x.calls.iter().zip(&y.calls).position(|(a, b)| a != b).unwrap_or(0);
-            let call = |o: &Outcome| o.calls.get(k).map(|c| format!("{:x}{:x?}", c.0, c.1)).unwrap_or_default();
+            let k = x.calls.iter().zip(&y.calls).position(|(a, b)| a.0 != b.0 || a.1.iter().zip(&b.1).any(|(a, b)| a.1 != b.1 && !like(a.0, b.0))).unwrap_or(0);
+            let call = |o: &Outcome| o.calls.get(k).map(|c| format!("{:x}{:x?}", c.0, c.1.iter().map(|v| v.0).collect::<Vec<_>>())).unwrap_or_default();
             let m = x.memory.iter().zip(&y.memory).position(|(a, b)| a != b).unwrap_or(0);
             return Verdict::Different(match d.1 {
                 w @ ("calls" | "arguments") => format!("{w}: {} for {}", call(&y), call(&x)),

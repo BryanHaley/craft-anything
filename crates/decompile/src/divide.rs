@@ -1,6 +1,6 @@
 //! Divisions by a number the compiler knew, which it did with a multiplication or a shift.
 
-use crate::pcode::{IntOp, IntSign, OpCode, signed};
+use crate::pcode::{BoolOp, IntOp, IntSign, OpCode, signed};
 use crate::ssa::{End, Id, Kind, Ssa};
 
 struct Divide<'a> {
@@ -15,13 +15,15 @@ pub fn undo(s: &mut Ssa) {
         if d.s.resolve(id) != id || d.s.node(id).size != 4 {
             continue;
         }
-        let found = d.by_product(id).or_else(|| d.by_shift(id));
-        if let Some((x, by, sign)) = found {
+        let found = d.by_product(id).or_else(|| d.by_shift(id)).or_else(|| by_sign(d.s, id)).map(|(x, by, sign)| (x, by, IntOp::Divide(sign)));
+        let found = found.or_else(|| remainder(d.s, id).map(|(x, by)| (x, by, IntOp::Remainder(IntSign::Signed))));
+        if let Some((x, by, o)) = found {
             let by = d.s.number(by, 4, id);
-            let new = d.s.derived(OpCode::Int(IntOp::Divide(sign)), vec![x, by], 4, id);
+            let new = d.s.derived(OpCode::Int(o), vec![x, by], 4, id);
             d.s.moved[id as usize] = new;
         }
     }
+    branched(s);
     s.settle();
 }
 
@@ -45,7 +47,12 @@ impl Divide<'_> {
         if let Some((IntOp::ShiftRight(_), i, Some(c))) = self.op(from) {
             (from, k) = (i[0], k + c);
         }
-        let (IntOp::Multiply, i, Some(m)) = self.op(from)? else { return None };
+        let (IntOp::Multiply, mut i, m) = self.op(from)? else { return None };
+        // Either side may be the number.
+        let m = m.or_else(|| {
+            i.swap(0, 1);
+            self.s.constant(i[1])
+        })?;
         let (IntOp::Extension(sign), x, _) = self.op(i[0])? else { return None };
         (k == 32 && self.s.node(from).size == 8 && self.s.node(x[0]).size == 4).then_some((x[0], m, sign))
     }
@@ -68,27 +75,29 @@ impl Divide<'_> {
 
     fn by_product(&self, id: Id) -> Option<(Id, u64, IntSign)> {
         let (o, i, _) = self.op(id)?;
-        // The quotient is rounded toward zero by adding one below it.
+        // The quotient is rounded toward zero by adding one below it: by the sign of what's divided,
+        // or its own.
         let below = |y: Id, sign: IntSign| match self.op(y) {
             Some((IntOp::ShiftRight(t), j, Some(31))) if t == sign => Some(j[0]),
             _ => None,
         };
         let halves = match o {
-            IntOp::Subtract => below(i[1], IntSign::Signed).map(|x| (i[0], x)),
-            IntOp::Add => below(i[1], IntSign::Unsigned).map(|x| (i[0], x)).or_else(|| below(i[0], IntSign::Unsigned).map(|x| (i[1], x))),
+            IntOp::Subtract => below(i[1], IntSign::Signed).map(|g| (i[0], g)),
+            IntOp::Add => below(i[1], IntSign::Unsigned).map(|g| (i[0], g)).or_else(|| below(i[0], IntSign::Unsigned).map(|g| (i[1], g))),
             _ => None,
         };
-        if let Some((q, x)) = halves {
+        if let Some((q, g)) = halves {
             let (h, k) = self.shifted(q, IntSign::Signed);
             // A number too big for its sign bit has what's multiplied added on.
-            let (h, more) = match self.op(h) {
-                Some((IntOp::Add, j, None)) if j[0] == x => (j[1], true),
-                Some((IntOp::Add, j, None)) if j[1] == x => (j[0], true),
-                _ => (h, false),
+            let more = |a: Id, b: Id| self.high(b).filter(|r| r.0 == a).map(|r| (r, true));
+            let ((y, m, sign), more) = match self.op(h) {
+                Some((IntOp::Add, j, None)) => more(j[0], j[1]).or_else(|| more(j[1], j[0]))?,
+                _ => (self.high(h)?, false),
             };
-            let (y, m, IntSign::Signed) = self.high(h)? else { return None };
+            let own = o == IntOp::Add && (g == q || g == h);
             let m = i128::from(signed(m, 8)) + if more { 1 << 32 } else { 0 };
-            return (x == y && m > 0).then(|| Self::divisor(m as u128, 32 + k, k + 1)).flatten().map(|d| (x, d, IntSign::Signed));
+            let is = sign == IntSign::Signed && m > 0 && (g == y || own);
+            return is.then(|| Self::divisor(m as u128, 32 + k, k + 1)).flatten().map(|d| (y, d, IntSign::Signed));
         }
         // `hi >> k`, or `((x - hi) >> 1) + hi >> k` for a number of 33 bits.
         let (h, k) = self.shifted(id, IntSign::Unsigned);
@@ -156,5 +165,103 @@ impl Divide<'_> {
         };
         let any = self.s.blocks.iter().any(|b| matches!(b.end, End::If { cond, .. } if tested(self.s.resolve(cond))));
         any.then_some((x, 1 << k, IntSign::Signed))
+    }
+}
+
+/// An operation's two inputs.
+fn of(s: &Ssa, id: Id, o: IntOp) -> Option<(Id, Id)> {
+    let n = s.node(id);
+    (n.kind == Kind::Op(OpCode::Int(o)) && n.ins.len() == 2).then(|| (s.resolve(n.ins[0]), s.resolve(n.ins[1])))
+}
+
+/// An operation with a number.
+fn by(s: &Ssa, id: Id, o: IntOp) -> Option<(Id, u64)> {
+    let (a, b) = of(s, id, o)?;
+    Some((a, s.constant(b)?))
+}
+
+/// The value this is all sign bits of.
+pub fn sign_of(s: &Ssa, id: Id) -> Option<Id> {
+    if let Some((x, 31)) = by(s, id, IntOp::ShiftRight(IntSign::Signed)) {
+        return Some(x);
+    }
+    let n = s.node(id);
+    if n.kind != Kind::Op(OpCode::Subpiece) || n.size != 4 || s.constant(n.ins[1]) != Some(4) {
+        return None;
+    }
+    let w = s.node(n.ins[0]);
+    (w.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) && s.node(w.ins[0]).size == 4).then(|| s.resolve(w.ins[0]))
+}
+
+/// `x / 2^k` without a jump: the sign's bits put right what a shift rounds the wrong way.
+fn by_sign(s: &Ssa, id: Id) -> Option<(Id, u64, IntSign)> {
+    let (sum, k) = by(s, id, IntOp::ShiftRight(IntSign::Signed)).filter(|k| (1..31).contains(&k.1))?;
+    if k == 1
+        && let Some((x, g)) = of(s, sum, IntOp::Subtract)
+        && sign_of(s, g) == Some(x)
+    {
+        return Some((x, 2, IntSign::Signed));
+    }
+    let (a, b) = of(s, sum, IntOp::Add)?;
+    let masked = |fix: Id| by(s, fix, IntOp::Bitwise(BoolOp::And)).filter(|m| m.1 == (1 << k) - 1).and_then(|m| sign_of(s, m.0));
+    [(a, b), (b, a)].into_iter().find(|(x, fix)| masked(*fix) == Some(*x)).map(|(x, _)| (x, 1 << k, IntSign::Signed))
+}
+
+/// `x % 2^k` without a jump: the bits of the number without its sign, and the sign back on.
+fn remainder(s: &Ssa, id: Id) -> Option<(Id, u64)> {
+    let flip = |id: Id| -> Option<(Id, Id)> {
+        let (a, g) = of(s, id, IntOp::Subtract)?;
+        let (y, h) = of(s, a, IntOp::Bitwise(BoolOp::Xor))?;
+        (g == h && sign_of(s, g).is_some()).then_some((y, g))
+    };
+    let (kept, g) = flip(id)?;
+    let (y, m) = by(s, kept, IntOp::Bitwise(BoolOp::And))?;
+    let (x, h) = flip(y)?;
+    (g == h && sign_of(s, g) == Some(x) && (m + 1).is_power_of_two() && m > 0).then_some((x, m + 1))
+}
+
+/// `x % 2^k` with one: the bits and the sign kept, and what's below zero filled up.
+fn branched(s: &mut Ssa) {
+    for j in 0..s.blocks.len() {
+        for p in s.blocks[j].phis.clone() {
+            let p = s.resolve(p);
+            let ([a, b], [pa, pb]) = (&s.node(p).ins[..], &s.blocks[j].preds[..]) else { continue };
+            let (a, b, pa, pb) = (s.resolve(*a), s.resolve(*b), *pa, *pb);
+            for (v, w, from, fix) in [(a, b, pa, pb), (b, a, pb, pa)] {
+                let Some((x, m)) = by(s, v, IntOp::Bitwise(BoolOp::And)) else { continue };
+                let low = m & 0x7fff_ffff;
+                let filled = by(s, w, IntOp::Add).filter(|n| n.1 == 1).and_then(|n| by(s, n.0, IntOp::Bitwise(BoolOp::Or)));
+                let Some((less, high)) = filled else { continue };
+                let one = by(s, less, IntOp::Subtract) == Some((v, 1)) || by(s, less, IntOp::Add) == Some((v, 0xffff_ffff));
+                let alone = s.blocks[fix].preds == [from] && s.blocks[fix].effects.is_empty() && s.blocks[fix].phis.is_empty();
+                let all = m >> 31 == 1 && (low + 1).is_power_of_two() && high == u64::from(!(low as u32));
+                if !one || !alone || !all || !matches!(s.blocks[from].end, End::If { .. }) || s.blocks[j].phis.len() != 1 {
+                    continue;
+                }
+                let d = s.number(low + 1, 4, v);
+                let r = s.derived(OpCode::Int(IntOp::Remainder(IntSign::Signed)), vec![x, d], 4, v);
+                s.moved[p as usize] = r;
+                s.blocks[from].end = End::To(j);
+                s.blocks[from].succs = vec![j];
+                s.blocks[j].preds = vec![from];
+                s.blocks[j].phis.clear();
+                (s.blocks[fix].preds, s.blocks[fix].succs, s.blocks[fix].end) = (Vec::new(), Vec::new(), End::Stop);
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Multipliers compilers use, and one that does no division.
+    #[test]
+    fn a_multiplier_tells_the_number() {
+        assert_eq!(Divide::divisor(0x6666_6667, 34, 3), Some(10));
+        assert_eq!(Divide::divisor(0x5555_5556, 32, 1), Some(3));
+        assert_eq!(Divide::divisor(0x2492_4925 + (1 << 32), 35, 3), Some(7), "of 33 bits");
+        assert_eq!(Divide::divisor(0x1234_5678, 35, 4), None);
     }
 }

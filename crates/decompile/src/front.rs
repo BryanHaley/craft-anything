@@ -600,6 +600,7 @@ impl Front {
                 top: self.base(),
                 kept: BTreeMap::new(),
                 moved: Vec::new(),
+                object: false,
                 folds: Vec::new(),
                 parted: false,
                 variables: BTreeSet::new(),
@@ -1163,7 +1164,7 @@ impl Front {
             return if self.gives_fraction(s, 8) { Gives::Real(8) } else { Gives::Long };
         }
         // The upper half is there for nobody else, whatever the lower one is.
-        if whole.is_none() && self.in_pairs() && b.upper {
+        if whole.is_none() && self.in_pairs() && b.upper && one_has_halves(s) {
             return if self.gives_fraction(s, 8) { Gives::Real(8) } else { Gives::Long };
         }
         if whole == Some(8) && self.abi.single && self.gives_fraction(s, 8) {
@@ -1288,7 +1289,7 @@ impl Front {
             // One that's in memory, as something has its address.
             if let (Kind::Load, Some(Kind::Stack(k))) = (&n.kind, n.ins.first().map(|i| &s.node(*i).kind))
                 && s.objects.iter().any(|(a, b)| a == k && b - a == n.size as i32)
-                && crate::pairs::is_fraction(s, id as Id)
+                && (s.fractions.contains(&n.addr) || crate::pairs::is_fraction(s, id as Id))
             {
                 out.insert(*k);
             }
@@ -1760,6 +1761,18 @@ fn nobodys(s: &Ssa, id: Id, seen: &mut BTreeSet<Id>) -> bool {
             Kind::Phi => n.ins.iter().all(|i| nobodys(s, *i, seen)),
             _ => false,
         }
+}
+
+/// Whether some way out leaves two halves of one number in the result's registers.
+fn one_has_halves(s: &Ssa) -> bool {
+    let from = |v: Id| {
+        let n = s.node(v);
+        (n.kind == Kind::Op(OpCode::Subpiece) && s.node(n.ins[0]).size == 8).then(|| (s.resolve(n.ins[0]), s.constant(n.ins[1])))
+    };
+    s.blocks.iter().any(|b| {
+        let End::Return { eax, edx, .. } = b.end else { return false };
+        from(eax).zip(from(edx)).is_some_and(|((x, j), (y, k))| x == y && j != k)
+    })
 }
 
 /// Whether every way out leaves two halves of one number in the result's registers.
@@ -3182,6 +3195,7 @@ impl Build<'_> {
         let second = does.also.map(|o| self.weave.put(Kind::Op(o), ins.clone(), does.gives, addr));
         let truth = matches!(does.op, OpCode::Float(o) if compares(o));
         let size = match (truth, does.order) {
+            (true, true) if does.whole => 4,
             (true, true) => 2 + u32::from(does.turned),
             (true, false) => 1,
             _ => does.gives,

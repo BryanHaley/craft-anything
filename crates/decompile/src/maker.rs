@@ -1,7 +1,7 @@
 //! Running a compiler from a description of it: one JSON file for each version says what to start
 //! and how its arguments go, so a new compiler needs no code here.
 
-use crate::language::{Habits, Language, Late, Own, PLAIN, Places};
+use crate::language::{Habits, Language, Late, Own, PLAIN, Places, TO_SIX, TO_TEN, VISUAL};
 use craft_anything_platform::process::Process;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -85,11 +85,27 @@ impl Maker {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Which Visual C++ it is, by the number before the point.
+    pub fn visual(&self) -> Option<u32> {
+        let rest = self.id.strip_prefix("msvc")?.trim_start_matches('-');
+        rest.split('.').next()?.parse().ok()
+    }
+
+    /// The names its compiler keeps in one list ([`crate::language::Habits::names`]).
+    fn names(&self) -> &'static [u16] {
+        match self.visual() {
+            Some(..=6) => TO_SIX,
+            Some(7..=10) => TO_TEN,
+            _ => &[],
+        }
+    }
+
     /// Its calling convention's name, when not its processor's usual one.
     pub fn convention(&self) -> Option<&str> {
         self.abi.as_deref().or(match (self.family.as_str(), self.processor.as_str()) {
             ("gcc" | "egcs" | "mingw-gcc", "x86") => Some("x86-gcc"),
             ("clang" | "mingw-clang", "x86") => Some("x86-clang"),
+            ("msvc", "x86") => Some("x86-visual"),
             _ => None,
         })
     }
@@ -160,10 +176,14 @@ impl Maker {
             places,
             scales: gcc && !is("clang") && places == Places::Up && !has("-O0"),
             plain: !flags.iter().any(|f| optimises(f)),
+            names: self.names(),
+            twice: self.convention() == Some("x86-visual"),
+            takes: self.convention() == Some("x86-visual"),
+            apart: if visual && self.visual() >= Some(7) { VISUAL.habits.apart } else { "" },
             tails: gcc && !has("-O0"),
             // Seen in small samples: a value kept in one variable is loaded into that one's register.
-            // Seen in small samples of each: 2.96 does it no more.
-            regroups: gcc && !clang && !version.is_empty() && !since([2, 96]),
+            // Seen in small samples of each: 2.96 does it no more. x86 adds three at once, which hides it.
+            regroups: gcc && !clang && !version.is_empty() && !since([2, 96]) && processor.starts_with("mips"),
             merges: gcc && !clang && !has("-O0") && processor.starts_with("mips"),
             reverses: gcc && !clang && !has("-O0") && !has("-O1") && (processor.starts_with("mips") || !since([4, 0])),
             // Seen by compiling an early `return` against a wrapped body.
@@ -226,6 +246,9 @@ impl Maker {
         let aligns = !never.1.is_empty() && matches!(processor, "arm" | "thumb");
         // Not every one has it: those only say so.
         let ours = if never.1.is_empty() { "" } else { " __attribute__((visibility(\"hidden\")))" };
+        if self.convention() == Some("x86-visual") {
+            return Language { plus: false, never, habits: self.habits(processor, flags), ..VISUAL };
+        }
         let plain = Language { size, never, aligns, ours, returns: self.family == "mpw", habits: self.habits(processor, flags), ..PLAIN };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
     }
@@ -297,15 +320,15 @@ impl Maker {
                     let line = b.iter().map(|a| self.fill(a, &Self::apart(&dir)).replace("{flags}", &flags.join(" ")));
                     vec![line.chain(l.iter().cloned()).collect()]
                 };
-                self.in_linux(&dir, &names.chunks(units.len().div_ceil(3).max(1)).map(one).collect::<Vec<_>>());
+                self.in_linux(&dir, &names.chunks(units.len().div_ceil(3).max(1)).map(one).collect::<Vec<_>>(), true);
                 names
                     .iter()
                     .map(|n| std::fs::read(dir.join(format!("{n}.log"))).map_or_else(|_| String::new(), |b| String::from_utf8_lossy(&b).into_owned()))
                     .collect()
             }
             _ if at_once.is_some() => at_once.map(|line| self.together(&dir, line, &flags, units.len())).unwrap_or_default(),
-            _ if self.is_linux() => self.in_linux(&dir, &commands),
-            _ => self.here(&dir, &commands),
+            _ if self.is_linux() => self.in_linux(&dir, &commands, true),
+            _ => self.on_both(&dir, &commands),
         };
         let out = said
             .into_iter()
@@ -346,10 +369,47 @@ impl Maker {
         }
         args.extend(more.iter().cloned());
         let commands = [vec![args]];
-        let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
+        let said = if self.is_linux() { self.in_linux(&dir, &commands, true) } else { self.here(&dir, &commands) };
         let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
         let _ = std::fs::remove_dir_all(&dir);
         out
+    }
+
+    /// Run a Windows compiler whose last steps are done in Linux: those of all the files together, as
+    /// going there takes longer than the steps.
+    fn on_both(&self, dir: &Path, commands: &[Vec<Vec<String>>]) -> Vec<String> {
+        let there = |c: &Vec<String>| c.first().is_some_and(|p| p == "wsl.exe");
+        let split: Option<Vec<_>> = commands
+            .iter()
+            .map(|c| {
+                let (first, last) = c.split_at(c.iter().position(there)?);
+                // What comes before `--` says where.
+                let last: Option<Vec<Vec<String>>> = last.iter().map(|l| Some(l[l.iter().position(|a| there(l) && a == "--")? + 1..].to_vec())).collect();
+                Some((first.to_vec(), last?))
+            })
+            .collect();
+        let Some(split) = split else { return self.in_one_go(dir, commands) };
+        let (first, last): (Vec<_>, Vec<_>) = split.into_iter().unzip();
+        let said = self.here(dir, &first);
+        said.into_iter().zip(self.in_linux(dir, &last, false)).map(|(a, b)| a + &b).collect()
+    }
+
+    /// Compile many files with few commands where the compiler takes more than one source: starting
+    /// it takes longer than compiling. What gave no object is compiled again by itself, for what's
+    /// said about it alone.
+    fn in_one_go(&self, dir: &Path, commands: &[Vec<Vec<String>>]) -> Vec<String> {
+        let lines: Option<Vec<Vec<Vec<String>>>> = commands.chunks(100).enumerate().map(|(k, c)| Some(vec![joined(c, 100 * k)?])).collect();
+        let Some(lines) = lines.filter(|_| commands.len() > 1) else { return self.here(dir, commands) };
+        self.here(dir, &lines);
+        // Without a name for its object, a compiler calls it after its source.
+        let done = |k: &usize| std::fs::rename(dir.join(format!("u{k}.obj")), dir.join(format!("u{k}.o"))).is_ok();
+        let left: Vec<usize> = (0..commands.len()).filter(|k| !done(k)).collect();
+        let again: Vec<Vec<Vec<String>>> = left.iter().map(|k| commands[*k].clone()).collect();
+        let mut said = vec![String::new(); commands.len()];
+        for (k, text) in left.into_iter().zip(self.here(dir, &again)) {
+            said[k] = text;
+        }
+        said
     }
 
     fn here(&self, dir: &Path, commands: &[Vec<Vec<String>>]) -> Vec<String> {
@@ -400,10 +460,10 @@ impl Maker {
 
     /// All in one go: starting Linux takes longer than compiling. It's done in a folder of Linux's
     /// own, as old 32-bit programs can't read a file on a Windows drive.
-    fn in_linux(&self, dir: &Path, commands: &[Vec<Vec<String>>]) -> Vec<String> {
+    fn in_linux(&self, dir: &Path, commands: &[Vec<Vec<String>>], own_env: bool) -> Vec<String> {
         let own = Self::apart(dir);
         let mut script = format!("mkdir -p {own} && cp u* {own}/ && cd {own} || exit 1\n");
-        for (k, v) in &self.env {
+        for (k, v) in self.env.iter().filter(|_| own_env) {
             script.push_str(&format!("export {k}=\"{}\"\n", self.fill(v, &own).replace("{PATH}", "$PATH")));
         }
         for (k, c) in commands.iter().enumerate() {
@@ -440,4 +500,27 @@ fn optimises(flag: &str) -> bool {
         Some(l) => l != "0",
         None => f == "opt" || f.strip_prefix(['O', 'o']).is_some_and(level),
     }
+}
+
+/// One command for what several do, the first of them for source `from`, when they're one of the
+/// Windows compilers' that differ in nothing but their source and object.
+pub fn joined(commands: &[Vec<Vec<String>>], from: usize) -> Option<Vec<String>> {
+    let mut whole: Option<Vec<String>> = None;
+    let mut sources = Vec::new();
+    for (k, c) in commands.iter().enumerate() {
+        let [line] = c.as_slice() else { return None };
+        let stem = format!("u{}", from + k);
+        let (object, source) = (format!("/Fo{stem}.o"), [format!("{stem}.c"), format!("{stem}.cpp")]);
+        let mut rest = line.clone();
+        let count = rest.len();
+        rest.retain(|a| *a != object && !source.contains(a));
+        if rest.len() + 2 != count || whole.as_ref().is_some_and(|w| *w != rest) {
+            return None;
+        }
+        sources.extend(line.iter().find(|a| source.contains(a)).cloned());
+        whole = Some(rest);
+    }
+    let mut whole = whole?;
+    whole.extend(sources);
+    Some(whole)
 }
