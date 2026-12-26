@@ -70,15 +70,21 @@ fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[
     }
     let Some(any) = Any::new(original.clone().stripped(), maker.convention(), language, &l) else { return failed("no calling convention") };
     let file = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    busy().push((file.clone(), Instant::now()));
-    let first = any.decompile(&l);
+    // Only the decompiling is timed: a compiler may have to wait for its turn.
+    let timed = |write: &dyn Fn() -> Vec<Written>| {
+        busy().push((file.clone(), Instant::now()));
+        let written = write();
+        busy().retain(|b| b.0 != file);
+        written
+    };
+    let first = timed(&|| any.decompile(&l));
     let run = Tries { maker, any: &any, lifter: &l, flags, cpp: plus };
     let (mut done, mut sources) = run.compare(first, &name, out);
     // One more try for those that didn't come out the same.
     let missed = |d: &Done| !d.near.as_ref().is_some_and(|n| n.exact);
     if std::env::var("SAMPLES_TRIES").as_deref() != Ok("1") {
         let second = out.join("other");
-        let again: Vec<Written> = any.other_way(&l).into_iter().filter(|w| done.iter().any(|d| d.entry == w.entry && missed(d))).collect();
+        let again: Vec<Written> = timed(&|| any.other_way(&l)).into_iter().filter(|w| done.iter().any(|d| d.entry == w.entry && missed(d))).collect();
         let (others, texts) = run.compare(again, &name, &second);
         for mut o in others {
             let Some(d) = done.iter_mut().find(|d| d.entry == o.entry) else { continue };
@@ -94,7 +100,6 @@ fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[
             *d = o;
         }
     }
-    busy().retain(|b| b.0 != file);
     // C++ names say more than a function's own, so no line can give them.
     if std::env::var_os("SAMPLES_LINK").is_some() && !plus {
         link(maker, original, bytes, flags, out, &sources, &mut done);
