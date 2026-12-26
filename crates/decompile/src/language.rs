@@ -160,6 +160,8 @@ pub struct Language {
     pub suffix: &'static str,
     /// A signed whole number of one byte.
     pub byte: &'static str,
+    /// Takes GCC's `__attribute__`.
+    pub attributes: bool,
     /// The type of a size.
     pub size: &'static str,
     /// Addresses have eight bytes.
@@ -201,6 +203,7 @@ pub const VISUAL: Language = Language {
     unsigned_long: "unsigned __int64",
     suffix: "i64",
     byte: "char",
+    attributes: false,
     size: "unsigned int",
     wide: false,
     short: false,
@@ -220,6 +223,7 @@ pub const PLAIN: Language = Language {
     unsigned_long: "unsigned long long",
     suffix: "LL",
     byte: "signed char",
+    attributes: false,
     size: "unsigned int",
     wide: false,
     short: false,

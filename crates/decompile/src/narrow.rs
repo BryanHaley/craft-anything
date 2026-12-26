@@ -65,7 +65,13 @@ fn wanted(s: &Ssa) -> Vec<u32> {
 
 /// Make values that hold more than anyone looks at narrower.
 pub fn narrow(s: &mut Ssa) {
-    let want = wanted(s);
+    let mut want = wanted(s);
+    let whole: Vec<Id> = s.whole.iter().map(|w| s.resolve(*w)).collect();
+    for w in whole {
+        if want[w as usize] > 0 && matches!(s.node(w).kind, Kind::Entry(_) | Kind::Gave(_)) {
+            want[w as usize] = s.node(w).size;
+        }
+    }
     let mut done: Vec<(Id, u32)> = Vec::new();
     for (id, w) in want.iter().enumerate() {
         let id = id as Id;

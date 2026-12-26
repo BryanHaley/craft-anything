@@ -201,14 +201,12 @@ fn to_the_end(s: &mut Source) {
             let found = b.iter().position(|x| {
                 let Stmt::Loop(Loop::Do, Expr::Bin(Bin::Ne, p, end), body) = x else { return false };
                 let (Expr::Var(p), Expr::Bin(Bin::Add, base, far)) = (bare(p), bare(end)) else { return false };
-                let (Expr::Var(base), Expr::Bin(Bin::Shl, m, by)) = (bare(&base), bare(&far)) else { return false };
-                let Expr::Num(by @ 0..=16, _) = bare(&by) else { return false };
-                let starts = b.iter().take_while(|y| !std::ptr::eq(*y, x)).filter_map(|x| if let Stmt::Set(w, e) = x { (*w == p).then(|| bare(e)) } else { None });
-                bare(&m) == Expr::Var(n)
-                    && steps(body, p) == Some(1 << by)
-                    && starts.last() == Some(Expr::Var(base))
-                    && sets(body, base) == 0
-                    && sets(body, p) == 1
+                let (Expr::Var(base), Expr::Bin(o @ (Bin::Shl | Bin::Mul), m, by)) = (bare(&base), bare(&far)) else { return false };
+                let Expr::Num(by @ 0..=4096, _) = bare(&by) else { return false };
+                let by = if o == Bin::Mul { by } else { 1i64.checked_shl(by as u32).unwrap_or(0) };
+                let starts =
+                    b.iter().take_while(|y| !std::ptr::eq(*y, x)).filter_map(|x| if let Stmt::Set(w, e) = x { (*w == p).then(|| bare(e)) } else { None });
+                bare(&m) == Expr::Var(n) && steps(body, p) == Some(by) && starts.last() == Some(Expr::Var(base)) && sets(body, base) == 0 && sets(body, p) == 1
             });
             if let Some(k) = found {
                 count_to(b, k, n, new);
@@ -273,7 +271,8 @@ pub fn checked_first(s: &mut Source) {
     // As deep as there's only another question.
     let rest = loop {
         let Stmt::If(_, yes, _) = at else { return };
-        let more = yes.split_last().is_some_and(|(l, first)| matches!(l, Stmt::If(_, _, no) if no.is_empty()) && first.iter().all(|x| matches!(x, Stmt::Set(..))));
+        let more =
+            yes.split_last().is_some_and(|(l, first)| matches!(l, Stmt::If(_, _, no) if no.is_empty()) && first.iter().all(|x| matches!(x, Stmt::Set(..))));
         if !more {
             break std::mem::replace(yes, vec![Stmt::Set(bad, Expr::num(0))]);
         }

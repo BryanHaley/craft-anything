@@ -158,7 +158,7 @@ impl Maker {
             turns: ido && !has("-O0") && !has("-O1") && flags.iter().any(|f| optimises(f)),
             spelled: ido && has("-O1"),
             leaves: !processor.starts_with("mips"),
-            last: !gcc || clang || since([3, 0]),
+            last: !gcc && processor != "x64" || clang || gcc && since([3, 0]),
             echoes: visual || clang,
             counts: ido,
             places,
@@ -169,7 +169,7 @@ impl Maker {
             takes: self.convention() == Some("x86-visual"),
             apart: if visual && self.visual() >= Some(7) { VISUAL.habits.apart } else { "" },
             tails: gcc && !has("-O0"),
-            reverses: gcc && !clang && !has("-O0") && !has("-O1") && (processor.starts_with("mips") || !since([4, 0])),
+            reverses: gcc && level != "0" && (clang || level != "1" && (processor.starts_with("mips") || !since([4, 0]))),
             // Seen by compiling an early `return` against a wrapped body.
             late: match level {
                 _ if !gcc || clang || level == "0" => Late::Never,
@@ -187,7 +187,7 @@ impl Maker {
                 _ => Own::Nothing,
             },
             front: match level {
-                _ if !gcc || !x86 || level == "0" => None,
+                _ if !gcc || !(x86 || processor == "x64") || level == "0" => None,
                 _ if !clang && since([4, 5]) => Some("static __attribute__((noinline, noclone)) "),
                 _ if clang || since([3, 4]) => Some("static __attribute__((noinline)) "),
                 _ => None,
@@ -236,7 +236,16 @@ impl Maker {
         if self.convention() == Some("x86-visual") {
             return Language { plus: false, never, habits: self.habits(processor, flags), ..VISUAL };
         }
-        let plain = Language { size, never, aligns, ours, returns: self.family == "mpw", habits: self.habits(processor, flags), ..PLAIN };
+        let plain = Language {
+            size,
+            never,
+            attributes: never.1.contains("attribute"),
+            aligns,
+            ours,
+            returns: self.family == "mpw",
+            habits: self.habits(processor, flags),
+            ..PLAIN
+        };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
     }
 
