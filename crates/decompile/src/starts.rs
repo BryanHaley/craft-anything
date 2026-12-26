@@ -95,8 +95,12 @@ impl<'a> Finder<'a> {
                 break;
             }
         }
-        let all = self.bodies.iter().map(|(a, b)| (*a, self.starts.get(a).copied().filter(|e| *e > *a).unwrap_or(b.end)));
-        (all.filter(|(a, e)| e > a).collect(), self.program.never)
+        // What a compiler leaves after a call that never comes back is still the function's.
+        let lined = self.lined();
+        let own = |a: u32, b: &Body| if b.cut && lined { self.after_dead(b.end, self.limit(a)) } else { b.end };
+        let all = self.bodies.iter().map(|(a, b)| (*a, self.starts.get(a).copied().filter(|e| *e > *a).unwrap_or_else(|| own(*a, b))));
+        let all = all.filter(|(a, e)| e > a).collect();
+        (all, self.program.never)
     }
 
     /// Where a function has to end at the latest.
@@ -199,11 +203,15 @@ impl<'a> Finder<'a> {
         more
     }
 
+    /// Whether functions start at multiples of 16, as most compilers for x86 have them.
+    fn lined(&self) -> bool {
+        self.x86 && self.bodies.keys().filter(|a| a.is_multiple_of(16)).count() * 10 > self.bodies.len() * 8
+    }
+
     /// The first function in each stretch that nothing is known of.
     fn between(&mut self) -> bool {
         let mut found = Vec::new();
-        // Whether functions start at multiples of 16, as most compilers for x86 have them.
-        let lined = self.x86 && self.bodies.keys().filter(|a| a.is_multiple_of(16)).count() * 10 > self.bodies.len() * 8;
+        let lined = self.lined();
         let sections: Vec<(u32, u32)> = self.program.image.sections.iter().filter(|s| s.code && !of_linker(&s.name)).map(|s| (s.va, s.va + s.raw)).collect();
         for (from, to) in sections {
             let mut at = from;

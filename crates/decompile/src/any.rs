@@ -204,6 +204,9 @@ impl Any {
         }
         shape_up(&mut source, &[]);
         self.polish(&mut source)?;
+        if self.short_of_arguments(&source) {
+            return Err("a library function's arguments weren't all found".into());
+        }
         plain::unfit(&source.body, &source.vars).map_or(Ok((source, built.relied)), |why| Err(why.into()))
     }
 
@@ -269,6 +272,22 @@ impl Any {
         }
         plain::used_results(&mut source.body);
         Ok(())
+    }
+
+    /// Whether a function of the C library is called with fewer arguments than it has names for,
+    /// which no compiler takes.
+    fn short_of_arguments(&self, s: &Source) -> bool {
+        let word = if self.program.wide { 8 } else { 4 };
+        let mut found = false;
+        tree::each_expr(&s.body, &mut |e| {
+            if let Expr::Call(c) = e
+                && let Who::At { at, .. } = c.who
+                && let Some(k) = self.program.known.get(&at)
+            {
+                found |= c.args.len() < k.takes(word).len();
+            }
+        });
+        found
     }
 
     /// Signs that no compiler made a function as it is.

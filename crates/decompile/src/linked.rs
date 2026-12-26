@@ -108,6 +108,9 @@ fn elf(f: &object::File<'_>, shift: u64, order: Order, out: &mut Linked) {
     let here = |a: u64| a.wrapping_add(shift) as u32;
     let l = &mut out.laid;
     let mut slots: BTreeMap<u32, String> = BTreeMap::new();
+    // What such code asks of others gets a place past everything, as it has none here.
+    let beyond = l.image.sections.iter().map(|s| s.va + s.size).max().unwrap_or(0).next_multiple_of(0x1000);
+    let mut outside: BTreeMap<String, u32> = BTreeMap::new();
     for (at, r) in f.dynamic_relocations().into_iter().flatten() {
         let at = here(at);
         let symbol = match r.target() {
@@ -120,6 +123,21 @@ fn elf(f: &object::File<'_>, shift: u64, order: Order, out: &mut Linked) {
             }
             continue;
         };
+        // Code that can't go anywhere has its calls filled in when it's loaded, where they are.
+        if l.image.is_code(at)
+            && let (Some(s), object::RelocationFlags::Elf { r_type }) = (&symbol, r.flags())
+            && let Some((form, false)) = crate::field::elf(l.processor, r_type)
+        {
+            let add = if r.has_implicit_addend() { form.held(order, &l.image.data, o).unwrap_or(0) } else { r.addend() };
+            let to = if s.is_undefined() {
+                let next = beyond + 16 * outside.len() as u32;
+                *outside.entry(s.name().unwrap_or("").to_string()).or_insert(next)
+            } else {
+                here(s.address())
+            };
+            form.write(order, &mut l.image.data, o, at, to.wrapping_add(add as u32), l.gp);
+            continue;
+        }
         let held = order.get(&l.image.data, o, n).unwrap_or(0);
         let add = if r.has_implicit_addend() { held } else { r.addend() as u64 };
         let to = match symbol {
@@ -132,6 +150,11 @@ fn elf(f: &object::File<'_>, shift: u64, order: Order, out: &mut Linked) {
             None => add,
         };
         order.put(&mut l.image.data, o, n, u64::from(here(to)));
+    }
+    if !outside.is_empty() {
+        let size = 16 * outside.len() as u32;
+        l.image.sections.push(Section { name: "outside".into(), va: beyond, size, offset: 0, raw: 0, code: false, writable: true });
+        l.missing.extend(outside.into_iter().map(|(name, a)| (a, name)));
     }
     // A stub that jumps by way of one of those slots is what's called.
     for s in l.image.sections.clone().iter().filter(|s| s.name.starts_with(".plt") || s.name == ".MIPS.stubs") {
