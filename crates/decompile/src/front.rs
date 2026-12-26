@@ -3849,7 +3849,12 @@ impl Build<'_> {
                 let wide = large.range(k + 1..=k + 16).next().copied().unwrap_or(k + 1);
                 // Room for variables there is so many times eight bytes, and saved registers are above.
                 let eights = k + (end - k) / 8 * 8;
-                if self.front.abi.name.starts_with("powerpc-") && k % 8 == 0 && eights > *k && !self.touched.range(eights..end).any(|_| true) {
+                if self.front.abi.name.starts_with("powerpc-")
+                    && k % 8 == 0
+                    && list.get(n + 1).is_none_or(|next| *next != end)
+                    && eights > *k
+                    && !self.touched.range(eights..end).any(|_| true)
+                {
                     end = eights;
                 }
                 end = filled.filter(|f| k < f && *f < end && !self.touched.range(f..&end).any(|_| true)).unwrap_or(end);
