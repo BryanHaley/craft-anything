@@ -1069,6 +1069,22 @@ impl Front {
         out
     }
 
+    /// Whether a call fills memory that was only just asked for and that nothing else keeps: with
+    /// nobody given it, the compiler would have left out both.
+    fn only_filled(&self, s: &Ssa, live: &[bool], call: Id, protos: &BTreeMap<u32, Proto>) -> bool {
+        let Some(to) = s.node(call).ins.get(1).map(|i| s.resolve(*i)) else { return false };
+        let Kind::Gave(_) = s.node(to).kind else { return false };
+        let asks = |c: &Callee| {
+            let name = if let Target::Direct(t) = c.target { protos.get(&t).and_then(|p| p.name.as_deref()) } else { None };
+            name.is_some_and(crate::library::allots)
+        };
+        let new = matches!(&s.node(s.node(to).ins[0]).kind, Kind::Call(c) if asks(c));
+        let tests = |n: &crate::ssa::Node| matches!(n.kind, Kind::Phi | Kind::Op(OpCode::Int(IntOp::Equal | IntOp::NotEqual)));
+        let keeps =
+            |(k, n): (usize, &crate::ssa::Node)| live.get(k) == Some(&true) && k as Id != call && !tests(n) && n.ins.iter().any(|i| s.resolve(*i) == to);
+        new && !s.nodes.iter().enumerate().any(keeps)
+    }
+
     /// What a function's own code says it gives back: something it puts in the result's register
     /// that nothing else uses, or that it put there from another only for this.
     fn gives_back(&self, b: &Built, protos: &BTreeMap<u32, Proto>) -> Gives {
@@ -1182,11 +1198,18 @@ impl Front {
                         let Kind::Call(c) = &s.node(n.ins[0]).kind else { return None };
                         let known = if let Target::Direct(t) = c.target { protos.get(&t).filter(|p| !p.open) } else { None };
                         if self.echoes && b.tails.contains(&k) && known.and_then(|p| p.name.as_deref()).is_some_and(crate::library::echoes) {
+                            if wide && self.only_filled(s, live, n.ins[0], protos) {
+                                (some, size) = (true, size.max(self.abi.word));
+                            }
                             continue;
                         }
                         // A copy's result is where it went, which its caller knew.
                         if wide && known.and_then(|p| p.name.as_deref()).is_some_and(crate::library::ignored) {
-                            return None;
+                            if !self.only_filled(s, live, n.ins[0], protos) {
+                                return None;
+                            }
+                            (some, size) = (true, size.max(self.abi.word));
+                            continue;
                         }
                         size = size.max(match known.map(|p| p.gives) {
                             None if (wide || self.abi.flags) && !float => {
