@@ -1851,12 +1851,17 @@ pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run:
     }
 }
 
-/// How many answers the function's second sessions have had, by its replies: a pause cuts one short,
-/// and begun again from nothing at each, FDNY's sub_4647d0 had twenty for its eight.
-pub(super) fn second_answers(records: &Path, module: &str, entry: u64) -> u32 {
+/// How many answers the function has had in its sessions of the kind `step` ("first session"), by
+/// its replies: a pause cuts one short, and begun again from nothing at each, FDNY's sub_4647d0 had
+/// twenty for its eight. The decompiler's version isn't one.
+pub(super) fn answers_had(records: &Path, module: &str, entry: u64, step: &str) -> u32 {
     let path = records.join(SESSIONS_DIR).join(REPLIES_DIR).join(format!("{}_{entry:x}.jsonl", module.replace(['/', '\\', ' '], "_")));
     let kept = std::fs::read_to_string(path).unwrap_or_default();
-    let had = kept.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["kind"] == "built" && v["step"] == "second session").count();
+    let had = kept
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["kind"] == "built" && v["step"] == step && v["which"].as_str().is_some_and(|w| w.contains("answer ")))
+        .count();
     u32::try_from(had).unwrap_or(u32::MAX)
 }
 

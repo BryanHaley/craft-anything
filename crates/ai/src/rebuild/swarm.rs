@@ -444,10 +444,13 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let header = || std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
         // A session of the cycle: `which` names it in the log, `text` is its first message, and
         // one that starts over is told `brief` again, then `more`.
-        // The answers its second session had before a pause cut it short: it goes on from there.
-        let had = smm::second_answers(records, &split.module, next.entry).min(attempts);
+        // The answers a session had before a pause cut it short: it goes on from there.
+        let had = smm::answers_had(records, &split.module, next.entry, "second session").min(attempts);
+        // One that had them all, or is done again, has another whole.
+        let had_first =
+            Some(smm::answers_had(records, &split.module, next.entry, "first session")).filter(|n| *n < attempts && job.again.is_none()).unwrap_or(0);
         let sitting = |which: &str, model: &mut ModelSlot, level: Option<Effort>, text: &str, brief: &sm::Brief, more: &str| -> Result<smm::Ended, ToolError> {
-            let had = if which.is_empty() { 0 } else { had };
+            let had = if which.is_empty() { had_first } else { had };
             let all = attempts;
             let attempts = attempts - had;
             // The decompiler's source is the first session's alone: it would come to the same again.
@@ -564,10 +567,18 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let mut impossible = None;
         let mut failed = None;
         // 1 and 2: the first session, from the decompiler's C, unless an earlier round gave it one.
-        if job.first {
+        if let (false, Some(code), Some(score)) = (job.first, &job.current, job.next.score) {
+            *best.borrow_mut() = Some((score, code.clone()));
+            *left.borrow_mut() = smm::left_over(folder, next.entry);
+        }
+        // Or a pause cut it short: FDNY's sub_407650 had three of its eight answers, and went on
+        // to the permuter.
+        let cut_short = !job.first && had_first > 0 && had == 0 && best.borrow().is_some() && !exact(&best);
+        if job.first || cut_short {
             let more = job.again.as_ref().and_then(Answered::told).map(|t| t + &looks_first).unwrap_or_default();
             let tried = smm::tried_text(records, &split.module, next.entry, job.brief.current.as_deref());
-            match sitting("", slot, level, &(job.text.clone() + &tried + &more), &job.brief, &more) {
+            let text = if had_first > 0 { smm::brief_text(&job.brief, &split.module, &job.more(None), attempts - had_first) } else { job.text.clone() };
+            match sitting("", slot, level, &(text + &tried + &more), &job.brief, &more) {
                 Ok(ended) => {
                     answers += ended.answers;
                     impossible.clone_from(&ended.impossible);
@@ -576,9 +587,6 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 }
                 Err(e) => failed = Some(e),
             }
-        } else if let (Some(code), Some(score)) = (&job.current, job.next.score) {
-            *best.borrow_mut() = Some((score, code.clone()));
-            *left.borrow_mut() = smm::left_over(folder, next.entry);
         }
         // The permuter over the best C so far, once there is some and it doesn't match.
         let permute = |again: bool| -> Option<permuter::Run> {
@@ -1220,10 +1228,12 @@ mod tests {
     #[test]
     fn a_paused_functions_turns_are_counted() {
         let d = tempfile::tempdir().unwrap();
+        smm::keep_built(d.path(), "a.exe", 0x1000, "the decompiler's version", "int f;", &Built::Failed(String::new()), &json!({"step": "first session"}));
         for step in ["first session", "second session", "second session"] {
-            smm::keep_built(d.path(), "a.exe", 0x1000, "answer", "int f;", &Built::Failed(String::new()), &json!({"step": step}));
+            smm::keep_built(d.path(), "a.exe", 0x1000, "answer 1 of 8", "int f;", &Built::Failed(String::new()), &json!({"step": step}));
         }
-        assert_eq!((smm::second_answers(d.path(), "a.exe", 0x1000), smm::second_answers(d.path(), "a.exe", 0x2000)), (2, 0));
+        let had = |entry, step| smm::answers_had(d.path(), "a.exe", entry, step);
+        assert_eq!((had(0x1000, "first session"), had(0x1000, "second session"), had(0x2000, "second session")), (1, 2, 0));
         let dir = d.path().join("small-model").join("permuter");
         std::fs::create_dir_all(&dir).unwrap();
         for (name, passes, to) in [("a.exe_1000.json", 1000, [5, 9]), ("a.exe_1000_2.json", 12, [6, 9])] {
