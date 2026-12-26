@@ -135,8 +135,8 @@ impl Any {
         Some(Self { laid, program, language: Language { wide, ..language }, front, shapes, visual })
     }
 
-    fn source(&self, entry: u32, lifter: &Lifter) -> Result<Source, String> {
-        if let Some(v) = &self.visual
+    fn source(&self, entry: u32, lifter: &Lifter, visual: Option<&Visual>) -> Result<Source, String> {
+        if let Some(v) = visual
             && let Ok(mut s) = v.source(entry, lifter)
         {
             if !v.studied.program.kept {
@@ -274,9 +274,19 @@ impl Any {
 
     /// Every function's source.
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
-        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter))).collect();
+        self.written(lifter, self.visual.as_ref())
+    }
+
+    /// The same by the other front end, where there are two: of what one writes in a way its
+    /// compiler makes other code of, the other may write what was there.
+    pub fn other_way(&self, lifter: &Lifter) -> Vec<Written> {
+        if self.visual.is_some() { self.written(lifter, None) } else { Vec::new() }
+    }
+
+    fn written(&self, lifter: &Lifter, visual: Option<&Visual>) -> Vec<Written> {
+        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter, visual))).collect();
         let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
-        if let Some(v) = &self.visual {
+        if let Some(v) = visual {
             return self.visual_texts(v, all, &sources);
         }
         let mut types = Types::of(&self.program, &sources);
