@@ -517,6 +517,9 @@ impl Front {
                     crate::reals::unordered(&mut out.ssa);
                     crate::copies::split(&mut out.ssa, &p.image);
                 }
+                if self.abi.vectors && self.abi.homes {
+                    crate::idioms::counted(&mut out.ssa);
+                }
                 if self.abi.apart || self.abi.flags || self.abi.vectors {
                     crate::divide::undo(&mut out.ssa);
                     if p.wide {

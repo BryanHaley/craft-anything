@@ -1729,7 +1729,7 @@ impl<'a> Raise<'a> {
                 let (name, gives) = match t {
                     Text::Fill => ("memset", Ty::Void),
                     Text::Copy => ("memcpy", Ty::Void),
-                    Text::Length => ("strlen", INT),
+                    Text::Length => ("strlen", if n.size == 8 { Ty::Int(8, false) } else { INT }),
                     Text::Compare => ("memcmp", INT),
                     Text::Order => ("strcmp", INT),
                 };
