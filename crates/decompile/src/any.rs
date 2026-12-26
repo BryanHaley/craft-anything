@@ -205,6 +205,19 @@ impl Any {
         plain::unfit(&source.body, &source.vars).map_or(Ok(source), |why| Err(why.into()))
     }
 
+    /// Whether a function has `return -1;` between its checks and the rest: `ble` over `li` and `blr`
+    /// that other branches go to.
+    fn leaves_between(&self, entry: u32) -> bool {
+        let Some(f) = self.program.functions.get(&entry) else { return false };
+        let word = |a: u32| self.program.image.u32(a).filter(|_| (f.entry..f.end).contains(&a));
+        let to = |a: u32| word(a).filter(|w| w >> 26 == 16).map(|w| a.wrapping_add((w & 0xfffc) as i16 as u32));
+        let all = || (f.entry..f.end).step_by(4);
+        all().any(|a| {
+            let leaves = word(a + 4).is_some_and(|w| w >> 16 == 0x3860) && word(a + 8) == Some(0x4e80_0020);
+            leaves && to(a) == Some(a + 12) && all().any(|b| to(b) == Some(a + 4))
+        })
+    }
+
     /// Statements as they're written by people, where the compiler changed them.
     fn polish(&self, source: &mut Source) -> Result<(), String> {
         let habits = self.language.habits;
@@ -252,6 +265,9 @@ impl Any {
         }
         if self.front.abi.flags {
             crate::undone::conditions(source);
+            if habits.signs && self.leaves_between(source.entry) {
+                crate::undone::checked_first(source);
+            }
             if !habits.plain {
                 crate::undone::loops(source, self.laid.processor == "powerpc");
             }

@@ -9,6 +9,7 @@ pub fn conditions(s: &mut Source) {
     tree::each_body_mut(&mut s.body, &mut |b| {
         ends_it_first(b);
         either_way(b);
+        same_ends(b);
         one_condition(b, &vars, &once);
         same_tails(b);
     });
@@ -32,6 +33,27 @@ fn sets(b: &[Stmt], v: Var) -> usize {
     let mut n = 0;
     tree::each_stmt(b, &mut |s| n += usize::from(matches!(s, Stmt::Set(x, _) if *x == v)));
     n
+}
+
+/// What both ways end with comes after them.
+fn same_ends(b: &mut Vec<Stmt>) {
+    for k in (0..b.len()).rev() {
+        let Stmt::If(_, yes, no) = &mut b[k] else { continue };
+        let same = yes.iter().rev().zip(no.iter().rev()).take_while(|(x, y)| x == y && matches!(x, Stmt::Do(_) | Stmt::Store(..) | Stmt::Set(..))).count();
+        // Labels and the like stay where they are.
+        if same == 0 || yes.len() == same && no.len() == same {
+            continue;
+        }
+        let end = no.split_off(no.len() - same);
+        yes.truncate(yes.len() - same);
+        if yes.is_empty()
+            && let Stmt::If(c, _, no) = &mut b[k]
+        {
+            let no = std::mem::take(no);
+            b[k] = Stmt::If(c.clone().opposite(), no, Vec::new());
+        }
+        b.splice(k + 1..k + 1, end);
+    }
 }
 
 /// `if (c) { f(); return 1; } g(); return 1;` has one `return` in the source.
@@ -234,4 +256,37 @@ fn ends_it_first(b: &mut Vec<Stmt>) {
     let (Some(stop), Some(Stmt::If(c, yes, _))) = (b.pop(), b.pop()) else { return };
     b.push(Stmt::If(c.opposite(), vec![stop], Vec::new()));
     b.extend(yes);
+}
+
+/// `if (a) { p = q; if (b) { ...; return 0; } } return -2;` with the last `return` before the rest is
+/// a check in a function of its own, which was put in here: `bad = 1; if (a) { p = q; if (b) bad = 0; }
+/// if (bad) return -2; ...; return 0;`.
+pub fn checked_first(s: &mut Source) {
+    let n = s.body.len();
+    let [.., Stmt::If(_, yes, no), Stmt::Return(Some(Expr::Num(..)))] = &s.body[..] else { return };
+    if !no.is_empty() || !matches!(yes.last(), Some(Stmt::Return(_) | Stmt::If(..))) {
+        return;
+    }
+    let bad = s.vars.len();
+    let Some(end) = s.body.pop() else { return };
+    let mut at = &mut s.body[n - 2];
+    // As deep as there's only another question.
+    let rest = loop {
+        let Stmt::If(_, yes, _) = at else { return };
+        let more = yes.split_last().is_some_and(|(l, first)| matches!(l, Stmt::If(_, _, no) if no.is_empty()) && first.iter().all(|x| matches!(x, Stmt::Set(..))));
+        if !more {
+            break std::mem::replace(yes, vec![Stmt::Set(bad, Expr::num(0))]);
+        }
+        let k = yes.len() - 1;
+        at = &mut yes[k];
+    };
+    s.vars.push(Slot { role: Role::Local, ty: Ty::Int(4, true) });
+    s.body.insert(n - 2, Stmt::Set(bad, Expr::num(1)));
+    s.body.push(Stmt::If(Expr::Var(bad), vec![end.clone()], Vec::new()));
+    let leaves = matches!(rest.last(), Some(Stmt::Return(_)));
+    s.body.extend(rest);
+    // What went on past its own end got there too.
+    if !leaves {
+        s.body.push(end);
+    }
 }

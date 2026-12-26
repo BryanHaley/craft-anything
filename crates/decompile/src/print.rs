@@ -1374,6 +1374,11 @@ impl<'a> Printer<'a> {
                         self.e(x, r)
                     }
                 };
+                // Which instruction compares two says whether they have a sign.
+                if self.l.habits.signs && matches!(o, Bin::Eq | Bin::Ne) && [ta, tb].contains(&Ty::Int(4, false)) {
+                    let plain = |s: String| s.strip_prefix("(int)").map_or(s.clone(), |x| format!("(unsigned int){x}"));
+                    return wrap(format!("{} {} {}", plain(self.e(a, r)), o.text(), plain(self.e(b, r + 1))), r);
+                }
                 // As a number, being nothing is something these compilers work out with no jump
                 // only where it's asked this way.
                 if self.l.short

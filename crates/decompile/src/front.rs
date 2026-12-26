@@ -109,6 +109,8 @@ pub struct Built {
     tails: BTreeSet<usize>,
     /// Blocks whose last change of the result's register only put another's value there.
     pub copied: BTreeSet<usize>,
+    /// ARM64 instructions that work on whole registers.
+    long: BTreeSet<u32>,
     /// Blocks after which the result's register has been read since it was last written.
     read: BTreeSet<usize>,
     /// Each way back: where, to what, the stack pointer after it, and the registers callers count on.
@@ -217,6 +219,16 @@ impl Front {
             }
         }
         for o in code.ops.iter_mut().filter(|o| o.code == OpCode::Call) {
+            if named(o, "save") {
+                // `__savegprlr_29` keeps the way back above those from the 29th on.
+                let name = o.ins.first().and_then(|v| p.names.get(&(v.offset as u32))).map_or("", |n| n.as_str());
+                let first = name.rsplit('_').next().and_then(|n| n.parse::<i32>().ok()).filter(|n| (14..32).contains(n));
+                let (link, wide) = (name.contains("lr_"), self.abi.word == 8 || name.contains("fpr"));
+                let bytes = if wide { 8 } else { 4 };
+                if let Some(n) = first.filter(|_| !name.contains("vmx") && !(name.contains("fpr") && self.abi.word == 8)) {
+                    code.kept = (1..=32 - n + i32::from(link)).map(|k| self.base() - k * bytes).collect();
+                }
+            }
             if named(o, "save") || named(o, "rest") {
                 (o.code, o.ins) = (OpCode::Copy, vec![Varnode { space: Space::Const, offset: 0, size: 4 }]);
                 continue;
@@ -627,7 +639,7 @@ impl Front {
                 just_put: if self.abi.spares { crate::keeps::put_before_calls(code, &self.ints) } else { BTreeMap::new() },
                 looked_at: BTreeSet::new(),
                 stored: BTreeSet::new(),
-                saves: BTreeSet::new(),
+                saves: code.kept.iter().copied().collect(),
                 fresh: BTreeMap::new(),
                 lost: None,
                 stops: how.stops,
@@ -694,6 +706,7 @@ impl Front {
                     gives: Gives::Nothing,
                     tails: b.tails,
                     copied: self.carried(code, b.copied),
+                    long: code.instructions.keys().copied().filter(|a| self.abi.name == "arm64" && p.image.u32(*a).is_some_and(|w| w >> 31 == 1)).collect(),
                     read: self.read_since(code),
                     ends: b.ends,
                     undone: BTreeSet::new(),
@@ -1088,7 +1101,9 @@ impl Front {
                                 && s.nodes.iter().enumerate().any(|(j, m)| live.get(j) == Some(&true) && m.addr == n.addr && matches!(m.kind, Kind::Const(_)))
                         };
                         some |= !live[id as usize] && !read(&k) && !used() || put && self.abi.flags;
-                        size = size.max(if n.size > 4 && *c >> 32 != 0 { 8 } else { 4 });
+                        // `mov x0, 0` or `mov w0, 0`.
+                        let long = self.abi.name == "arm64" && b.long.contains(&n.addr);
+                        size = size.max(if n.size > 4 && (*c >> 32 != 0 || long) { 8 } else { 4 });
                     }
                     // Clearing the upper half comes with any change of the lower one.
                     Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => {
@@ -1126,7 +1141,39 @@ impl Front {
             let most = if self.abi.whole && !s.blocks.iter().any(long) { self.abi.address } else { self.abi.word };
             return Gives::Int(n.min(most));
         }
+        // What calls gave is there on every way out: one that wants to give nothing seldom has that.
+        let left = |v: Id| match &s.node(v).kind {
+            Kind::Gave(Loc::Reg(r)) if *r == self.result.0 => match &s.node(s.node(v).ins[0]).kind {
+                Kind::Call(c) => match c.target {
+                    Target::Direct(t) => protos.get(&t).filter(|p| !matches!(p.gives, Gives::Nothing | Gives::Real(_))).map(|_| (s.node(v).ins[0], s.node(v).size)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let ways: Option<Vec<(Id, u32)>> = s.blocks.iter().filter_map(|x| if let End::Return { eax, .. } = x.end { Some(left(s.resolve(eax))) } else { None }).collect();
+        if self.abi.flags
+            && let Some(ways) = ways
+            && ways.iter().any(|w| w.0 != ways[0].0)
+        {
+            return Gives::Int(ways[0].1);
+        }
         if s.regs.st0 >= NOWHERE {
+            return Gives::Nothing;
+        }
+        // As it came on one way and what a call left on another is nothing that was given.
+        let (mut todo, mut seen) = (real.iter().map(|r| r.0).collect::<Vec<Id>>(), BTreeSet::new());
+        let (mut came, mut made) = (false, false);
+        while let Some(v) = todo.pop().map(|v| s.resolve(v)) {
+            match s.node(v).kind {
+                Kind::Phi if seen.insert(v) => todo.extend(&s.node(v).ins),
+                Kind::Entry(_) => came = true,
+                Kind::Phi | Kind::Gave(_) => {}
+                _ => made = true,
+            }
+        }
+        if self.abi.flags && came && !made && !seen.is_empty() {
             return Gives::Nothing;
         }
         look(real, true).map_or(Gives::Nothing, |n| Gives::Real(n.clamp(4, 8)))
@@ -1310,8 +1357,13 @@ impl Front {
                     each_call(&b.ssa, &mut out, &mut sites);
                 }
                 for (t, g) in taken(&b.ssa) {
+                    let own = p.functions.contains_key(&t);
                     if let Some(pr) = out.get_mut(&t).filter(|p| p.name.is_none()) {
-                        pr.gives = self.wider(pr.gives, g);
+                        pr.gives = match (pr.gives, g) {
+                            // Where registers are wider than addresses, not every use says how much was given.
+                            (Gives::Int(m), Gives::Int(n)) if self.abi.whole && !own => Gives::Int(m.min(n)),
+                            (a, b) => self.wider(a, b),
+                        };
                     }
                 }
                 for n in &b.ssa.nodes {

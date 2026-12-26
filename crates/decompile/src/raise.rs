@@ -878,6 +878,8 @@ impl<'a> Raise<'a> {
             Kind::Op(_) if points.len() <= 1 => false,
             // An instruction that changes a place says it once.
             Kind::Op(_) if self.s.step > 1 && self.in_place(id) => false,
+            // Worked out before the ways part, and used on more than one.
+            Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And))) if self.choices.habits.signs && points.iter().all(|p| p.0 != n.block) => true,
             Kind::Op(op) => !self.cheap(id, *op),
             Kind::Text(_) => false,
             Kind::Math(_) | Kind::Pick => phi || points.len() > 1,
@@ -1830,8 +1832,18 @@ impl<'a> Raise<'a> {
                 IntOp::Equal | IntOp::NotEqual if self.choices.habits.signs => {
                     let o = if o == IntOp::Equal { Bin::Eq } else { Bin::Ne };
                     // `cmplwi` and `cmplw`.
-                    let without = self.p.image.u32(n.addr).is_some_and(|w| w >> 26 == 10 || w >> 26 == 31 && w >> 1 & 0x3ff == 32);
-                    if without { Expr::bin(o, self.unsigned(a()), self.unsigned(b())) } else { Expr::bin(o, self.signed(a()), self.signed(b())) }
+                    let word = |k: u32| self.p.image.u32(n.addr.wrapping_sub(4 * k));
+                    let without = |w: u32| w >> 26 == 10 || w >> 26 == 31 && w >> 1 & 0x3ff == 32;
+                    // A branch looks at what the last comparison there said.
+                    let last = word(0).filter(|w| w >> 26 == 16).and_then(|b| {
+                        let own = |w: &u32| (matches!(w >> 26, 10 | 11) || w >> 26 == 31 && matches!(w >> 1 & 0x3ff, 0 | 32)) && w >> 23 & 7 == b >> 18 & 7;
+                        (1..16).map_while(word).find(own)
+                    });
+                    // As a number it's made by taking the first from the second.
+                    if word(0).is_some_and(|w| w >> 26 == 21) && self.s.constant(n.ins[1]).is_none() {
+                        return Expr::bin(o, self.signed(b()), self.signed(a()));
+                    }
+                    if last.or(word(0)).is_some_and(without) { Expr::bin(o, self.unsigned(a()), self.unsigned(b())) } else { Expr::bin(o, self.signed(a()), self.signed(b())) }
                 }
                 IntOp::Equal => two(Bin::Eq),
                 IntOp::NotEqual => two(Bin::Ne),

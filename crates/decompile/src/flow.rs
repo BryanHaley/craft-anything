@@ -40,6 +40,8 @@ pub struct Code {
     /// Instructions that push or pop (the same), and those that say how a comparison came out.
     pub moves: BTreeSet<u32>,
     pub states: BTreeSet<u32>,
+    /// Places below where the stack was that another piece of code keeps registers in.
+    pub kept: Vec<i32>,
 }
 
 /// `rep stos` and `rep movs`, and the bytes each step does.
