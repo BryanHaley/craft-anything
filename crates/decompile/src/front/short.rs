@@ -3,7 +3,7 @@
 
 use super::{Build, Does};
 use crate::pcode::{FloatOp, IntOp, IntSign, OpCode};
-use crate::ssa::{Id, Kind, Loc};
+use crate::ssa::{Id, Kind, Loc, Text};
 
 /// Where a function that does arithmetic finds its two numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,8 @@ enum Takes {
     Fraction,
     /// How many bytes of the stack to give the function, in AX.
     Room,
+    /// Where a structure is copied from and to, on the stack, and its size in CX.
+    Structure,
 }
 
 /// What Borland's and Microsoft's libraries have for numbers of two words, by name: near or far,
@@ -27,6 +29,7 @@ fn known(name: &str) -> Option<(OpCode, Takes)> {
     use IntSign::{Signed, Unsigned};
     if let Some(n) = name.strip_prefix("N_").or_else(|| name.strip_prefix("F_")).and_then(|n| n.strip_suffix('@')) {
         return Some(match n {
+            "SCOPY" => (OpCode::Copy, Takes::Structure),
             "LXMUL" => (OpCode::Int(Multiply), Takes::Registers),
             "LDIV" => (OpCode::Int(Divide(Signed)), Takes::Stack),
             "LUDIV" => (OpCode::Int(Divide(Unsigned)), Takes::Stack),
@@ -68,6 +71,7 @@ pub(super) fn helper(name: &str) -> Option<Does> {
         Takes::Count => &[8, 1],
         Takes::Fraction => &[10],
         Takes::Room => &[],
+        Takes::Structure => &[4, 4],
     };
     Some(Does { op, takes, gives: 8, order: false, turned: false, also: None, unsigned: false, same: 0 })
 }
@@ -85,6 +89,24 @@ impl Build<'_> {
                 let room = self.weave.s.constant(ax).unwrap_or(0) as i32;
                 let sp = self.weave.put(Kind::Stack(depth + up - self.weave.s.step * room), Vec::new(), word, addr);
                 self.weave.keep(Loc::Reg(self.front.sp.0), sp);
+                return;
+            }
+            [4, 4] => {
+                let first = depth + up;
+                let mut place = |k: i32| {
+                    self.passed.extend([first + k, first + k + 4]);
+                    let [at, seg] = [k, k + 4].map(|k| self.weave.now(Loc::Slot(first + k)));
+                    if self.is_near(seg) { at } else { self.weave.put(Kind::Op(OpCode::Piece), vec![seg, at], 2 * word, addr) }
+                };
+                let [from, to] = [0, 8].map(&mut place);
+                let size = register(self, 1);
+                self.weave.effect(Kind::Text(Text::Copy), vec![to, from, size], 0, addr);
+                // It takes them off, and leaves every register but this one.
+                let none = self.weave.put(Kind::Undef, Vec::new(), word, addr);
+                self.weave.keep(Loc::Reg(word), none);
+                let sp = self.weave.put(Kind::Stack(first + 16), Vec::new(), word, addr);
+                self.weave.keep(Loc::Reg(self.front.sp.0), sp);
+                self.fresh.clear();
                 return;
             }
             [4, ..] => {

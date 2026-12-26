@@ -119,7 +119,17 @@ impl Maker {
             let alone = flags.iter().any(whole);
             let rereads = alone || flags.iter().any(|f| f == "-Z");
             let tails = flags.iter().any(|f| optimises(f));
-            return Habits { leaves: true, last: true, alone, tails, rereads, plain: !flags.iter().any(|f| optimises(f)), ..Habits::NONE };
+            return Habits {
+                leaves: true,
+                last: true,
+                merges: true,
+                tests_last: !self.is_visual(),
+                alone,
+                tails,
+                rereads,
+                plain: !flags.iter().any(|f| optimises(f)),
+                ..Habits::NONE
+            };
         }
         let is = |n: &str| self.id.contains(n);
         let ido = self.family == "ido" || self.id.starts_with("ido");
@@ -193,6 +203,8 @@ impl Maker {
                 _ => None,
             },
             alone: false,
+            merges: false,
+            tests_last: false,
             next: gcc && !clang && !since([3, 0]),
             // PowerPC code tells a function whose arguments aren't declared from one that takes just these.
             bare: (gcc && !clang && (modern || processor == "powerpc")).then_some(if x86 && self.family.starts_with("mingw") { "_" } else { "" }),

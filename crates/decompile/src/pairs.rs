@@ -411,7 +411,8 @@ impl Pairs<'_> {
                 let (first, second) = if i < j { (&m, &n) } else { (&n, &m) };
                 let pair = self.sure(first.ins[1], second.ins[1]).or_else(|| {
                     let pair = (second.ins[1], first.ins[1]);
-                    let shown = self.s.step > 1 && (known.contains(&(p, i.min(j))) || self.at_once((x, y), pair, i > j));
+                    let split = matches!(self.s.node(pair.0).kind, Kind::Const(_)) && self.s.put_from.contains(&self.s.node(y).addr);
+                    let shown = self.s.step > 1 && !split && (known.contains(&(p, i.min(j))) || self.at_once((x, y), pair, i > j));
                     (shown && self.can(pair, &mut HashSet::new()).is_some()).then_some(pair)
                 });
                 let Some(pair) = pair else { continue };
@@ -434,6 +435,10 @@ impl Pairs<'_> {
             && match (&h.kind, &l.kind) {
                 (Kind::Load, Kind::Load) => h.at < first && l.at < first,
                 // Two variables beside each other are cleared the same way.
+                (Kind::Const(_), Kind::Const(_)) if [x, y].iter().any(|i| self.s.put_from.contains(&self.s.node(*i).addr)) => {
+                    // One number put in two places from a register: a long one is put there straight.
+                    false
+                }
                 (Kind::Const(_), Kind::Const(_)) => down && self.s.node(y).at > first && apart(self.s, self.s.node(x).ins[0]).0 != From::Stack,
                 (Kind::Gave(_), Kind::Gave(_)) => true,
                 _ => false,

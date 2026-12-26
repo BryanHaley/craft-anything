@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 
 pub struct Weave {
     pub s: Ssa,
+    /// The home of a variable of the source that a place is, where only those are in some.
+    pub home: fn(Loc) -> Option<u32>,
     /// The block being read.
     pub here: usize,
     pub sealed: Vec<bool>,
@@ -47,6 +49,7 @@ impl Weave {
             wide,
             width,
             base: 0,
+            home: |_| None,
             moving: None,
             sp: None,
             only: None,
@@ -115,6 +118,14 @@ impl Weave {
     pub fn keep(&mut self, l: Loc, v: Id) {
         self.write(self.here, l, v);
     }
+    /// Where ways meet: what each of them left in one place.
+    fn meeting(&mut self, l: Loc, size: u32, addr: u32, b: usize) -> Id {
+        let phi = self.s.raw(Kind::Phi, Vec::new(), size, addr, b as u32);
+        if let Some(h) = (self.home)(l) {
+            self.s.held.insert(phi, h);
+        }
+        phi
+    }
 
     pub fn read(&mut self, b: usize, l: Loc) -> Id {
         if let Some(v) = self.s.at_end[b].get(&l) {
@@ -124,7 +135,7 @@ impl Weave {
         let v = if let Some(v) = self.steady(b, l) {
             v
         } else if !self.sealed[b] {
-            let phi = self.s.raw(Kind::Phi, Vec::new(), size, addr, b as u32);
+            let phi = self.meeting(l, size, addr, b);
             self.waiting[b].push((l, phi));
             self.s.blocks[b].phis.push(phi);
             phi
@@ -134,7 +145,7 @@ impl Weave {
             let p = self.s.blocks[b].preds[0];
             self.read(p, l)
         } else {
-            let phi = self.s.raw(Kind::Phi, Vec::new(), size, addr, b as u32);
+            let phi = self.meeting(l, size, addr, b);
             self.s.blocks[b].phis.push(phi);
             self.write(b, l, phi);
             self.finish(b, l, phi);

@@ -231,9 +231,20 @@ pub fn comparisons(s: &mut Ssa) {
     }
 }
 
+/// The number of two words made of a word with its sign, where these are that sign and the word.
+fn widened(s: &Ssa, hi: Id, lo: Id) -> Option<Id> {
+    let h = s.node(hi);
+    let whole = (h.kind == Kind::Op(OpCode::Subpiece) && s.constant(h.ins[1]) == Some(4)).then(|| s.resolve(h.ins[0]))?;
+    let n = s.node(whole);
+    (n.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) && s.resolve(n.ins[0]) == s.resolve(lo)).then_some(whole)
+}
+
 /// How sure it is that two words are the upper and the lower half of one number; less than nothing
 /// when they aren't.
 fn mates(s: &Ssa, hi: Id, lo: Id) -> i32 {
+    if widened(s, hi, lo).is_some() {
+        return 3;
+    }
     let (h, l) = (s.node(hi), s.node(lo));
     let part = |n: &crate::ssa::Node| (n.kind == Kind::Op(OpCode::Subpiece)).then(|| (s.resolve(n.ins[0]), s.constant(n.ins[1])));
     match (&h.kind, &l.kind) {
@@ -372,7 +383,8 @@ fn join(s: &mut Ssa, a: usize, f: &Found) {
         }
     }
     let pairs = [(f.upper.0, f.lower.0), (f.upper.1, f.lower.1)];
-    let whole = pairs.map(|(hi, lo)| crate::pairs::one(s, hi, lo).unwrap_or_else(|| s.derived(OpCode::Piece, vec![hi, lo], 8, lo)));
+    let whole =
+        pairs.map(|(hi, lo)| widened(s, hi, lo).or_else(|| crate::pairs::one(s, hi, lo)).unwrap_or_else(|| s.derived(OpCode::Piece, vec![hi, lo], 8, lo)));
     let mut cond = s.derived(OpCode::Int(f.op), whole.to_vec(), 1, f.upper.0);
     if f.not {
         s.nodes[cond as usize].at = at + 1;

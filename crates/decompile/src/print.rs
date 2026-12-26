@@ -44,6 +44,8 @@ struct Printer<'a> {
     outside: BTreeSet<u32>,
     /// Variables that point to numbers one after another, and what each is ([`Language::short`]).
     elements: BTreeMap<Var, Ty>,
+    /// See [`short::strides`].
+    strides: BTreeMap<usize, i32>,
     /// Places on the stack that are arrays, and of what (the same).
     arrays: BTreeMap<Var, Ty>,
     used: RefCell<BTreeMap<String, String>>,
@@ -82,6 +84,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         loose: BTreeSet::new(),
         outside: BTreeSet::new(),
         elements: BTreeMap::new(),
+        strides: BTreeMap::new(),
         arrays: BTreeMap::new(),
         used: RefCell::default(),
         members: BTreeMap::new(),
@@ -91,6 +94,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         pr.vars.insert(s.entry, t.locals(s));
     }
     if l.short {
+        pr.strides = if !l.far { short::strides(s, t, &pr.vars) } else { BTreeMap::new() };
         pr.elements = if l.far { BTreeMap::new() } else { short::elements(s, &pr.vars) };
         pr.arrays = short::arrays(s);
     }
@@ -527,9 +531,10 @@ impl<'a> Printer<'a> {
 
     /// The structure's name where its fields are needed.
     fn full(&self, l: usize) -> String {
+        let whole = self.strides.get(&l).copied();
         let Some(l) = self.layout(l) else { return String::new() };
         if !self.used.borrow().contains_key(&l.name) {
-            let fields = l.members(&|x| self.star(x), None, self.l);
+            let fields = l.members(&|x| self.star(x), whole, self.l);
             self.used.borrow_mut().insert(l.name.clone(), fields);
         }
         l.name.clone()
@@ -546,7 +551,7 @@ impl<'a> Printer<'a> {
         if self.making || b % self.l.int() != 0 || l.plain.is_some() || self.thing(v).is_some() {
             return None;
         }
-        if l.size() == b as i32 {
+        if self.strides.get(&k).copied().unwrap_or_else(|| l.size()) == b as i32 {
             return Some(self.full(k));
         }
         let name = format!("{}_{b:x}", l.name);
@@ -1110,6 +1115,11 @@ impl<'a> Printer<'a> {
         let s = self.s;
         let mut used = BTreeSet::new();
         outside(&s.body, &mut used);
+        crate::tree::each_stmt(&s.body, &mut |x| {
+            if let Stmt::Here(v) = x {
+                used.remove(v);
+            }
+        });
         self.variables(&used);
     }
 
@@ -1201,17 +1211,28 @@ impl<'a> Printer<'a> {
         }
     }
 
+    fn stored(&self, t: Ty, a: &Expr, e: &Expr) -> String {
+        match self.lvalue(a) {
+            Some((s, _, Some(to))) if t.size() == self.l.word().size() && !t.is_float() => format!("{s} = {}", self.ptr(e, to, 0)),
+            _ => format!("{} = {}", self.at(t, a), self.as_type(e, t)),
+        }
+    }
+
     fn stmt(&mut self, s: &Stmt, depth: usize) {
         match s {
             Stmt::Set(..) => {
                 let t = self.set(s).unwrap_or_default();
                 self.line(depth, &format!("{t};"));
             }
-            Stmt::Store(t, a, e, _)
+            Stmt::Store(t, a, e, n)
                 if self.l.short
+                    && !self.s.anew.contains(n)
                     && let Some((o, by)) = own_change(e, &|x| matches!(x, Expr::At(u, b) if u.size() == t.size() && **b == *a)) =>
             {
-                let t = self.changed(&self.at(*t, a), o, by);
+                let t = match by {
+                    Expr::Num(k @ 2.., _) if o == Bin::Sub && self.s.adds.contains(n) => format!("{} += -{k}", self.at(*t, a)),
+                    by => self.changed(&self.at(*t, a), o, by),
+                };
                 self.line(depth, &format!("{t};"));
             }
             Stmt::Store(t, a, e, _) => {
@@ -1229,11 +1250,8 @@ impl<'a> Printer<'a> {
                     self.line(depth, &t);
                     return;
                 }
-                let t = match self.lvalue(a) {
-                    Some((s, _, Some(to))) if t.size() == self.l.word().size() && !t.is_float() => format!("{s} = {};", self.ptr(e, to, 0)),
-                    _ => format!("{} = {};", self.at(*t, a), self.as_type(e, *t)),
-                };
-                self.line(depth, &t);
+                let t = self.stored(*t, a, e);
+                self.line(depth, &format!("{t};"));
             }
             Stmt::CopySteps(k, n, a, b) => {
                 let c = if *k == 1 { 'B' } else { 'D' };
@@ -1245,7 +1263,11 @@ impl<'a> Printer<'a> {
                 self.line(depth, &t);
             }
             Stmt::Do(e) => {
-                let t = if let Expr::Call(c) = e { self.call(c) + ";" } else { format!("{};", self.e(e, 0)) };
+                let t = match e {
+                    Expr::Choose(c, x, none) if self.l.short && **none == Expr::num(0) => format!("{} ? (void){} : (void)0;", self.e(c, 1), self.e(x, 11)),
+                    Expr::Call(c) => self.call(c) + ";",
+                    e => format!("{};", self.e(e, 0)),
+                };
                 self.line(depth, &t);
             }
             Stmt::If(c, yes, no) => {
@@ -1289,7 +1311,14 @@ impl<'a> Printer<'a> {
                     if c.default {
                         self.line(depth, "default:");
                     }
-                    self.body(&c.body, depth + 1);
+                    let block = matches!(c.body.first(), Some(Stmt::Here(_)));
+                    if block {
+                        self.line(depth + 1, "{");
+                    }
+                    self.body(&c.body, depth + 1 + usize::from(block));
+                    if block {
+                        self.line(depth + 1, "}");
+                    }
                     if c.body.is_empty() {
                         self.line(depth + 1, ";");
                     }
@@ -1311,6 +1340,10 @@ impl<'a> Printer<'a> {
                 self.line(depth, &t);
             }
             Stmt::Goto(l) => self.line(depth, &format!("goto L{l:x};")),
+            Stmt::Here(v) => {
+                let t = format!("{} {};", self.var_type(*v), self.var(*v));
+                self.line(depth, &t);
+            }
             Stmt::Label(l) => self.line(depth.saturating_sub(1), &format!("L{l:x}:;")),
             Stmt::Mark(k, up) => self.line(depth, &format!("// {} {k}", if *up { "+" } else { "-" })),
             Stmt::Give(make) => {
@@ -1517,7 +1550,8 @@ impl<'a> Printer<'a> {
                 {
                     return wrap(format!("{} {} 0", self.var(*v), o.text()), r);
                 }
-                if self.l.short && *o == Bin::Eq && matches!(ta, Ty::Int(4, _)) && matches!(**b, Expr::Num(0, _)) {
+                let byte = matches!(&**a, Expr::Bin(Bin::And, x, _) if self.ty(x).size() == 1);
+                if self.l.short && *o == Bin::Eq && !byte && matches!(ta, Ty::Int(4, _)) && matches!(**b, Expr::Num(0, _)) {
                     return wrap(format!("!{}", self.tight(a)), 11);
                 }
                 // Half a number of two words is sixteen bits, thirty-two here.
@@ -1546,15 +1580,20 @@ impl<'a> Printer<'a> {
                 wrap(s, own)
             }
             Expr::Choose(c, a, b) => wrap(format!("{} ? {} : {}", self.e(c, 1), self.e(a, 1), self.e(b, 0)), 0),
-            Expr::Step(v, up) => {
+            Expr::Step(v, by) => {
+                if let (true, Expr::At(t, a)) = (self.l.short, &**v) {
+                    return self.after(*t, a, *by, rank);
+                }
                 let place = match &**v {
                     Expr::Var(n) => self.var(*n),
                     Expr::At(t, a) => self.at(*t, a),
                     v => self.tight(v),
                 };
-                wrap(format!("({place}){}", if *up { "++" } else { "--" }), 11)
+                wrap(format!("({place}){}", if *by > 0 { "++" } else { "--" }), 11)
             }
             Expr::Assign(v, x) => match &**v {
+                Expr::Var(n) if self.l.short => format!("({})", self.set(&Stmt::Set(*n, (**x).clone())).unwrap_or_default()),
+                Expr::At(t, a) if self.l.short => format!("({})", self.stored(*t, a, x)),
                 Expr::Var(n) => match self.declared(*n) {
                     Some(l) => wrap(format!("({word})({} = {})", self.var(*n), self.ptr(x, l, 0)), 11),
                     None => format!("({} = {})", self.var(*n), self.as_type(x, self.ty(v))),

@@ -217,8 +217,8 @@ pub enum Expr {
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `(v = x)`, where a value is wanted: the place, and what it's given.
     Assign(Box<Expr>, Box<Expr>),
-    /// `v++`, or `v--`: what the place held before.
-    Step(Box<Expr>, bool),
+    /// `v++`, `v--`, or a step of more bytes: what the place held before.
+    Step(Box<Expr>, i64),
     /// A variable's value, and then so much is added to it: `v++`.
     Stepped(Var, i64),
 }
@@ -268,6 +268,8 @@ pub enum Stmt {
     Return(Option<Expr>),
     Goto(u32),
     Label(u32),
+    /// Where a variable is declared, when that isn't at the start of the function.
+    Here(Var),
     Break,
     Continue,
     /// The object that a state looks after begins, or ends.
@@ -338,6 +340,18 @@ pub struct Source {
     pub homes: BTreeMap<Var, u32>,
     /// Variables that are addresses of two words ([`crate::short`]).
     pub far: BTreeSet<Var>,
+    /// Stores, by address, of something worked out from what an instruction before had loaded there.
+    pub anew: BTreeSet<u32>,
+    /// Stores, by address, that add a number below nothing.
+    pub adds: BTreeSet<u32>,
+    /// Each variable is in a register or on the stack, and never in both.
+    pub steady: bool,
+    /// Those that are in one place one after the other: the first, and another.
+    pub one_home: Vec<(Var, Var)>,
+    /// Those of them that are each in a block of its own.
+    pub scoped: BTreeSet<Var>,
+    /// Stores of a number that was in a register, and which.
+    pub kept: BTreeMap<u32, u32>,
     pub gives: Option<Ty>,
     pub member: bool,
     pub fast: bool,

@@ -101,6 +101,11 @@ pub struct Habits {
     pub front: Option<&'static str>,
     /// Every `return` has a way out of its own: what several ways bring to one is one expression.
     pub alone: bool,
+    /// Keeps a variable where the source has it, so a copy of one is a statement: what needs none is
+    /// one variable ([`crate::merge`]).
+    pub merges: bool,
+    /// Puts a loop's test after its body, so one that comes first was an `if` with a `break`.
+    pub tests_last: bool,
     /// Has no `__builtin_va_start` yet, only `__builtin_next_arg`.
     pub next: bool,
     /// `()` says a function takes nothing, as C has it since 2023: one called several ways goes by a
@@ -136,6 +141,8 @@ impl Habits {
         own: Own::Nothing,
         front: None,
         alone: false,
+        merges: false,
+        tests_last: false,
         next: false,
         bare: None,
     };

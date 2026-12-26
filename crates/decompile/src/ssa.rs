@@ -162,6 +162,10 @@ pub struct Ssa {
     pub parted: bool,
     /// Values that are known to have been variables in the source.
     pub variables: BTreeSet<Id>,
+    /// The register each value was put in, where compilers have some for variables alone.
+    pub held: BTreeMap<Id, u32>,
+    /// Stores, by address, of what was in a register, for those compilers.
+    pub put_from: BTreeSet<u32>,
     /// Values kept in an argument's own place on the stack, by which: the source set the argument.
     pub reset: Vec<(Id, i32)>,
     /// Without `code`: instructions that work out an address by themselves.
@@ -355,6 +359,8 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             folds: Vec::new(),
             parted: false,
             variables: BTreeSet::new(),
+            held: BTreeMap::new(),
+            put_from: BTreeSet::new(),
             reset: Vec::new(),
             sums: BTreeSet::new(),
             steps: std::sync::Arc::default(),
@@ -731,6 +737,8 @@ impl Ssa {
         let sub = |s: &Self, k: usize| ains.get(k).map(|i| s.resolve(*i));
         use IntSign::{Signed, Unsigned};
         match op {
+            // One variable put in another.
+            OpCode::Copy if self.variables.contains(&id) => None,
             OpCode::Copy if asize == size => Some(a),
             OpCode::Int(IntOp::Extension(_)) if asize == size => Some(a),
             // An address is the same in a register of either width.
