@@ -236,7 +236,7 @@ fn together(
     let mut more: Vec<String> = if maker.id.starts_with("msvc") {
         // Two may have a function of one name; a sample more than one `main`.
         let all: BTreeSet<String> = read().flat_map(|l| offered(&l)).collect();
-        all.into_iter().chain(["/FORCE".into()]).collect()
+        all.into_iter().chain(["/FORCE:MULTIPLE".into(), "/FORCE:UNRESOLVED".into()]).collect()
     } else {
         vec!["-Wl,--allow-multiple-definition".into()]
     };

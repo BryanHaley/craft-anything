@@ -26,6 +26,9 @@ const NOTHING: &[(&str, u64)] = &[
     ("shel", 0x0009),
 ];
 
+/// What was called last, as it's noted when it never comes back, and how many instructions ago.
+type Called = (u32, u32);
+
 /// What reading one function told.
 #[derive(Debug, Clone, Default)]
 struct Body {
@@ -408,7 +411,7 @@ impl<'a> Finder<'a> {
 
     /// The function called last before something that can't be code: it never comes back.
     fn runs_out(&self, f: &Function, never: &BTreeSet<u32>) -> Option<u32> {
-        let (mut seen, mut todo): (_, Vec<(u32, Option<(u32, u32)>)>) = (BTreeSet::new(), vec![(f.entry, None)]);
+        let (mut seen, mut todo): (_, Vec<(u32, Option<Called>)>) = (BTreeSet::new(), vec![(f.entry, None)]);
         while let Some((mut at, mut last)) = todo.pop() {
             while f.holds(at) && seen.insert(at) {
                 let Some((ops, n)) = self.program.image.from(at).and_then(|b| self.lifter.lift(b.get(..32).unwrap_or(b), u64::from(at)).ok()) else {
