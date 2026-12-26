@@ -143,8 +143,9 @@ pub struct Ssa {
     pub zeroed: BTreeSet<i32>,
     /// A comparison is an instruction of its own: a difference that's looked at was worked out.
     pub apart: bool,
-    /// See [`crate::abi::Abi::single`].
-    pub single: bool,
+    /// Fractions of this many bytes or more are worked on by functions, not by the processor; 0 when
+    /// none are.
+    pub soft: u32,
     /// See [`crate::abi::Abi::flags`].
     pub flags: bool,
     /// The stack pointer's value at the entry.
@@ -319,7 +320,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             steps: std::sync::Arc::default(),
             step: 1,
             fractions: BTreeSet::new(),
-            single: false,
+            soft: 0,
             helped: BTreeSet::new(),
         };
         let mut b = Build {

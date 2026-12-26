@@ -96,19 +96,33 @@ impl Code {
 
     /// Functions the compiler took to come back, whatever they do: there's code behind a call that
     /// nothing else gets to. Read with nothing said to stop.
-    pub fn comes_back(&self) -> BTreeSet<u32> {
+    pub fn comes_back(&self, result: u32, image: &Image) -> BTreeSet<u32> {
         let to = |o: &Op| o.ins.first().filter(|v| v.space == Space::Ram).map(|v| v.offset as u32);
         // Where a jump through a table goes isn't known yet.
         if self.ops.iter().any(|o| o.code == OpCode::BranchIndirect) {
             return BTreeSet::new();
         }
         let jumps = |o: &&Op| matches!(o.code, OpCode::Branch | OpCode::BranchConditional);
-        let reached: BTreeSet<u32> = self.ops.iter().filter(jumps).filter_map(to).collect();
+        // One that takes its target's first instruction along was made to go to that ([`crate::jumps`]).
+        let word = |a: u32| image.u32(a);
+        let own = |o: &&Op| to(o).is_none_or(|a| word(a) != word(o.addr as u32 + 4));
+        let reached: BTreeSet<u32> = self.ops.iter().filter(jumps).filter(own).filter_map(to).collect();
         let behind = |o: &Op| Some(o.addr as u32 + self.instructions.get(&(o.addr as u32))?);
-        // What fills the room to the next function does nothing.
-        let done = |a: u32| self.ops.iter().any(|o| o.addr as u32 >= a && !matches!(o.code, OpCode::Pseudo(_)));
+        // The way out is written at a function's end whether anything gets there or not: more than that
+        // has to be behind the call.
+        let more = |a: u32| {
+            for o in self.ops.iter().filter(|o| o.addr as u32 >= a) {
+                match o.code {
+                    OpCode::Return => return false,
+                    OpCode::Store | OpCode::Call | OpCode::CallIndirect | OpCode::Branch | OpCode::BranchConditional => return true,
+                    _ if o.out.is_some_and(|v| v.space == Space::Register && v.offset as u32 == result) => return true,
+                    _ => {}
+                }
+            }
+            false
+        };
         let calls = self.ops.iter().filter(|o| o.code == OpCode::Call);
-        calls.filter(|o| behind(o).is_some_and(|a| !reached.contains(&a) && done(a))).filter_map(to).collect()
+        calls.filter(|o| behind(o).is_some_and(|a| !reached.contains(&a) && more(a))).filter_map(to).collect()
     }
 
     /// Follow a function's code from its entry; `tables` says where jumps through one go.
@@ -142,6 +156,10 @@ impl Code {
                 if lifter.processor.delay == Some(4) {
                     // One done along with a jump is among the jump's own.
                     for a in (at..at + n).step_by(4) {
+                        // The loads and stores of the unit for fractions.
+                        if image.u32(a).is_some_and(|w| matches!(w >> 26, 0x31 | 0x35 | 0x39 | 0x3d)) {
+                            fractions.insert(at);
+                        }
                         if let Some(whole) = crate::jumps::unaligned(image, lifter, a, (f.entry, f.end)) {
                             loose.insert(at);
                             crate::jumps::instead(image, lifter, a, at, &mut ops, &whole);

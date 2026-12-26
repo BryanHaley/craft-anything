@@ -112,7 +112,19 @@ impl Maker {
         let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || self.id.starts_with("agbcc") || clang;
         let has = |l: &str| flags.iter().any(|f| f == l);
         let level = flags.iter().rev().find_map(|f| f.strip_prefix("-O")).unwrap_or("0");
-        let version: Vec<u32> = self.version.split('.').map_while(|n| n.parse().ok()).collect();
+        // Sony's kits have numbers of their own; the compiler in each says which it is.
+        let own = [
+            ("psyq_2", "2.6.3"),
+            ("psyq3", "2.6.3"),
+            ("psyq4.0", "2.7.2"),
+            ("psyq4.1", "2.7.2"),
+            ("psyq4.3", "2.8.0"),
+            ("psyq4.4", "2.8.1"),
+            ("psyq4.5", "2.91.66"),
+            ("psyq4.6", "2.95.2"),
+        ];
+        let version = own.iter().find(|k| self.id.starts_with(k.0)).map_or(&*self.version, |k| k.1);
+        let version: Vec<u32> = version.split('.').map_while(|n| n.parse().ok()).collect();
         let since = |v: [u32; 2]| version[..] >= v[..];
         let modern = has("-std=c23")
             || has("-std=gnu23")
@@ -149,6 +161,10 @@ impl Maker {
             scales: gcc && !is("clang") && places == Places::Up && !has("-O0"),
             plain: !flags.iter().any(|f| optimises(f)),
             tails: gcc && !has("-O0"),
+            // Seen in small samples: a value kept in one variable is loaded into that one's register.
+            // Seen in small samples of each: 2.96 does it no more.
+            regroups: gcc && !clang && !version.is_empty() && !since([2, 96]),
+            merges: gcc && !clang && !has("-O0") && processor.starts_with("mips"),
             reverses: gcc && !clang && !has("-O0") && !has("-O1") && (processor.starts_with("mips") || !since([4, 0])),
             // Seen by compiling an early `return` against a wrapped body.
             late: match level {

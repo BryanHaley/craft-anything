@@ -1693,6 +1693,19 @@ impl<'a> Raise<'a> {
                     Expr::Call(Box::new(Call { who: Who::Named(name), args: vec![a()], gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }))
                 };
                 match o {
+                    // Its opposite is written as that, so that the same function is asked.
+                    FloatOp::Equal | FloatOp::NotEqual if self.s.soft > 0 && self.node(n.ins[0]).size >= self.s.soft => {
+                        Expr::Cast(INT, Box::new(two(if o == FloatOp::Equal { Bin::Eq } else { Bin::Ne })))
+                    }
+                    // With one side worked out, SGI's compilers have them the other way round.
+                    FloatOp::Equal | FloatOp::NotEqual
+                        if self.choices.habits.numbers && {
+                            let made = |i: Id| matches!(self.node(i).kind, Kind::Op(_));
+                            made(n.ins[0]) != made(n.ins[1])
+                        } =>
+                    {
+                        Expr::bin(if o == FloatOp::Equal { Bin::Eq } else { Bin::Ne }, b(), a())
+                    }
                     FloatOp::Equal => two(Bin::Eq),
                     FloatOp::NotEqual => two(Bin::Ne),
                     FloatOp::LessThan | FloatOp::LessThanOrEqual => {
@@ -2068,6 +2081,12 @@ impl<'a> Raise<'a> {
                         let bare = |c: u64| n.size < 4 && c >> (8 * n.size) == 0 && signed(c, n.size) < 0;
                         let plain = self.s.apart && matches!(self.node(v).kind, Kind::Const(c) if bare(c));
                         let e = if let (true, Expr::Num(c, _)) = (plain, &e) { Expr::Num(c & ((1i64 << (8 * n.size)) - 1), Ty::Int(n.size, false)) } else { e };
+                        // Put there as a fraction is.
+                        let real = match self.node(v).kind {
+                            Kind::Const(c) if self.s.apart && self.s.fractions.contains(&n.addr) && matches!(e, Expr::Num(..)) => fraction(c, n.size),
+                            _ => None,
+                        };
+                        let e = real.map_or(e, |x| Expr::Real(x, n.size));
                         let t = if self.floats.contains(&v) || e.ty(&self.vars).is_float() { Ty::Float(n.size) } else { Ty::Int(n.size, !plain) };
                         let e = match e {
                             Expr::Cast(c, x) if c == t && x.ty(&self.vars).is_float() == t.is_float() => *x,
@@ -2174,7 +2193,7 @@ impl<'a> Raise<'a> {
                     continue;
                 }
                 // As the instructions had them, where the compiler keeps the source's order.
-                if self.s.step > 1 {
+                if self.s.step > 1 || self.s.apart {
                     let when = |v: &Var| {
                         let phi = next.phis.iter().find(|p| self.named[**p as usize] == Some(*v));
                         let extra = phi.map_or(0, |p| self.s.nodes[*p as usize].ins.len() - next.preds.len().min(self.s.nodes[*p as usize].ins.len()));
@@ -2183,7 +2202,9 @@ impl<'a> Raise<'a> {
                             .map_or(0, |n| if n.block as usize == b { n.at } else { 0 })
                     };
                     // Of two copies of one number, the one that's left last was put there first.
-                    sets.reverse();
+                    if self.s.step > 1 {
+                        sets.reverse();
+                    }
                     sets.sort_by_key(|s| when(&s.0));
                 }
                 // Where neither way minds what the other one sets, all are set together.

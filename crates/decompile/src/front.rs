@@ -81,6 +81,8 @@ pub struct Front {
     ring: Vec<Reg>,
     /// See [`crate::language::Habits::last_store`].
     pub last_store: u8,
+    /// See [`crate::language::Habits::merges`].
+    pub merges: bool,
     /// See [`crate::language::Habits::spelled`].
     pub spelled: bool,
     /// See [`crate::language::Habits::echoes`].
@@ -177,6 +179,7 @@ impl Front {
             spares: false,
             numbers: false,
             last_store: 0,
+            merges: false,
             ring: all(abi.ring),
             spelled: false,
             echoes: false,
@@ -544,7 +547,17 @@ impl Front {
     }
 
     fn link(&self, p: &Program, f: &Function, protos: &BTreeMap<u32, Proto>, code: &Code, how: &How) -> Option<Built> {
-        let widths = Rc::new(self.registers(code));
+        let mut widths = self.registers(code);
+        let mentioned: BTreeSet<u32> = widths.keys().copied().collect();
+        if self.abi.apart {
+            // A call changes those for arguments too, whether the code has them or not.
+            for a in &self.ints {
+                if !widths.keys().any(|k| inside(a, *k)) && whole(&widths, *a).0 == a.0 {
+                    widths.insert(a.0, self.abi.word);
+                }
+            }
+        }
+        let widths = Rc::new(widths);
         let blocks = blocks(code);
         let regs = Regs {
             eax: whole(&widths, self.result).0,
@@ -576,7 +589,13 @@ impl Front {
                 guarded: false,
                 zeroed: BTreeSet::new(),
                 apart: self.abi.apart,
-                single: self.abi.single,
+                soft: if self.float.is_none() {
+                    4
+                } else if self.abi.single {
+                    8
+                } else {
+                    0
+                },
                 flags: self.abi.flags,
                 top: self.base(),
                 kept: BTreeMap::new(),
@@ -604,6 +623,7 @@ impl Front {
                 image: &p.image,
                 protos,
                 widths: &widths,
+                mentioned: &mentioned,
                 weave,
                 temps: vec![HashMap::new(); blocks.len()],
                 touched: BTreeMap::new(),
@@ -634,6 +654,8 @@ impl Front {
                 says: None,
                 jumps: Vec::new(),
                 put: HashMap::new(),
+                calls: false,
+                again: Vec::new(),
                 tails: BTreeSet::new(),
                 copied: BTreeSet::new(),
                 ends: Vec::new(),
@@ -664,6 +686,20 @@ impl Front {
             }
             if self.abi.processor.starts_with('x') {
                 crate::bytes::part(&mut b.weave.s);
+            }
+            // One that only the copy was made of was read once.
+            for (first, second) in std::mem::take(&mut b.again) {
+                let s = &mut b.weave.s;
+                let used = |s: &Ssa, id: Id| {
+                    let live = s.live();
+                    s.nodes.iter().enumerate().any(|(k, n)| live[k] && n.ins.iter().any(|i| s.resolve(*i) == id))
+                };
+                if !used(s, first) || !used(s, second) {
+                    s.moved[second as usize] = first;
+                    s.blocks.iter_mut().for_each(|b| b.effects.retain(|e| *e != second));
+                } else {
+                    along(s, code, second);
+                }
             }
             b.weave.s.settle();
             let next = b.extents();
@@ -1160,6 +1196,11 @@ impl Front {
         self.whole_fraction(size) && (self.in_pairs() || self.abi.single) && ends_in_fraction(s)
     }
 
+    /// The register a result is in.
+    pub fn given_back_in(&self) -> u32 {
+        self.result.0
+    }
+
     /// Whether fractions of so many bytes go in the registers for whole numbers.
     fn whole_fraction(&self, size: u32) -> bool {
         self.float.is_none() || self.abi.single && size == 8
@@ -1442,6 +1483,10 @@ impl Front {
                     a.size = if self.abi.word == 8 { a.size.max(b.size) } else { a.size.min(b.size) };
                 }
             }
+            // Where a call has nothing at all in a register, there's no argument in it.
+            let most = pr.most.unwrap_or(usize::MAX);
+            let place = |a: &Param| (0..self.ints.len()).position(|n| self.slot(n, false) == a.slot).unwrap_or(self.ints.len());
+            l.retain(|a| a.float || place(a) < most || most >= self.ints.len());
             pr.params = l;
             pr.agreed = true;
         }
@@ -1456,6 +1501,9 @@ fn each_call(s: &Ssa, out: &mut BTreeMap<u32, Proto>, sites: &mut BTreeMap<u32, 
             pr.format = Some(k);
         } else if c.proto.open && !c.proto.agreed && !c.proto.varargs && c.proto.name.is_none() {
             sites.entry(t).or_default().push(c.proto.params.clone());
+            if let (Some(n), Some(pr)) = (c.proto.most, out.get_mut(&t)) {
+                pr.most = Some(pr.most.map_or(n, |m| m.min(n)));
+            }
         }
     }
 }
@@ -1496,6 +1544,52 @@ fn conversions(text: &str) -> Vec<(u32, bool)> {
         }
     }
     out
+}
+
+/// A value read in the instruction that goes along with a test, and only used on one way from there, was
+/// read on that way.
+fn along(s: &mut Ssa, code: &Code, id: Id) {
+    let (b, addr) = (s.node(id).block as usize, s.node(id).addr);
+    let test = code.ops[code.blocks[b].0.clone()].last().is_some_and(|o| o.code == OpCode::BranchConditional && o.addr as u32 == addr);
+    if !test || s.blocks[b].succs.len() != 2 {
+        return;
+    }
+    // Where each use is: a value that ways bring together is used at the end of its own.
+    let live = s.live();
+    let mut uses = BTreeSet::new();
+    for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+        for (k, i) in n.ins.iter().enumerate().filter(|(_, i)| s.resolve(**i) == id) {
+            let _ = i;
+            uses.insert(if n.kind == Kind::Phi { s.blocks[n.block as usize].preds.get(k).copied().unwrap_or(b) } else { n.block as usize });
+        }
+    }
+    for x in 0..s.blocks.len() {
+        let ends = match s.blocks[x].end {
+            End::Return { eax, edx, st0 } => [eax, edx, st0].iter().any(|v| s.resolve(*v) == id),
+            End::If { cond, .. } => s.resolve(cond) == id,
+            End::Switch { value, .. } => s.resolve(value) == id,
+            _ => false,
+        };
+        if ends {
+            uses.insert(x);
+        }
+    }
+    let from = |start: usize, not: usize| {
+        let (mut todo, mut seen) = (vec![start], BTreeSet::new());
+        while let Some(x) = todo.pop() {
+            if x != not && seen.insert(x) {
+                todo.extend(&s.blocks[x].succs);
+            }
+        }
+        seen
+    };
+    let (x, y) = (s.blocks[b].succs[0], s.blocks[b].succs[1]);
+    let on = [(x, y), (y, x)].into_iter().find(|(t, other)| s.blocks[*t].preds == [b] && !uses.contains(&b) && uses.is_disjoint(&from(*other, *t)));
+    let Some((t, _)) = on.filter(|_| !uses.is_empty() && x != y) else { return };
+    s.blocks[b].effects.retain(|e| *e != id);
+    s.blocks[t].effects.insert(0, id);
+    s.nodes[id as usize].block = t as u32;
+    s.nodes[id as usize].at = 0;
 }
 
 /// Flags a subtraction leaves besides its result compare the result: `if (--n == 0)`.
@@ -1749,10 +1843,10 @@ fn taken_by(s: &Ssa) -> Vec<(Id, Target, Gives)> {
         let Some(w) = size.get(&(k as Id)).copied() else { continue };
         let gives = match l {
             l if l == s.regs.eax && (s.apart || s.flags) && n.size == 8 && s.node(n.ins[0]).size == 4 => {
-                if (s.single || s.regs.st0 >= NOWHERE) && crate::pairs::is_fraction(s, k as Id) { Gives::Real(8) } else { Gives::Long }
+                if (s.soft > 0) && crate::pairs::is_fraction(s, k as Id) { Gives::Real(8) } else { Gives::Long }
             }
             l if l == s.regs.eax && s.flags && s.regs.st0 >= NOWHERE && crate::pairs::is_fraction(s, k as Id) => Gives::Real(w),
-            l if l == s.regs.eax && s.single && w == 8 && crate::pairs::is_fraction(s, k as Id) => Gives::Real(8),
+            l if l == s.regs.eax && s.soft == 8 && w == 8 && crate::pairs::is_fraction(s, k as Id) => Gives::Real(8),
             l if l == s.regs.eax => Gives::Int(w),
             // Two halves used as one number are together by now; anything else there is left over.
             l if l == s.regs.edx && (s.apart || s.flags) => continue,
@@ -2081,7 +2175,13 @@ struct Build<'a> {
     fraction: bool,
     says: Option<bool>,
     /// How many bytes the last thing put in each register had, in this block since the last call.
+    /// The registers the code has in it.
+    mentioned: &'a BTreeSet<u32>,
     put: HashMap<u32, u32>,
+    /// The block being read has a call in it.
+    calls: bool,
+    /// Memory read again: the first value and the second.
+    again: Vec<(Id, Id)>,
     tails: BTreeSet<usize>,
     copied: BTreeSet<usize>,
     ends: Vec<Way>,
@@ -2099,6 +2199,7 @@ impl Build<'_> {
         }
         self.fresh.clear();
         self.spent.clear();
+        self.calls = code.ops[code.blocks[b].0.clone()].iter().any(|o| matches!(o.code, OpCode::Call | OpCode::CallIndirect));
         self.put.clear();
         for k in range.clone() {
             let from = code.ops[k].addr;
@@ -2372,6 +2473,37 @@ impl Build<'_> {
         self.weave.now(Loc::Reg(r))
     }
 
+    /// Whether an operation only copies one register to another that a value is kept in.
+    fn copies(&self, o: &Op) -> bool {
+        let register = |v: &Varnode| v.space == Space::Register && self.front.zero.is_none_or(|z| !inside(&z, v.offset as u32));
+        let from: Vec<&Varnode> = o.ins.iter().filter(|v| register(v)).collect();
+        let nothing = o.ins.iter().all(|v| register(v) || v.space != Space::Const || v.offset == 0);
+        // What's put in a register for a call is only passed.
+        let to =
+            o.out.is_some_and(|v| (!self.front.lost(v.offset as u32) || !self.calls) && from.first().is_some_and(|f| f.offset != v.offset && f.size == v.size));
+        self.front.merges && matches!(o.code, OpCode::Copy | OpCode::Int(IntOp::Add | IntOp::Bitwise(BoolOp::Or))) && from.len() == 1 && nothing && to
+    }
+
+    /// The same memory read once more, where nothing has changed it since a value was read from it.
+    fn read_again(&mut self, v: Id, addr: u32) -> Id {
+        let id = self.weave.s.resolve(v);
+        let n = self.weave.s.node(id).clone();
+        // Read into a wider register.
+        if let Kind::Op(OpCode::Int(IntOp::Extension(_))) = n.kind {
+            let inner = self.read_again(n.ins[0], addr);
+            return if self.weave.s.resolve(inner) == self.weave.s.resolve(n.ins[0]) { v } else { self.weave.put(n.kind, vec![inner], n.size, addr) };
+        }
+        let effects = &self.weave.s.blocks[self.weave.here].effects;
+        let since = effects.iter().rposition(|e| self.weave.s.resolve(*e) == id).map(|k| &effects[k + 1..]);
+        let quiet = since.is_some_and(|l| l.iter().all(|e| self.weave.s.node(*e).kind == Kind::Load));
+        if n.kind != Kind::Load || !quiet || matches!(self.weave.s.node(n.ins[0]).kind, Kind::Stack(_)) {
+            return v;
+        }
+        let again = self.weave.effect(Kind::Load, n.ins, n.size, addr);
+        self.again.push((id, again));
+        again
+    }
+
     fn op(&mut self, o: &Op) {
         let addr = o.addr as u32;
         self.spent.extend(o.ins.iter().filter(|v| v.space == Space::Register).map(|v| v.offset as u32));
@@ -2450,6 +2582,7 @@ impl Build<'_> {
                     let half = self.front.abi.halves && self.image.u32(addr).is_some_and(|w| w >> 31 == 0);
                     self.put.insert(r, if half { out.size.min(4) } else { out.size });
                 }
+                let v = if k == 0 && self.copies(o) { self.read_again(v, addr) } else { v };
                 self.weave.set(l, k, v, addr);
             }
             Space::Ram => {
@@ -2666,7 +2799,7 @@ impl Build<'_> {
     /// How wide the value put in an argument's register since the entry or the last call is.
     fn given(&mut self, r: Reg, addr: u32) -> Option<u32> {
         let (a, w) = whole(self.widths, r);
-        if !self.widths.contains_key(&a) {
+        if !self.mentioned.contains(&a) {
             return None;
         }
         let v = self.weave.get(Loc::Reg(a), 0, w, addr);
@@ -2860,7 +2993,15 @@ impl Build<'_> {
             }
             // Where fractions go elsewhere they aren't counted here.
             let words = |s: &(u32, bool)| if shared && s.1 { 0 } else { s.0.div_ceil(self.front.abi.word) as usize };
-            let n = k + 1 + sizes.iter().map(words).sum::<usize>();
+            let n = if self.front.abi.apart {
+                // Among those without names a fraction goes where a whole number of its size does.
+                sizes.iter().fold(k + 1, |at, s| {
+                    let words = s.0.div_ceil(self.front.abi.word) as usize;
+                    at.next_multiple_of(words) + words
+                })
+            } else {
+                k + 1 + sizes.iter().map(words).sum::<usize>()
+            };
             let ints = proto.params.iter().filter(|a| !a.float).count();
             if ints >= n {
                 let mut seen = 0;
@@ -3137,8 +3278,15 @@ impl Build<'_> {
             let named = std::mem::replace(&mut proto.params, self.guess(to, addr, depth, fewest));
             let have = proto.params.len();
             proto.params.extend(named.into_iter().skip(have));
-            if f.abi.flags {
+            if f.abi.flags || f.abi.apart {
                 self.format(&mut proto, addr);
+            }
+            if f.abi.apart {
+                proto.most = (0..f.ints.len()).find(|n| {
+                    let (a, w) = whole(self.widths, f.ints[*n]);
+                    let v = self.weave.get(Loc::Reg(a), 0, w, addr);
+                    self.nothing(v, &mut BTreeSet::new())
+                });
             }
             if let Some(r) = f.variadic.filter(|r| self.widths.contains_key(&whole(self.widths, *r).0)) {
                 let n = self.register(r.0, 4, addr);
@@ -3171,7 +3319,7 @@ impl Build<'_> {
         }
         // What nothing was put in isn't passed, nor what would come after it, whatever others pass
         // or the function called hands on.
-        if (f.abi.flags || f.abi.apart) && proto.name.is_none() && target != Target::Direct(self.weave.s.entry) {
+        if (f.abi.flags || f.abi.apart) && (proto.name.is_none() || f.abi.apart && proto.varargs) && target != Target::Direct(self.weave.s.entry) {
             let mut ended = [false; 2];
             let passed: Vec<(Param, Id)> = proto.params.iter().copied().zip(ins.split_off(1)).collect();
             let mut stays = |(a, v): &(Param, Id)| {
@@ -3321,8 +3469,28 @@ impl Build<'_> {
         } else {
             let compares =
                 |n: &crate::ssa::Node| matches!(n.kind, Kind::Op(OpCode::Int(IntOp::LessThan(_) | IntOp::LessThanOrEqual(_) | IntOp::Equal | IntOp::NotEqual)));
-            let only = |o: i32| s.nodes.iter().enumerate().all(|(id, n)| !live[id] || compares(n) || !n.ins.iter().any(|i| s.node(*i).kind == Kind::Stack(o)));
-            list.iter().copied().filter(|o| list.range(..*o).next().is_some() && only(*o)).collect()
+            // Through ways that only bring it to the comparison, too.
+            let only = |o: i32| {
+                let (mut some, mut todo, mut seen) = (false, vec![], BTreeSet::new());
+                let uses = |x: &dyn Fn(Id) -> bool| -> Vec<Id> {
+                    (0..s.nodes.len() as Id).filter(|k| live[*k as usize] && s.node(*k).ins.iter().any(|i| x(s.resolve(*i)))).collect()
+                };
+                todo.extend(uses(&|i| s.node(i).kind == Kind::Stack(o)));
+                while let Some(u) = todo.pop() {
+                    if !seen.insert(u) {
+                        continue;
+                    }
+                    if s.node(u).kind == Kind::Phi {
+                        todo.extend(uses(&|i| i == u));
+                    } else if compares(s.node(u)) {
+                        some = true;
+                    } else {
+                        return false;
+                    }
+                }
+                some || self.front.abi.pushes > 0
+            };
+            list.iter().copied().filter(|o| list.range(..*o).next().is_some() && !runs.contains_key(o) && only(*o)).collect()
         };
         list.retain(|o| !ends.contains(o));
         let top = self.front.base();

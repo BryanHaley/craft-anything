@@ -85,7 +85,7 @@ impl Any {
         for f in program.functions.values() {
             let Some(c) = Code::read(&program.image, f, &BTreeMap::new(), &BTreeSet::new(), lifter) else { continue };
             if front.abi.apart {
-                back.extend(c.comes_back());
+                back.extend(c.comes_back(front.given_back_in(), &program.image));
             }
             let to = |o: &crate::pcode::Op| Some(o.ins.first().filter(|_| matches!(o.code, OpCode::Call | OpCode::Branch))?.offset as u32 & !front.abi.odd);
             called.extend(c.ops.iter().filter_map(to));
@@ -116,6 +116,7 @@ impl Any {
         front.plain = language.habits.plain || front.abi.short;
         front.spares = language.habits.spares;
         front.last_store = language.habits.last_store;
+        front.merges = language.habits.merges;
         front.numbers = language.habits.numbers;
         front.spelled = language.habits.spelled;
         front.echoes = language.habits.echoes;
@@ -187,9 +188,14 @@ impl Any {
         raised.shares = self.language.habits.tails;
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
+        if built.ssa.soft > 0 {
+            plain::asked(&mut source.body);
+        }
         if raised.shares && raised.together {
             plain::either(&mut source.body);
             plain::own_endings(&mut source.body);
+            plain::own_tails(&mut source.body);
+            plain::own_values(&mut source.body, self.language.habits.last_store > 0);
             structure::tidy(&mut source.body);
         }
         if self.language.short {
@@ -240,6 +246,9 @@ impl Any {
             tree::each_body_mut(&mut source.body, &mut |b| counted(b));
         }
         picked_at_once(&mut source.body);
+        if habits.numbers {
+            plain::chosen(&mut source.body);
+        }
         plain::empties(&mut source.body);
         if habits.late != Late::Never {
             plain::late(&mut source.body, habits.late == Late::Straight);
@@ -252,11 +261,10 @@ impl Any {
         }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
+        if habits.regroups {
+            tree::each_expr_mut(&mut source.body, &mut plain::regrouped);
+        }
         if whole && never_set(&source) {
-            if std::env::var_os("CRAFT_DUMP").is_some() {
-                eprintln!("{:?} {:?} {:?}", source.vars, source.params, source.places);
-                eprintln!("{:#?}", source.body);
-            }
             return Err("a value whose place wasn't found".into());
         }
         plain::used_results(&mut source.body);

@@ -33,6 +33,17 @@ fn pair(s: &Ssa, id: Id, depth: u32) -> Option<Pair> {
     }
 }
 
+/// The comparison a condition is made of, where a function does it.
+fn asked(s: &Ssa, id: Id, depth: u32) -> Option<FloatOp> {
+    let n = s.node(id);
+    match n.kind {
+        Kind::Op(OpCode::Float(o @ (FloatOp::Equal | FloatOp::NotEqual))) => (s.soft > 0 && s.node(n.ins[0]).size >= s.soft).then_some(o),
+        Kind::Op(OpCode::Float(_)) => None,
+        Kind::Op(_) if depth < 24 => n.ins.iter().find_map(|i| asked(s, *i, depth + 1)),
+        _ => None,
+    }
+}
+
 /// The two numbers a condition asks of whether either isn't one.
 fn both(s: &Ssa, id: Id, depth: u32, out: &mut Vec<Id>) {
     let n = s.node(id);
@@ -99,7 +110,7 @@ fn after(s: &Ssa, id: Id, p: Pair, o: Outcome, seen: &mut HashMap<Id, Option<u64
 }
 
 /// The comparison that's true after just these outcomes.
-fn write(s: &mut Ssa, (x, y): Pair, holds: [bool; 4], like: Id) -> Option<Id> {
+fn write(s: &mut Ssa, (x, y): Pair, holds: [bool; 4], asked: Option<FloatOp>, like: Id) -> Option<Id> {
     let mut one = |o: FloatOp, a: Id, b: Id| s.derived(OpCode::Float(o), vec![a, b], 1, like);
     use FloatOp::{Equal, LessThan, LessThanOrEqual, NotEqual};
     Some(match holds {
@@ -107,7 +118,16 @@ fn write(s: &mut Ssa, (x, y): Pair, holds: [bool; 4], like: Id) -> Option<Id> {
         [true, true, false, false] => one(LessThanOrEqual, x, y),
         [false, false, true, false] => one(LessThan, y, x),
         [false, true, true, false] => one(LessThanOrEqual, y, x),
+        [false, true, false, false] if asked == Some(NotEqual) => {
+            let other = one(NotEqual, x, y);
+            s.derived(OpCode::Bool(BoolOp::Negate), vec![other], 1, like)
+        }
         [false, true, false, false] => one(Equal, x, y),
+        // Which function was asked says which it was in the source.
+        [true, false, true, true] if asked == Some(Equal) => {
+            let same = one(Equal, x, y);
+            s.derived(OpCode::Bool(BoolOp::Negate), vec![same], 1, like)
+        }
         [true, false, true, true] => one(NotEqual, x, y),
         [true, false, true, false] => {
             let (a, b) = (one(LessThan, x, y), one(LessThan, y, x));
@@ -128,7 +148,7 @@ fn write(s: &mut Ssa, (x, y): Pair, holds: [bool; 4], like: Id) -> Option<Id> {
         [false, false, false, false] => s.number(0, 1, like),
         [true, true, true, true] => s.number(1, 1, like),
         _ => {
-            let not = write(s, (x, y), holds.map(|h| !h), like)?;
+            let not = write(s, (x, y), holds.map(|h| !h), asked, like)?;
             s.derived(OpCode::Bool(BoolOp::Negate), vec![not], 1, like)
         }
     })
@@ -182,7 +202,7 @@ pub fn ordered(s: &mut Ssa) {
         if [a, b, c, d].iter().any(|v| *v > 1) {
             continue;
         }
-        if let Some(new) = write(s, p, [a, b, c, d].map(|v| v == 1), id)
+        if let Some(new) = write(s, p, [a, b, c, d].map(|v| v == 1), asked(s, id, 0), id)
             && s.resolve(new) != id
         {
             parts.extend(s.node(id).ins.iter().map(|i| s.resolve(*i)));

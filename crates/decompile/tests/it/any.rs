@@ -246,11 +246,53 @@ fn an_argument_put_back_is_passed() {
     // addiu sp, sp, -24; sw ra, 20(sp); sw s0, 16(sp); beq a0, zero, L; move s0, a0; jal +0x100; li a0, 1;
     // L: jal +0x100; move a0, s0; lw ra, 20(sp); lw s0, 16(sp); jr ra; addiu sp, sp, 24
     let code = [
-        0x27bd_ffe8, 0xafbf_0014, 0xafb0_0010, 0x1080_0003, 0x0080_8021, 0x0c10_0440, 0x2404_0001, 0x0c10_0440, 0x0200_2021, 0x8fbf_0014, 0x8fb0_0010, RETURN,
+        0x27bd_ffe8,
+        0xafbf_0014,
+        0xafb0_0010,
+        0x1080_0003,
+        0x0080_8021,
+        0x0c10_0440,
+        0x2404_0001,
+        0x0c10_0440,
+        0x0200_2021,
+        0x8fbf_0014,
+        0x8fb0_0010,
+        RETURN,
         0x27bd_0018,
     ];
     let s = mips(&code);
     assert!(s.contains("(1);") && s.contains("(a1);"), "{s}");
+}
+
+/// A register copied from one that memory was read into is what's left of reading it twice.
+#[test]
+fn a_copied_read_was_a_second_one() {
+    // lw v0, 0(a0); beq v0, zero, E; move v1, v0; sw v1, 4(a0); E: jr ra; nop
+    let code = [0x8c82_0000, 0x1040_0002, 0x0040_1821, 0xac83_0004, RETURN, 0];
+    let s = with(&code, Habits { merges: true, ..Habits::default() });
+    assert_eq!(s.matches("->field_0").count(), 2, "{s}");
+}
+
+/// A compiler that moves a number from one side of a sum to the other had it on the other.
+#[test]
+fn a_number_goes_back_to_its_side() {
+    // addiu v0, a1, 5; jr ra; addu v0, a0, v0
+    let s = with(&[0x24a2_0005, RETURN, 0x0082_1021], Habits { regroups: true, ..Habits::default() });
+    assert!(s.contains("a1 + 5"), "{s}");
+}
+
+/// Code behind a call that nothing else gets to says that the compiler took the call to come back.
+#[test]
+fn a_call_comes_back_when_code_is_behind_it() {
+    // addiu sp, sp, -24; sw ra, 20(sp); jal +0x20; nop; li v0, 2; lw ra, 20(sp); jr ra; addiu sp, sp, 24; then: b itself; nop
+    let code = [0x27bd_ffe8, 0xafbf_0014, 0x0c10_0408, 0, 0x2402_0002, 0x8fbf_0014, RETURN, 0x27bd_0018, 0x1000_ffff, 0];
+    let bytes = code.iter().flat_map(|w: &u32| w.to_be_bytes()).collect::<Vec<u8>>();
+    let mut l = laid("mips", true, &bytes);
+    l.functions[0].size = 0x20;
+    l.functions.push(Named { at: AT + 0x20, size: 8, name: "g".into(), local: false, shared: false });
+    let lift = lifter("mips").expect("a processor");
+    let s = Any::new(l, None, PLAIN, &lift).expect("a convention").decompile(&lift).remove(0).text.expect("a source");
+    assert!(s.contains("return 2;"), "{s}");
 }
 
 /// Names of the functions a compiler calls for fractions end alike whether they compare or convert.

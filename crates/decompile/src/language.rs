@@ -69,6 +69,10 @@ pub struct Habits {
     pub spelled: bool,
     /// A `return` in the middle goes its own way out, and what comes after doesn't wait for it.
     pub leaves: bool,
+    /// `a + (b + 5)` is worked out as `(a + 5) + b`, and the other way round.
+    pub regroups: bool,
+    /// Memory read twice is read once, and the second time is a copy of the register it's in.
+    pub merges: bool,
     /// A sum of two variables and a number is kept in the order it's written, the number last in
     /// what the compiler makes of `a[i]`.
     pub last: bool,
@@ -103,6 +107,8 @@ impl Habits {
         rereads: false,
         spares: false,
         leaves: false,
+        merges: false,
+        regroups: false,
         last: false,
         echoes: false,
         numbers: false,
