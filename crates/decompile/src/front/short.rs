@@ -69,7 +69,7 @@ pub(super) fn helper(name: &str) -> Option<Does> {
         Takes::Fraction => &[10],
         Takes::Room => &[],
     };
-    Some(Does { op, takes, gives: 8, order: false, turned: false, also: None, unsigned: false })
+    Some(Does { op, takes, gives: 8, order: false, turned: false, also: None, unsigned: false, same: 0 })
 }
 
 impl Build<'_> {

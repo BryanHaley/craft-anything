@@ -15,7 +15,7 @@ pub fn undo(s: &mut Ssa) {
         if d.s.resolve(id) != id || d.s.node(id).size != 4 {
             continue;
         }
-        let found = d.by_product(id).or_else(|| d.by_shift(id)).or_else(|| by_sign(d.s, id)).map(|(x, by, sign)| (x, by, IntOp::Divide(sign)));
+        let found = d.by_product(id).or_else(|| d.by_shift(id)).or_else(|| by_sign(d.s, id)).or_else(|| d.by_carry(id)).map(|(x, by, sign)| (x, by, IntOp::Divide(sign)));
         let found = found.or_else(|| remainder(d.s, id).map(|(x, by)| (x, by, IntOp::Remainder(IntSign::Signed))));
         if let Some((x, by, o)) = found {
             let by = d.s.number(by, 4, id);
@@ -115,6 +115,27 @@ impl Divide<'_> {
         // The numerator may have been halved first.
         let (y, j) = self.shifted(x, IntSign::Unsigned);
         Self::divisor(u128::from(m), 32 + k, k + j).map(|d| (y, d << j, IntSign::Unsigned)).filter(|r| r.1 < 1 << 32)
+    }
+
+    /// `(x >> 3) + (x < 0 && (x & 7) != 0)`: a processor whose shift says whether it lost anything of
+    /// a number below zero has only to add that.
+    fn by_carry(&self, id: Id) -> Option<(Id, u64, IntSign)> {
+        let (IntOp::Add, i, None) = self.op(id)? else { return None };
+        [(i[0], i[1]), (i[1], i[0])].into_iter().find_map(|(q, more)| {
+            let (IntOp::ShiftRight(IntSign::Signed), x, Some(k @ 1..=30)) = self.op(q)? else { return None };
+            let (IntOp::Extension(IntSign::Unsigned), c, _) = self.op(more)? else { return None };
+            let both = self.s.node(c[0]);
+            if both.kind != Kind::Op(OpCode::Bool(BoolOp::And)) {
+                return None;
+            }
+            let below = |c: Id| matches!(self.op(c), Some((IntOp::LessThan(IntSign::Signed), i, Some(0))) if i[0] == x[0]);
+            let lost = |c: Id| match self.op(c) {
+                Some((IntOp::NotEqual, i, Some(0))) => matches!(self.op(i[0]), Some((IntOp::Bitwise(BoolOp::And), j, Some(m))) if j[0] == x[0] && m == (1 << k) - 1),
+                _ => false,
+            };
+            let (a, b) = (self.s.resolve(both.ins[0]), self.s.resolve(both.ins[1]));
+            (below(a) && lost(b) || below(b) && lost(a)).then_some((x[0], 1 << k, IntSign::Signed))
+        })
     }
 
     /// `x < 0 ? x + 7 : x`, whichever way it's put together, and `>> 3`.

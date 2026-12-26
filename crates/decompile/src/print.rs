@@ -292,7 +292,7 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(o, "{}{d};{}", self.l.linkage(), if self.l.visual { format!("\n#pragma intrinsic({n})") } else { String::new() });
             }
         }
-        for n in named.iter().filter(|n| !KNOWN.iter().any(|k| k.0 == **n)) {
+        for n in named.iter().filter(|n| !KNOWN.iter().any(|k| k.0 == **n) && !n.starts_with("__builtin_")) {
             let two = matches!(*n, "pow" | "atan2" | "fmod");
             let _ = writeln!(o, "{}double {n}(double{});", self.l.linkage(), if two { ", double" } else { "" });
             if self.l.visual && !matches!(*n, "ceil" | "floor") {
@@ -422,7 +422,8 @@ impl<'a> Printer<'a> {
         }
         let plain = |f: u32| decls.iter().any(|d| d.0.0 == f && matches!(d.1, Call { who: Who::At { member: false, .. } | Who::Import { .. }, .. }));
         for f in code.iter().filter(|f| !plain(**f) && **f != self.s.entry && !self.p.known.contains_key(f)) {
-            let _ = writeln!(o, "{}{}void {}({});", self.linkage(*f), self.owned(*f), function_name(*f), if self.l.plus { "..." } else { "" });
+            let ours = if self.p.near.contains(f) { self.l.ours } else { "" };
+            let _ = writeln!(o, "{}{}void {}({}){ours};", self.linkage(*f), self.owned(*f), function_name(*f), if self.l.plus { "..." } else { "" });
         }
         for (n, (k, types, gives)) in self.tables.iter().enumerate() {
             let _ = write!(o, "struct V{n} {{ ");

@@ -7,7 +7,7 @@ use crate::field::{Form, Order};
 use crate::flow::Code;
 use crate::image::{Image, Section};
 use crate::laid::{Fix, Laid, Named, processor};
-use crate::pcode::{Lifter, OpCode, Space};
+use crate::pcode::{Lifter, OpCode, Space, Varnode, evaluate};
 use crate::program::Function;
 use object::{BinaryFormat, Object as _, ObjectSection as _, ObjectSymbol as _, SectionKind, SymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,7 +39,9 @@ pub fn read(bytes: &[u8], named: bool) -> Result<Linked, String> {
     let low = f.sections().filter(|s| s.address() > 0).map(|s| s.address()).min().ok_or("no sections")?;
     let base = if coff { f.relative_address_base() } else { 0 };
     // What's added to every address.
-    let shift = if !(0x1_0000..=0x7fff_ffff).contains(&low) { BASE.wrapping_sub(if coff { base } else { low & !0xffff }) } else { 0 };
+    // A program for a machine of 32 bits may be anywhere in them.
+    let most = if f.is_64() || coff { 0x7fff_ffff } else { 0xfff0_0000 };
+    let shift = if !(0x1_0000..=most).contains(&low) { BASE.wrapping_sub(if coff { base } else { low & !0xffff }) } else { 0 };
     let here = |a: u64| a.wrapping_add(shift) as u32;
     let mut out = Linked { shared: f.kind() == object::ObjectKind::Dynamic && f.entry() == 0 || coff && is_dll(bytes), ..Linked::default() };
     let l = &mut out.laid;
@@ -68,6 +70,7 @@ pub fn read(bytes: &[u8], named: bool) -> Result<Linked, String> {
     } else {
         elf(&f, shift, order, &mut out)
     }
+    let mut bases: BTreeMap<&'static str, u32> = BTreeMap::new();
     for s in f.symbols().chain(f.dynamic_symbols()) {
         let name = s.name().unwrap_or("");
         let own = s.kind() == SymbolKind::Text && !s.is_undefined() && s.address() > 0;
@@ -81,8 +84,25 @@ pub fn read(bytes: &[u8], named: bool) -> Result<Linked, String> {
             out.starts.insert(at, end);
             out.laid.functions.push(Named { at, size: s.size() as u32, name: name.into(), local: !s.is_global(), shared: s.is_weak() });
         }
-        if s.name() == Ok("_gp") {
-            out.laid.gp = here(s.address());
+        let register = match name {
+            "_gp" => "gp",
+            "_SDA_BASE_" => "r13",
+            "_SDA2_BASE_" => "r2",
+            _ => continue,
+        };
+        if !s.is_undefined() {
+            bases.insert(register, here(s.address()));
+        }
+    }
+    // MIPS programs say it in a table of the registers they use.
+    if let Some(gp) = f.section_by_name(".reginfo").and_then(|s| order.get(s.data().ok()?, 20, 4)).filter(|v| *v != 0) {
+        bases.entry("gp").or_insert(here(gp));
+    }
+    out.laid.bases = Some(bases);
+    if processor.starts_with("powerpc") {
+        for (at, name) in keepers(&out.laid.image) {
+            out.laid.missing.entry(at).or_insert(name);
+            out.starts.remove(&at);
         }
     }
     Ok(out)
@@ -323,6 +343,7 @@ impl Linked {
     /// then look at what's left over between them.
     pub fn functions(mut self, lifter: &Lifter) -> Laid {
         let l = &mut self.laid;
+        set_at_start(l, lifter);
         let names: BTreeMap<u32, Named> = l.functions.drain(..).map(|f| (f.at, f)).collect();
         let odd = if l.processor == "arm" { !1 } else { !0 };
         let mut starts = self.starts;
@@ -354,6 +375,13 @@ impl Linked {
                         starts.entry(to).or_insert(0);
                     }
                 }
+                // Going on in another function is a jump to it. On x86 there's more to tell those by.
+                for o in c.ops.iter().filter(|o| o.code == OpCode::Branch && !l.processor.starts_with('x')) {
+                    let Some(to) = o.ins.first().filter(|v| v.space == Space::Ram).map(|v| v.offset as u32 & odd) else { continue };
+                    if !(f.entry..f.end).contains(&to) && l.image.is_code(to) && !l.missing.contains_key(&to) {
+                        starts.entry(to).or_insert(0);
+                    }
+                }
             }
         }
         let list: Vec<u32> = starts.keys().copied().collect();
@@ -371,6 +399,120 @@ impl Linked {
         places(l, lifter);
         self.laid
     }
+}
+
+/// What the code a program starts with puts in the registers small data is found from.
+fn set_at_start(l: &mut Laid, lifter: &Lifter) {
+    let names: &[&'static str] = match l.processor {
+        "powerpc" => &["r13", "r2"],
+        p if p.starts_with("mips") => &["gp"],
+        _ => return,
+    };
+    let Some(bases) = l.bases.as_mut() else { return };
+    let wanted: Vec<(&'static str, u64)> =
+        names.iter().filter(|n| !bases.contains_key(*n)).filter_map(|n| Some((*n, lifter.register(n)?.offset))).collect();
+    if wanted.is_empty() || l.image.entry == 0 {
+        return;
+    }
+    let mut known: BTreeMap<(Space, u64), (u64, u32)> = BTreeMap::new();
+    let (mut at, mut back) = (l.image.entry, Vec::new());
+    for _ in 0..600 {
+        let Some(bytes) = l.image.from(at).filter(|_| l.image.is_code(at)) else { break };
+        let Ok((ops, n)) = lifter.lift(bytes.get(..32).unwrap_or(bytes), u64::from(at)) else { break };
+        let mut next = Some(at + n.max(1));
+        for o in &ops {
+            let to = o.ins.first().filter(|v| v.space == Space::Ram).map(|v| v.offset as u32);
+            match o.code {
+                OpCode::Call => {
+                    // Not into a function it's in already, nor far.
+                    if let Some(t) = to.filter(|t| back.len() < 3 && !back.contains(&(at + n)) && l.image.is_code(*t)) {
+                        back.push(at + n);
+                        next = Some(t);
+                    }
+                }
+                OpCode::Branch => next = to.or(next),
+                OpCode::Return | OpCode::BranchIndirect => next = back.pop(),
+                OpCode::BranchConditional | OpCode::Store => {}
+                _ => {
+                    let Some(out) = &o.out else { continue };
+                    let value = |v: &Varnode| match v.space {
+                        Space::Const => Some(v.offset),
+                        _ => known.get(&(v.space, v.offset)).filter(|k| k.1 == v.size).map(|k| k.0),
+                    };
+                    let ins: Option<Vec<u64>> = o.ins.iter().map(value).collect();
+                    let sizes: Vec<u32> = o.ins.iter().map(|v| v.size).collect();
+                    let v = match o.code {
+                        OpCode::Copy => ins.map(|i| i[0]),
+                        OpCode::Load => None,
+                        c => ins.and_then(|i| evaluate(c, &i, &sizes, out.size)),
+                    };
+                    match v {
+                        Some(v) => _ = known.insert((out.space, out.offset), (v, out.size)),
+                        None => _ = known.remove(&(out.space, out.offset)),
+                    }
+                }
+            }
+        }
+        for (name, r) in &wanted {
+            // It takes two instructions, and only the last one's result is near anything.
+            let near = |v: u32| l.image.sections.iter().any(|s| !s.code && v.wrapping_add(0x8000) >= s.va && v.wrapping_sub(0x8000) < s.va + s.size);
+            if let Some((v, 4)) = known.get(&(Space::Register, *r)).copied()
+                && near(v as u32)
+                && v & 0xffff != 0
+            {
+                bases.insert(name, v as u32);
+            }
+        }
+        if wanted.iter().all(|w| bases.contains_key(w.0)) {
+            return;
+        }
+        let Some(a) = next else { break };
+        at = a;
+    }
+}
+
+/// PowerPC code that only keeps registers in memory, or takes them from there, for functions that
+/// have many to keep: one piece of code for all, called at the first register that's wanted. Each
+/// such place with the name GCC's library has for it.
+fn keepers(image: &Image) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for s in image.sections.iter().filter(|s| s.code) {
+        let word = |a: u32| image.u32(a).filter(|_| a < s.va + s.raw);
+        for a in (s.va..s.va + s.raw).step_by(4) {
+            let Some(w) = word(a) else { continue };
+            // `stw`, `lwz`, `stfd`, `lfd`, `std` and `ld`.
+            let (what, bytes) = match (w >> 26, w & 3) {
+                (36, _) => ("savegpr", 4),
+                (32, _) => ("restgpr", 4),
+                (54, _) => ("savefpr", 8),
+                (50, _) => ("restfpr", 8),
+                (62, 0) => ("savegpr", 8),
+                (58, 0) => ("restgpr", 8),
+                _ => continue,
+            };
+            // From the 14th on, each at its own place below what a register points to.
+            if w >> 21 & 31 != 14 || !matches!(w >> 16 & 31, 1 | 11 | 12) || w & 0x8000 == 0 {
+                continue;
+            }
+            let expected = |k: u32| w.wrapping_add(k * (0x20_0000 + bytes));
+            let run = (0..18).take_while(|k| word(a + 4 * k) == Some(expected(*k))).count() as u32;
+            // The way back may be read before the last ones.
+            let rest: Vec<u32> = (run..run + 7).map_while(|k| word(a + 4 * k)).collect();
+            let Some(end) = rest.iter().position(|w| *w == 0x4e80_0020) else { continue };
+            // The way back, kept or taken along, and the stack given back.
+            let along = |w: &u32| {
+                let (kind, first, second) = (w >> 26, w >> 21 & 31, w >> 16 & 31);
+                matches!(kind, 32 | 36 | 58 | 62) && matches!(first, 0 | 12) && matches!(second, 1 | 11 | 12)
+                    || matches!(w, 0x7c08_03a6 | 0x7d88_03a6 | 0x7d61_5b78 | 0x7d81_6378)
+                    || (run..18).any(|k| *w == expected(k))
+            };
+            if run >= 15 && rest[..end].iter().all(along) {
+                let named = if run == 17 { 18 } else { run };
+                out.extend((0..named).map(|k| (a + 4 * k, format!("_{what}_{}", 14 + k))));
+            }
+        }
+    }
+    out
 }
 
 /// The addresses in x86 code, as an object file would have them: places a linker filled in.

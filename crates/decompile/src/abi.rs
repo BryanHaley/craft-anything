@@ -66,6 +66,9 @@ pub struct Abi {
     pub halves: bool,
     /// Arithmetic is done on whole registers, whatever the number in them.
     pub whole: bool,
+    /// Registers for fractions hold eight bytes whatever is in them: one of four is widened as it's
+    /// loaded, and arithmetic on such rounds what it gives.
+    pub singles: bool,
     /// Bits of a code address that say something else (Thumb code).
     pub odd: u32,
     /// 32-bit Visual C++'s, whose functions tell theirs apart by their code ([`crate::shape`]).
@@ -108,6 +111,7 @@ const BASE: Abi = Abi {
     described: false,
     whole: false,
     halves: false,
+    singles: false,
     apart: false,
     short: false,
 };
@@ -187,10 +191,14 @@ const POWERPC: Abi = Abi {
     ],
     link: Some("LR"),
     small: &["r13", "r2"],
+    singles: true,
     flags: true,
     aligned: true,
     ..BASE
 };
+
+/// Code told not to use the processor for fractions.
+const POWERPC_SOFT: Abi = Abi { name: "powerpc-soft", floats: &[], float: None, singles: false, ..POWERPC };
 
 const POWERPC64: Abi = Abi {
     name: "powerpc64-elf",
@@ -243,6 +251,7 @@ pub const ABIS: &[Abi] = &[
     MIPS_EABI,
     Abi { name: "mipsee-eabi", processor: "mipsee", word: 8, upper: None, ..MIPS_EABI },
     POWERPC,
+    POWERPC_SOFT,
     POWERPC64,
     // Registers of eight bytes and addresses of four.
     // The Mac's: room for every argument in a register, and data by way of a table r2 points into.

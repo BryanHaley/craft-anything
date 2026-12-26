@@ -707,6 +707,9 @@ impl<'a> Raise<'a> {
                     let takes = k.takes(if self.p.wide { 8 } else { 4 });
                     todo.extend(n.ins.iter().skip(1).zip(takes).filter(|(_, t)| t.is_float()).map(|(i, _)| *i));
                 }
+                if matches!(n.kind, Kind::Math(crate::bits::TO_UNSIGNED | crate::bits::UNORDERED)) {
+                    todo.extend(&n.ins);
+                }
                 // Where fractions go in whole numbers' registers, only what's done with one tells.
                 if (self.s.apart || self.s.flags)
                     && let Kind::Op(OpCode::Float(o)) = n.kind
@@ -1640,6 +1643,12 @@ impl<'a> Raise<'a> {
                 if *t == Text::Compare { Expr::bin(Bin::Eq, e, Expr::num(0)) } else { e }
             }
             // Compilers know this for what it is, and not every one has a function for it.
+            Kind::Math(crate::bits::TO_UNSIGNED) => Expr::cast(Ty::Int(n.size, false), self.arg(n, 0)),
+            Kind::Math(crate::bits::FROM_UNSIGNED) => Expr::cast(Ty::Float(n.size), self.unsigned(self.arg(n, 0))),
+            Kind::Math(name @ crate::bits::UNORDERED) => {
+                let args = vec![self.arg(n, 0), self.arg(n, 1)];
+                Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: INT, varargs: false, returns: true, addr: n.addr }))
+            }
             Kind::Math(crate::bits::ABSOLUTE) => {
                 let x = self.signed(self.arg(n, 0));
                 let below = Expr::bin(Bin::Lt, x.clone(), Expr::Num(0, x.ty(&self.vars)));
@@ -1818,6 +1827,12 @@ impl<'a> Raise<'a> {
                 IntOp::Multiply => self.linear(n).unwrap_or_else(|| two(Bin::Mul)),
                 IntOp::Divide(s) => self.sided(n, Bin::Div, s, a(), b()),
                 IntOp::Remainder(s) => self.sided(n, Bin::Rem, s, a(), b()),
+                IntOp::Equal | IntOp::NotEqual if self.choices.habits.signs => {
+                    let o = if o == IntOp::Equal { Bin::Eq } else { Bin::Ne };
+                    // `cmplwi` and `cmplw`.
+                    let without = self.p.image.u32(n.addr).is_some_and(|w| w >> 26 == 10 || w >> 26 == 31 && w >> 1 & 0x3ff == 32);
+                    if without { Expr::bin(o, self.unsigned(a()), self.unsigned(b())) } else { Expr::bin(o, self.signed(a()), self.signed(b())) }
+                }
                 IntOp::Equal => two(Bin::Eq),
                 IntOp::NotEqual => two(Bin::Ne),
                 IntOp::LessThan(s) => self.sided(n, Bin::Lt, s, a(), b()),
@@ -2288,7 +2303,7 @@ impl<'a> Raise<'a> {
                         let e = self.value(v);
                         // A small number whose sign isn't spread above it was put in a place with none.
                         let bare = |c: u64| n.size < 4 && c >> (8 * n.size) == 0 && signed(c, n.size) < 0;
-                        let plain = self.s.apart && matches!(self.node(v).kind, Kind::Const(c) if bare(c));
+                        let plain = (self.s.apart || self.s.flags) && matches!(self.node(v).kind, Kind::Const(c) if bare(c));
                         let e = if let (true, Expr::Num(c, _)) = (plain, &e) { Expr::Num(c & ((1i64 << (8 * n.size)) - 1), Ty::Int(n.size, false)) } else { e };
                         let t = if self.floats.contains(&v) || e.ty(&self.vars).is_float() { Ty::Float(n.size) } else { Ty::Int(n.size, !plain) };
                         let e = match e {

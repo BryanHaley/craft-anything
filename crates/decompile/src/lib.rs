@@ -56,6 +56,7 @@ pub mod seen;
 pub mod shape;
 pub mod short;
 pub mod signs;
+pub mod singles;
 pub mod split;
 pub mod ssa;
 pub mod structure;

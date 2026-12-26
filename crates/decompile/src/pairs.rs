@@ -65,8 +65,8 @@ pub fn one(s: &mut Ssa, hi: Id, lo: Id) -> Option<Id> {
 
 /// Whether a value is worked on, or was worked out, as a fraction.
 pub fn is_fraction(s: &Ssa, id: Id) -> bool {
-    let made = |k: &Kind| matches!(k, Kind::Op(OpCode::Float(o)) if !matches!(o, FloatOp::Truncate | FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::IsNaN));
-    let looks = |k: &Kind| matches!(k, Kind::Op(OpCode::Float(o)) if *o != FloatOp::IntToFloat);
+    let made = |k: &Kind| *k == Kind::Math(crate::bits::FROM_UNSIGNED) || matches!(k, Kind::Op(OpCode::Float(o)) if !matches!(o, FloatOp::Truncate | FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::IsNaN));
+    let looks = |k: &Kind| matches!(k, Kind::Math(crate::bits::TO_UNSIGNED | crate::bits::UNORDERED)) || matches!(k, Kind::Op(OpCode::Float(o)) if *o != FloatOp::IntToFloat);
     let (mut todo, mut seen) = (vec![s.resolve(id)], HashSet::new());
     while let Some(v) = todo.pop() {
         if !seen.insert(v) || seen.len() > 32 {

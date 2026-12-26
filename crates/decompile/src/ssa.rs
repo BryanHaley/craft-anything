@@ -745,6 +745,10 @@ impl Ssa {
                 }
                 match akind {
                     // Widening and then going on is one step; so is giving back what was widened.
+                    // Widened and rounded again.
+                    Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) if self.flags && self.node(self.nodes[a as usize].ins[0]).size == size => {
+                        Some(self.resolve(self.nodes[a as usize].ins[0]))
+                    }
                     Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) => {
                         let x = sub(self, 0)?;
                         (self.nodes[x as usize].size <= asize).then(|| self.derived(op, vec![x], size, id))
@@ -1192,7 +1196,7 @@ impl Ssa {
             Kind::Op(OpCode::Bool(_)) => true,
             Kind::Op(OpCode::Int(IntOp::Equal | IntOp::NotEqual | IntOp::LessThan(_) | IntOp::LessThanOrEqual(_) | IntOp::Carry(_) | IntOp::Borrow)) => true,
             Kind::Op(OpCode::Float(FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::IsNaN)) => true,
-            Kind::Text(Text::Compare) => true,
+            Kind::Text(Text::Compare) | Kind::Math(crate::bits::UNORDERED) => true,
             Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And | BoolOp::Or))) if n.size == 1 => self.is_bool(n.ins[0]) && self.is_bool(n.ins[1]),
             _ => false,
         }
@@ -2379,6 +2383,7 @@ pub fn is_float(n: &Node, regs: &Regs) -> bool {
             !matches!(o, FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::IsNaN | FloatOp::Truncate)
         }
         Kind::Gave(l) => *l == regs.st(0),
+        Kind::Math(crate::bits::FROM_UNSIGNED) => true,
         _ => n.size == 10,
     }
 }

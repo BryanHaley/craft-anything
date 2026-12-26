@@ -72,7 +72,8 @@ impl Any {
 
     pub fn new(laid: Laid, convention: Option<&str>, language: Language, lifter: &Lifter) -> Option<Self> {
         let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { laid.convention.unwrap_or(mode(&laid)) };
-        let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
+        let held = |r: &str| laid.bases.as_ref().map_or(Some(laid.gp), |b| b.get(r).copied());
+        let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, &held)?;
         let functions: BTreeMap<u32, Function> = laid
             .functions
             .iter()
@@ -97,7 +98,7 @@ impl Any {
         front.name(&program.names, lifter);
         program.upper_first = front.upper_first;
         if front.abi.flags {
-            let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !laid.missing.contains_key(&x.symbol);
+            let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !matches!(x.form, Form::Branch { .. } | Form::ThumbCall);
             program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
         }
         front.plain = language.habits.plain || front.abi.short;
@@ -107,6 +108,7 @@ impl Any {
         front.spelled = language.habits.spelled;
         front.echoes = language.habits.echoes;
         front.alone = language.habits.alone;
+        front.reads_early = language.habits.reads_early;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_'))).map(|n| *n.0).collect();
@@ -190,7 +192,7 @@ impl Any {
         }
         shape_up(&mut source, &[]);
         let whole = self.laid.processor.starts_with("mips");
-        if habits.plain && whole && !self.front.abi.homes {
+        if habits.plain && (whole || self.front.abi.flags) && !self.front.abi.homes {
             kept_arguments(&mut source);
         }
         if habits.places != Places::Unknown {
@@ -218,6 +220,7 @@ impl Any {
         plain::empties(&mut source.body);
         if !habits.twice {
             plain::once(&mut source.body);
+        plain::known_result(&mut source.body);
         }
         if habits.strict {
             plain::in_order(&mut source.body);
@@ -492,6 +495,14 @@ impl Any {
             let side = |file, at| crate::pool::Side { file, at };
             known &= crate::pool::settle(side(made, at), side(&self.laid, entry), &mut code, original, &|a, b| self.alike(made, a, b));
         }
+        if self.laid.processor == "powerpc" {
+            let side = |file, at| crate::pool::Side { file, at };
+            let same = |x: &Fix, there: u32| self.place(made, x, (at, entry), there, 0, 0).filter(|to| self.laid.fixes.get(&there).is_some_and(|f| f.to() == *to));
+            match crate::pool::found(side(made, at), side(&self.laid, entry), &mut code, original, &same) {
+                Some(l) => goes.extend(l.into_iter().map(|(k, to)| (k, Some(to)))),
+                None => known = false,
+            }
+        }
         let long = code.len().min(original.len());
         let exact = known && code[..long] == original[..long] && padding(&code[long..]) && padding(&original[long..]);
         let a = tokens(made, at, &ours, &|k| goes.get(&k).copied().flatten().map(u64::from).or(Some(u64::MAX)));
@@ -521,6 +532,11 @@ impl Any {
         if x.form == Form::Segment {
             return self.laid.fixes.get(&here).filter(|f| f.form == x.form).map(Fix::to);
         }
+        // The middle of the table of addresses, wherever what's in it is.
+        if matches!(x.form, Form::FarHigh | Form::FarLow) {
+            let table = |l: &Laid, f: &Fix| l.image.section(f.symbol).is_some_and(|s| s.name == crate::pool::TABLE);
+            return self.laid.fixes.get(&here).filter(|f| f.form == x.form && table(made, x) && table(&self.laid, f)).map(Fix::to);
+        }
         // One with no name is known by what's there.
         let to = match self.laid.fixes.get(&here) {
             Some(f) => f.to(),
@@ -534,13 +550,22 @@ impl Any {
         if own(x.to()) {
             return (x.to() - at == to.wrapping_sub(entry)).then_some(to);
         }
+        // A case's address, or how far it is from the table's start.
+        let case = |f: &Fix, step: u32| match f.form {
+            Form::Whole(_) => Some(f.to()),
+            Form::Far(..) if self.laid.processor == "powerpc" => Some(f.to().wrapping_sub(step)),
+            _ => None,
+        };
         let entries = |l: &'_ Laid, a: u32, start: u32| -> Vec<u32> {
             (0..1024)
-                .map_while(|n| l.fixes.get(&a.wrapping_add(u32::from(distance(l)) * n)).filter(|f| matches!(f.form, Form::Whole(_))))
-                .map(|f| f.to().wrapping_sub(start))
+                .map_while(|n| {
+                    let step = u32::from(distance(l)) * n;
+                    l.fixes.get(&a.wrapping_add(step)).and_then(|f| case(f, step))
+                })
+                .map(|to| to.wrapping_sub(start))
                 .collect()
         };
-        if made.fixes.get(&x.to()).is_some_and(|f| matches!(f.form, Form::Whole(_)) && own(f.to())) {
+        if made.fixes.get(&x.to()).and_then(|f| case(f, 0)).is_some_and(own) {
             let (ours, theirs) = (entries(made, x.to(), at), entries(&self.laid, to, entry));
             return theirs.starts_with(&ours).then_some(to);
         }
@@ -669,7 +694,7 @@ fn kept_arguments(s: &mut Source) {
             *reads.entry(*v).or_default() += 1;
         }
     });
-    let own = |p: Var| matches!(s.vars[p], Slot { role: Role::Param(_), ty: Ty::Int(4, _) | Ty::Float(4) }) && reads.get(&p) == Some(&1);
+    let own = |p: Var| matches!(s.vars[p], Slot { role: Role::Param(_), ty: Ty::Int(4 | 8, _) | Ty::Float(4 | 8) }) && reads.get(&p) == Some(&1);
     let mut same: BTreeMap<Var, Var> = BTreeMap::new();
     let mut gone = Vec::new();
     for (k, x) in s.body.iter().enumerate() {
@@ -680,7 +705,7 @@ fn kept_arguments(s: &mut Source) {
                 gone.push(k);
             }
             Stmt::Store(t, Expr::Local(v, 0), Expr::Var(p), _)
-                if own(*p) && t.size() == 4 && matches!(s.vars[*v].role, Role::Object(4)) && !same.contains_key(v) =>
+                if own(*p) && t.size() == s.vars[*p].ty.size() && s.vars[*v].role == Role::Object(t.size()) && !same.contains_key(v) =>
             {
                 same.insert(*v, *p);
                 gone.push(k);
@@ -696,16 +721,16 @@ fn kept_arguments(s: &mut Source) {
         for x in b {
             match x {
                 Stmt::Set(v, _) => *v = same.get(v).copied().unwrap_or(*v),
-                Stmt::Store(t, Expr::Local(v, 0), e, _) if t.size() == 4 && same.contains_key(v) => *x = Stmt::Set(same[v], e.clone()),
+                Stmt::Store(t, Expr::Local(v, 0), e, _) if same.get(v).is_some_and(|p| vars[*p].ty.size() == t.size()) => *x = Stmt::Set(same[v], e.clone()),
                 _ => {}
             }
         }
     });
     tree::each_expr_mut(&mut s.body, &mut |e| match e {
-        Expr::At(t, p) if t.size() == 4 && matches!(&**p, Expr::Local(v, 0) if same.contains_key(v)) => {
+        Expr::At(t, p) if matches!(&**p, Expr::Local(v, 0) if same.get(v).is_some_and(|p| vars[*p].ty.size() == t.size())) => {
             let Expr::Local(v, _) = **p else { return };
             let p = same[&v];
-            *e = if vars[p].ty == *t || vars[p].ty == Ty::Float(4) { Expr::Var(p) } else { Expr::Cast(*t, Box::new(Expr::Var(p))) };
+            *e = if vars[p].ty == *t || vars[p].ty.is_float() { Expr::Var(p) } else { Expr::Cast(*t, Box::new(Expr::Var(p))) };
         }
         Expr::Var(v) | Expr::Local(v, _) => *v = same.get(v).copied().unwrap_or(*v),
         _ => {}

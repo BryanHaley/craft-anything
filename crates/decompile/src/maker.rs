@@ -178,6 +178,8 @@ impl Maker {
                 _ if since([8, 0]) => Late::Always,
                 _ => Late::Never,
             },
+            reads_early: gcc && !matches!(level, "0" | "1" | "g" | "s") && (clang || since([4, 0])),
+            signs: visual && processor == "powerpc64",
             strict: gcc && !matches!(level, "0" | "1" | "g") && (clang || since([3, 0])) && !has("-fno-strict-aliasing"),
             own: match self.convention() {
                 Some("x86-gcc") => Own::Regparm,
@@ -192,7 +194,8 @@ impl Maker {
             },
             alone: false,
             next: gcc && !clang && !since([3, 0]),
-            bare: (gcc && !clang && modern).then_some(if x86 && self.family.starts_with("mingw") { "_" } else { "" }),
+            // PowerPC code tells a function whose arguments aren't declared from one that takes just these.
+            bare: (gcc && !clang && (modern || processor == "powerpc")).then_some(if x86 && self.family.starts_with("mingw") { "_" } else { "" }),
         }
     }
 

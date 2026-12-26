@@ -185,7 +185,7 @@ impl Image {
 
     /// Whether what's there is the same for good: among the code, or put there by a linker.
     pub fn is_fixed(&self, va: u32) -> bool {
-        self.section(va).is_some_and(|s| s.code || s.name == SLOTS || s.name == ".toc")
+        self.section(va).is_some_and(|s| s.code || [SLOTS, ".toc", ".got", crate::pool::TABLE].contains(&s.name.as_str()))
     }
 
     /// Whether a program can only look at what's there.

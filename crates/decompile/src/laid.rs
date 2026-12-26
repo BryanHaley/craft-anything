@@ -64,6 +64,8 @@ pub struct Laid {
     pub fixes: BTreeMap<u32, Fix>,
     /// The value of the register small data is found from.
     pub gp: u32,
+    /// The same for each such register of a linked program, as far as it's known.
+    pub bases: Option<BTreeMap<&'static str, u32>>,
     /// Kinds of relocation that aren't known, and how many.
     pub unknown: BTreeMap<u32, u32>,
     /// The calling convention it says it has, by [`crate::abi::Abi`]'s name.
@@ -253,6 +255,13 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
     if let ("x86" | "arm", Some((a, _))) = (processor, l.missing.iter().find(|m| m.1 == "_GLOBAL_OFFSET_TABLE_")) {
         l.gp = *a;
     }
+    if let ("powerpc", Some((a, _))) = (processor, l.missing.iter().find(|m| m.1 == "_GLOBAL_OFFSET_TABLE_")) {
+        l.gp = *a;
+        // The word in front of it is an instruction, for code that asks where the table is.
+        let offset = l.image.data.len() as u32;
+        l.image.data.extend(0x4e80_0021u32.to_be_bytes());
+        l.image.sections.push(Section { name: "back".into(), va: *a - 4, size: 4, offset, raw: 4, code: true, writable: false });
+    }
     if at > first {
         l.image.sections.push(Section { name: "outside".into(), va: first, size: at - first, offset: 0, raw: 0, code: false, writable: true });
     }
@@ -264,6 +273,9 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
         }
     }
     fill(&mut l, order, at.next_multiple_of(0x1000))?;
+    if l.processor == "powerpc" && l.convention.is_none() && is_soft(&l) {
+        l.convention = Some("powerpc-soft");
+    }
     if family(l.processor) == "mips" {
         find_unnamed(&mut l);
     }
@@ -271,6 +283,15 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
         l.convention = Some("mipsel-soft");
     }
     Ok(l)
+}
+
+/// Whether PowerPC code calls functions for fractions and never has the processor work on one.
+fn is_soft(l: &Laid) -> bool {
+    let fraction = |n: &String| crate::helpers::helper(n).is_some_and(|d| matches!(d.op, crate::pcode::OpCode::Float(_)));
+    // Conversions of whole numbers of eight bytes are called for either way.
+    let calls = l.missing.values().any(|n| fraction(n) && !n.contains("di"));
+    let own = |s: &Section| (s.va..s.va + s.raw).step_by(4).any(|a| l.image.u32(a).is_some_and(|w| matches!(w >> 26, 48..=55 | 59 | 63)));
+    calls && !l.image.sections.iter().filter(|s| s.code).any(own)
 }
 
 /// Whether any MIPS code uses the processor for fractions.
@@ -403,6 +424,10 @@ fn find_fixes(
         }
         let at = base.wrapping_add(offset);
         let mut add = r.addend();
+        // Which table of addresses the way there may need, not a distance.
+        if (family, kind) == ("powerpc", 18) {
+            add = 0;
+        }
         if r.has_implicit_addend() || f.format() == BinaryFormat::Coff {
             add = form.held(order, &l.image.data, (start + offset) as usize).ok_or("a relocation outside its section")?;
             // What such a file has in a branch is counted from the section's start.
@@ -448,7 +473,11 @@ pub(crate) fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String>
         let mut to = x.to();
         if x.slot {
             // One slot does for all of a file's own data within reach of it.
-            let holds = if x.name.is_none() && matches!(x.form, Form::Small(_)) { to.wrapping_add(0x8000) & !0xffff } else { x.symbol };
+            let holds = match (family(l.processor), x.form) {
+                ("mips", Form::Small(_)) if x.name.is_none() => to.wrapping_add(0x8000) & !0xffff,
+                ("powerpc", _) => to,
+                _ => x.symbol,
+            };
             let next = table + 8 * slots.len() as u32;
             to = *slots.entry(holds).or_insert(next);
             if let Form::Far(..) = x.form {

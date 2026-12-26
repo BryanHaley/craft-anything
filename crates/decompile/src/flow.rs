@@ -122,6 +122,9 @@ impl Code {
                     states.extend(crate::short::state(bytes).then_some(at));
                 }
                 crate::jumps::straighten(image, lifter, at, &mut ops, n);
+                if lifter.processor.name == "powerpc" {
+                    crate::jumps::asks_where(image, at, &mut ops);
+                }
                 if lifter.processor.delay == Some(4) {
                     // One done along with a jump is among the jump's own.
                     for a in (at..at + n).step_by(4) {

@@ -491,3 +491,43 @@ fn an_argument_put_back_is_given() {
     let s = mips(&[0x27bd_ffe8, 0xafbf_0014, 0xafb0_0010, 0x0c10_2000, 0x0080_8021, 0x0c10_2400, 0x0200_2021, 0x8fbf_0014, 0x8fb0_0010, RETURN, 0x27bd_0018]);
     assert!(s.contains("sub_00409000(a1)"), "{s}");
 }
+
+const SMALL_DATA: &[u8] = include_bytes!("../data/small_data_ppc.elf");
+
+fn all_of(laid: Laid) -> Vec<Result<String, String>> {
+    let l = lifter("powerpc").expect("a processor");
+    Any::new(laid, None, PLAIN, &l).expect("a convention").decompile(&l).into_iter().map(|w| w.text).collect()
+}
+
+/// A program without names says in its first code where each register of small data points, and has
+/// GCC's code that takes registers back, which no function goes on in.
+#[test]
+fn a_program_says_where_its_small_data_is() {
+    let l = lifter("powerpc").expect("a processor");
+    let laid = craft_anything_decompile::linked::read(SMALL_DATA, false).expect("a program").functions(&l);
+    let bases = laid.bases.clone().expect("a linked program");
+    assert_ne!(bases["r13"], bases["r2"]);
+    let all = all_of(laid);
+    let sources: Vec<&String> = all.iter().flatten().collect();
+    let places = |s: &str| s.match_indices("DAT_").map(|(k, _)| s[k..k + 12].to_string()).collect::<std::collections::BTreeSet<String>>();
+    assert!(sources.iter().any(|s| places(s).len() == 3), "{all:#?}");
+    let many = sources.iter().find(|s| s.contains(" * ")).unwrap_or_else(|| panic!("{all:#?}"));
+    assert!(many.contains("return ") && !many.contains("return sub_"), "{many}");
+}
+
+/// Not knowing where small data is isn't taken for any address.
+#[test]
+fn small_data_from_nowhere_is_an_error() {
+    let l = lifter("powerpc").expect("a processor");
+    let mut laid = craft_anything_decompile::linked::read(SMALL_DATA, false).expect("a program").functions(&l);
+    laid.bases = Some(Default::default());
+    assert!(all_of(laid).iter().any(|t| t.as_ref().is_err_and(|e| e.contains("small data"))));
+}
+
+/// PowerPC code that asks where it is reads the numbers it has there.
+#[test]
+fn code_that_can_be_anywhere_knows_where_it_is() {
+    // mflr r0; bcl 20,31,$+8; .long 0x1234; mflr r9; mtlr r0; lwz r3,0(r9); blr
+    let s = source("powerpc", true, &words(&[0x7c08_02a6, 0x429f_0009, 0x1234, 0x7d28_02a6, 0x7c08_03a6, 0x8069_0000, 0x4e80_0020], true));
+    assert!(!s.contains("sub_00401008") && (s.contains("return 0x1234;") || s.contains("return 4660;")), "{s}");
+}

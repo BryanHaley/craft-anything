@@ -31,6 +31,26 @@ fn twice(ops: &[Op]) -> bool {
     ops.iter().all(quiet) && !ops.iter().filter_map(|o| o.out.as_ref()).filter(|v| v.space == Space::Register).any(reads)
 }
 
+/// PowerPC code that can be anywhere calls the next instruction to learn where it is, or jumps past
+/// a number kept there that way, or calls the one word in front of the table of addresses, which
+/// only comes back: what's left of each is that the link register has the address after it.
+pub fn asks_where(image: &Image, at: u32, ops: &mut Vec<Op>) {
+    const BACK: u32 = 0x4e80_0021;
+    let Some((k, to)) = ops.iter().enumerate().find(|(_, o)| o.code == OpCode::Call).and_then(|(k, o)| Some((k, target(o)?))) else { return };
+    if to == at + 4 {
+        ops.remove(k);
+    } else if (at + 8..=at + 16).contains(&to) && image.u32(to).is_some_and(|w| w & 0xfc1f_ffff == 0x7c08_02a6) {
+        ops[k].code = OpCode::Branch;
+    } else if image.u32(to) == Some(BACK) {
+        // It leaves the address after itself there.
+        ops.remove(k);
+        let own = u64::from(at + 4);
+        for v in ops.iter_mut().flat_map(|o| &mut o.ins).filter(|v| v.space == Space::Const && v.offset == own) {
+            v.offset = u64::from(to + 4);
+        }
+    }
+}
+
 /// Rewrite the operations of the instruction at `at`, `n` bytes with the one that goes with it.
 pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n: u32) {
     let Some(delay) = lifter.processor.delay else { return };

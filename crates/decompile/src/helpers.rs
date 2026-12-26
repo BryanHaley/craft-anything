@@ -15,12 +15,14 @@ pub struct Does {
     pub turned: bool,
     /// What it leaves after its result: the remainder of a division.
     pub also: Option<OpCode>,
-    /// Its argument has no sign, which the operation by itself doesn't say.
+    /// What it takes or gives has no sign, which the operation by itself doesn't say.
     pub unsigned: bool,
+    /// What an order of two whole numbers is when they're the same; one less or more otherwise.
+    pub same: u8,
 }
 
 const fn does(op: OpCode, takes: &'static [u32], gives: u32) -> Option<Does> {
-    Some(Does { op, takes, gives, order: false, turned: false, also: None, unsigned: false })
+    Some(Does { op, takes, gives, order: false, turned: false, also: None, unsigned: false, same: 0 })
 }
 
 /// What the function of that name does; the underscores before it are the format's own business.
@@ -63,7 +65,7 @@ pub fn helper(name: &str) -> Option<Does> {
         "floatsisf" => does(OpCode::Float(IntToFloat), &[4], 4),
         "floatsidf" | "litodp" => does(OpCode::Float(IntToFloat), &[4], 8),
         "floatdisf" => does(OpCode::Float(IntToFloat), &[8], 4),
-        "floatdidf" | "ll_to_d" => does(OpCode::Float(IntToFloat), &[8], 8),
+        "floatdidf" | "ll_to_d" | "cvt_sll_dbl" => does(OpCode::Float(IntToFloat), &[8], 8),
         "floatunsisf" => does(OpCode::Float(IntToFloat), &[4], 4).map(|d| Does { unsigned: true, ..d }),
         "floatunsidf" => does(OpCode::Float(IntToFloat), &[4], 8).map(|d| Does { unsigned: true, ..d }),
         "mulsi3" => does(OpCode::Int(IntOp::Multiply), &[4, 4], 4),
@@ -73,16 +75,30 @@ pub fn helper(name: &str) -> Option<Does> {
         "umodsi3" => does(OpCode::Int(IntOp::Remainder(Unsigned)), &[4, 4], 4),
         "fixsfsi" => does(OpCode::Float(Truncate), &[4], 4),
         "fixdfsi" | "dptoli" => does(OpCode::Float(Truncate), &[8], 4),
+        "fixunssfsi" => does(OpCode::Float(Truncate), &[4], 4).map(|d| Does { unsigned: true, ..d }),
+        // CodeWarrior's, here and below, are only what other projects call them: they were never tried.
+        "fixunsdfsi" | "cvt_fp2unsigned" => does(OpCode::Float(Truncate), &[8], 4).map(|d| Does { unsigned: true, ..d }),
+        "fixsfdi" => does(OpCode::Float(Truncate), &[4], 8),
+        "fixdfdi" => does(OpCode::Float(Truncate), &[8], 8),
+        "fixunssfdi" => does(OpCode::Float(Truncate), &[4], 8).map(|d| Does { unsigned: true, ..d }),
+        "fixunsdfdi" | "cvt_dbl_usll" => does(OpCode::Float(Truncate), &[8], 8).map(|d| Does { unsigned: true, ..d }),
+        "floatundisf" => does(OpCode::Float(IntToFloat), &[8], 4).map(|d| Does { unsigned: true, ..d }),
+        "floatundidf" => does(OpCode::Float(IntToFloat), &[8], 8).map(|d| Does { unsigned: true, ..d }),
+        "unordsf2" => does(OpCode::Float(FloatOp::IsNaN), &[4, 4], 4),
+        "unorddf2" => does(OpCode::Float(FloatOp::IsNaN), &[8, 8], 4),
+        "cmpdi2" => does(OpCode::Int(IntOp::LessThan(Signed)), &[8, 8], 4).map(|d| Does { order: true, same: 1, ..d }),
+        "ucmpdi2" => does(OpCode::Int(IntOp::LessThan(Unsigned)), &[8, 8], 4).map(|d| Does { order: true, same: 1, ..d }),
+        "negdi2" => does(OpCode::Int(IntOp::Negate), &[8], 8),
         "extendsfdf2" | "fptodp" => does(OpCode::Float(FloatToFloat), &[4], 8),
         "truncdfsf2" | "dptofp" => does(OpCode::Float(FloatToFloat), &[8], 4),
         "muldi3" | "ll_mul" => does(OpCode::Int(IntOp::Multiply), &[8, 8], 8),
-        "divdi3" | "ll_div" => does(OpCode::Int(IntOp::Divide(Signed)), &[8, 8], 8),
-        "udivdi3" | "ull_div" => does(OpCode::Int(IntOp::Divide(Unsigned)), &[8, 8], 8),
-        "moddi3" | "ll_rem" => does(OpCode::Int(IntOp::Remainder(Signed)), &[8, 8], 8),
-        "umoddi3" | "ull_rem" => does(OpCode::Int(IntOp::Remainder(Unsigned)), &[8, 8], 8),
-        "ashldi3" => does(OpCode::Int(IntOp::ShiftLeft), &[8, 4], 8),
-        "ashrdi3" => does(OpCode::Int(IntOp::ShiftRight(Signed)), &[8, 4], 8),
-        "lshrdi3" => does(OpCode::Int(IntOp::ShiftRight(Unsigned)), &[8, 4], 8),
+        "divdi3" | "ll_div" | "div2i" => does(OpCode::Int(IntOp::Divide(Signed)), &[8, 8], 8),
+        "udivdi3" | "ull_div" | "div2u" => does(OpCode::Int(IntOp::Divide(Unsigned)), &[8, 8], 8),
+        "moddi3" | "ll_rem" | "mod2i" => does(OpCode::Int(IntOp::Remainder(Signed)), &[8, 8], 8),
+        "umoddi3" | "ull_rem" | "mod2u" => does(OpCode::Int(IntOp::Remainder(Unsigned)), &[8, 8], 8),
+        "ashldi3" | "shl2i" => does(OpCode::Int(IntOp::ShiftLeft), &[8, 4], 8),
+        "ashrdi3" | "shr2i" => does(OpCode::Int(IntOp::ShiftRight(Signed)), &[8, 4], 8),
+        "lshrdi3" | "shr2u" => does(OpCode::Int(IntOp::ShiftRight(Unsigned)), &[8, 4], 8),
         "ll_lshift" => does(OpCode::Int(IntOp::ShiftLeft), &[8, 8], 8),
         "ll_rshift" => does(OpCode::Int(IntOp::ShiftRight(Signed)), &[8, 8], 8),
         "ull_rshift" => does(OpCode::Int(IntOp::ShiftRight(Unsigned)), &[8, 8], 8),
@@ -101,6 +117,7 @@ fn arm(name: &str) -> Option<Does> {
             "le" => (FloatOp::LessThanOrEqual, false),
             "gt" => (FloatOp::LessThan, true),
             "ge" => (FloatOp::LessThanOrEqual, true),
+            "un" => (FloatOp::IsNaN, false),
             _ => return None,
         };
         return does(OpCode::Float(op), takes, 4).map(|d| Does { turned, ..d });
@@ -133,6 +150,18 @@ fn arm(name: &str) -> Option<Does> {
         "ui2d" => "floatunsidf",
         "f2iz" => "fixsfsi",
         "d2iz" => "fixdfsi",
+        "f2uiz" => "fixunssfsi",
+        "d2uiz" => "fixunsdfsi",
+        "f2lz" => "fixsfdi",
+        "d2lz" => "fixdfdi",
+        "f2ulz" => "fixunssfdi",
+        "d2ulz" => "fixunsdfdi",
+        "l2f" => "floatdisf",
+        "l2d" => "floatdidf",
+        "ul2f" => "floatundisf",
+        "ul2d" => "floatundidf",
+        "lcmp" => return helper("cmpdi2").map(|d| Does { same: 0, ..d }),
+        "ulcmp" => return helper("ucmpdi2").map(|d| Does { same: 0, ..d }),
         "f2d" => "extendsfdf2",
         "d2f" => "truncdfsf2",
         _ => return None,

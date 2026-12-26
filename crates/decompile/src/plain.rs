@@ -566,6 +566,21 @@ pub fn once(body: &mut Vec<Stmt>) {
     });
 }
 
+/// `v = 0; if (c) { ...; return v; } return 0;` gives back the variable both times: a compiler
+/// knows what's in it on the way past the branch.
+pub fn known_result(body: &mut Vec<Stmt>) {
+    each_body_mut(body, &mut |b| {
+        let [before @ .., Stmt::If(_, yes, no), Stmt::Return(Some(last @ Expr::Num(..)))] = &mut b[..] else { return };
+        let (true, Some(Stmt::Return(Some(Expr::Var(v))))) = (no.is_empty() && yes.len() > 1, yes.last()) else { return };
+        let v = *v;
+        let set = before.iter().rev().map_while(|s| if let Stmt::Set(x, e) = s { Some((*x, e)) } else { None }).find(|s| s.0 == v);
+        if set.is_some_and(|(_, e)| e == last) {
+            yes.pop();
+            *last = Expr::Var(v);
+        }
+    });
+}
+
 /// Two parts of one structure copied one after the other go in the order they lie: which goes
 /// first in the instructions is the scheduler's choice.
 pub fn in_order(body: &mut Vec<Stmt>) {

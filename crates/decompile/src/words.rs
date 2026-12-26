@@ -38,7 +38,8 @@ pub fn wide(s: &Ssa, whole: bool) -> Vec<bool> {
                 Kind::Load | Kind::Store => true,
                 Kind::Const(c) => !is_low(*c) && !(whole && c >> 32 == 0),
                 Kind::Op(OpCode::Int(IntOp::Extension(sign))) => !whole && *sign == IntSign::Unsigned && s.node(n.ins[0]).size == 4,
-                Kind::Op(op) if whole && works(op) => false,
+                // Two halves to turn round in one instruction are looked at in part.
+                Kind::Op(op) if whole && (works(op) || *op == OpCode::Piece) => false,
                 Kind::Op(op) => !matches!(op, OpCode::Copy | OpCode::Int(IntOp::Bitwise(_))),
                 _ => false,
             };
@@ -89,6 +90,7 @@ pub fn shrink(s: &mut Ssa, whole: bool) {
                 s.nodes[new as usize].at = n.at;
                 new
             }
+            Kind::Op(OpCode::Piece) if s.node(n.ins[1]).size == 4 => s.resolve(n.ins[1]),
             Kind::Op(op @ OpCode::Int(IntOp::Extension(_))) => {
                 let x = s.resolve(n.ins[0]);
                 if s.node(x).size == 4 {
@@ -150,6 +152,26 @@ pub fn shrink(s: &mut Ssa, whole: bool) {
             End::Return { eax, edx, st0 } => [eax, edx, st0].into_iter().for_each(turn),
             End::Switch { value, .. } => [value].into_iter().for_each(turn),
             _ => {}
+        }
+    }
+    s.settle();
+}
+
+/// One value for what one instruction worked out, where its halves were looked at apart.
+pub fn once(s: &mut Ssa) {
+    let live = s.live();
+    let mut seen: std::collections::HashMap<(u32, u32, String), Id> = std::collections::HashMap::new();
+    for id in (0..live.len()).filter(|k| live[*k]).map(|k| k as Id) {
+        let n = s.node(id);
+        if s.resolve(id) != id || !matches!(n.kind, Kind::Op(OpCode::Int(_) | OpCode::Subpiece)) {
+            continue;
+        }
+        let ins: Vec<String> =
+            n.ins.iter().map(|i| s.constant(*i).map_or_else(|| s.resolve(*i).to_string(), |c| format!("#{c}"))).collect();
+        let key = (n.addr, n.size, format!("{} {:?} {ins:?}", n.block, n.kind));
+        match seen.get(&key) {
+            Some(first) => s.moved[id as usize] = *first,
+            None => _ = seen.insert(key, id),
         }
     }
     s.settle();

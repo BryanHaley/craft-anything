@@ -172,6 +172,8 @@ impl Graph {
                 Who::At { at, .. } if own.contains(at) => (self.id(Term::Gives(*at)), 0),
                 _ => return None,
             },
+            // One of an array of them is what the array's start points to.
+            Expr::Bin(Bin::Add, x, y) if scaled(y) => return self.of(x, s, own),
             Expr::Bin(..) => {
                 let (x, k) = apart(e);
                 if k == 0 {
@@ -182,6 +184,16 @@ impl Graph {
             }
             _ => return None,
         })
+    }
+}
+
+/// Whether an expression is how far into an array something is: a number of whole elements.
+fn scaled(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(t, x) => !t.is_float() && scaled(x),
+        Expr::Bin(Bin::Mul, _, n) => matches!(**n, Expr::Num(3.., _)),
+        Expr::Bin(Bin::Shl, _, n) => matches!(**n, Expr::Num(2.., _)),
+        _ => false,
     }
 }
 
@@ -578,6 +590,7 @@ impl Types {
             Expr::This => self.class(s.entry),
             Expr::Global(a) => self.globals.get(a).copied(),
             Expr::Cast(t, x) if t.size() == self.word && !t.is_float() => self.points(x, s, vars, more),
+            Expr::Bin(Bin::Add, x, y) if scaled(y) => self.points(x, s, vars, more),
             Expr::Call(c) => self.gives.get(&callee(c)?).copied(),
             Expr::At(t, a) if t.size() == self.word && !t.is_float() => {
                 if let Some(v) = parameter(a, s) {

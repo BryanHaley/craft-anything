@@ -88,6 +88,11 @@ pub struct Habits {
     /// Keeps a `static` function from being put in its callers, where the compiler knows how.
     pub apart: &'static str,
     pub late: Late,
+    /// Memory read on one way and written on the other is read on the way it wasn't yet, to have it
+    /// where they meet: the source reads it there.
+    pub reads_early: bool,
+    /// Compares unsigned numbers and pointers as such even when it only asks whether they're the same.
+    pub signs: bool,
     /// Takes numbers of different sizes to be at different places.
     pub strict: bool,
     pub own: Own,
@@ -125,6 +130,8 @@ impl Habits {
         twice: false,
         apart: "",
         late: Late::Never,
+        signs: false,
+        reads_early: false,
         strict: false,
         own: Own::Nothing,
         front: None,

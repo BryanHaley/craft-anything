@@ -25,6 +25,9 @@ pub enum Form {
     Small(u8),
     /// The whole distance from the table of addresses, whose address a register holds.
     Base,
+    /// Half of the distance from the place, upper or lower; the lower half is added as a signed number.
+    FarHigh,
+    FarLow,
     /// As these two, for a number of whole words: the two lowest bits are the instruction's.
     LowWords,
     SmallWords,
@@ -80,7 +83,7 @@ impl Form {
             Self::Branch { word, .. } | Self::High { word, .. } => word,
             Self::Segment => 2,
             Self::Nothing => 0,
-            Self::LowWords | Self::SmallWords => 2,
+            Self::LowWords | Self::SmallWords | Self::FarHigh | Self::FarLow => 2,
             _ => 4,
         }
     }
@@ -92,7 +95,7 @@ impl Form {
             Self::Whole(n) | Self::Far(n, _) => (1 << (8 * u32::from(n))) - 1,
             Self::Base => 0xffff_ffff,
             Self::Branch { mask, .. } => u64::from(mask),
-            Self::High { .. } | Self::Low(_) | Self::Small(_) => 0xffff,
+            Self::High { .. } | Self::Low(_) | Self::Small(_) | Self::FarHigh | Self::FarLow => 0xffff,
             Self::LowWords | Self::SmallWords => 0xfffc,
             Self::SmallBase => 0x1f_ffff,
             Self::ThumbCall => 0x07ff_2fff,
@@ -129,6 +132,8 @@ impl Form {
             }
             Self::High { round, .. } => u64::from(to.wrapping_add(if round { 0x8000 } else { 0 }) >> 16),
             Self::Low(_) | Self::LowWords => u64::from(to),
+            Self::FarHigh => ((far(0) + 0x8000) >> 16) as u64,
+            Self::FarLow => far(0) as u64,
             Self::Small(_) | Self::SmallWords | Self::Base => u64::from(to.wrapping_sub(gp)),
             Self::SmallBase => u64::from(to.wrapping_sub(gp) & 0xffff) | 13 << 16,
             Self::ThumbCall => {
@@ -199,7 +204,7 @@ impl Form {
                 Part::High12(((i64::from(place >> 12) + v) << 12) as u32)
             }
             Self::InPage(s) => Part::Low12((w >> 10 & 0xfff) as u32 as u16 * (1 << s)),
-            Self::Nothing | Self::Segment => return None,
+            Self::Nothing | Self::Segment | Self::FarHigh | Self::FarLow => return None,
         })
     }
 
@@ -215,7 +220,7 @@ impl Form {
             }
             Self::High { .. } => ((w & 0xffff) << 16) as i64,
             Self::Low(_) | Self::Small(_) => sign(w & 0xffff, 16),
-            Self::Segment => 0,
+            Self::Segment | Self::FarHigh | Self::FarLow => 0,
             _ => match self.read(o, b, at, 0, 0)? {
                 Part::Whole(v) => i64::from(v as i32),
                 Part::High(v, _) => i64::from(v) << 16,
@@ -285,7 +290,10 @@ pub fn elf(machine: &str, kind: u32) -> Option<(Form, bool)> {
         ("powerpc", 3 | 4) => here(Low(2)),
         ("powerpc", 5) => here(High { word: 2, round: false }),
         ("powerpc", 6) => here(High { word: 2, round: true }),
-        ("powerpc", 10 | 18) => here(branch(4, 0x3ff_fffc, 2, 0)),
+        ("powerpc", 14) => slot(Small(2)),
+        ("powerpc", 250) => here(Form::FarLow),
+        ("powerpc", 252) => here(Form::FarHigh),
+        ("powerpc", 10 | 18 | 23) => here(branch(4, 0x3ff_fffc, 2, 0)),
         ("powerpc", 11) => here(branch(4, 0xfffc, 2, 0)),
         ("powerpc", 26) => here(Far(4, 0)),
         ("powerpc", 32) => here(Small(2)),

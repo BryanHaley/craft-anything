@@ -14,6 +14,17 @@ fn mask(size: u32) -> u64 {
 /// The name [`Kind::Math`] has for a whole number without its sign.
 pub const ABSOLUTE: &str = "absolute";
 
+/// The same for a fraction made a whole number without a sign, and the other way.
+pub const TO_UNSIGNED: &str = "to unsigned";
+pub const FROM_UNSIGNED: &str = "from unsigned";
+
+/// Whether either of two fractions isn't a number, by the name GCC has for it.
+pub const UNORDERED: &str = "__builtin_isunordered";
+
+/// And for how two whole numbers compare: less than nothing, nothing or more.
+pub const ORDER: &str = "order";
+pub const ORDER_UNSIGNED: &str = "order unsigned";
+
 fn an_op(k: &Kind) -> Option<OpCode> {
     if let Kind::Op(o) = k { Some(*o) } else { None }
 }
@@ -79,6 +90,12 @@ impl Ssa {
         if let Some(x) = self.across(op, a, b, n.size, id) {
             return Some(x);
         }
+        if let Some(x) = self.told(op, a, b, id) {
+            return Some(x);
+        }
+        if let Some(x) = self.as_condition(op, id) {
+            return Some(x);
+        }
         // A processor only looks at as much of a count as there are places to go.
         if let OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(_)) = op {
             let wide = self.node(b);
@@ -108,6 +125,17 @@ impl Ssa {
                     return Some(self.number(0, size, id));
                 }
                 match an.kind {
+                    // Bits put in a wider register before they're moved.
+                    Kind::Op(OpCode::Int(IntOp::Extension(Unsigned))) if an_op(&self.node(an.ins[0]).kind) == Some(or) => {
+                        let small = self.node(an.ins[0]).size;
+                        let moved = self.derived(op, vec![an.ins[0], b], small, id);
+                        Some(self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![moved], size, id))
+                    }
+                    Kind::Op(o) if o == and && let Some(m) = self.constant(an.ins[1]) => {
+                        let moved = self.derived(op, vec![an.ins[0], b], size, id);
+                        let m = self.number(m >> c, size, id);
+                        Some(self.derived(and, vec![moved, m], size, id))
+                    }
                     Kind::Op(o) if o == or => {
                         let side = (0..2).find(|s| self.may(an.ins[*s], 0) >> c == 0)?;
                         Some(self.derived(op, vec![an.ins[1 - side], b], size, id))
@@ -143,6 +171,17 @@ impl Ssa {
                         let side = (0..2).find(|s| can[*s] & !c == 0 && self.is_bit(an.ins[*s]))?;
                         let rest = self.derived(op, vec![an.ins[1 - side], b], size, id);
                         Some(self.derived(OpCode::Int(IntOp::Bitwise(o)), vec![rest, an.ins[side]], size, id))
+                    }
+                    // Up and down again, and no bit left that went out at the top.
+                    Kind::Op(OpCode::Int(IntOp::ShiftRight(Unsigned)))
+                        if let (Some((x, j)), Some(k)) = (self.moved_up(an.ins[0]), self.constant(an.ins[1]))
+                            && j <= k
+                            && k < 8 * u64::from(size)
+                            && c <= mask(size) >> k =>
+                    {
+                        let by = self.number(k - j, 4, id);
+                        let rest = if j == k { x } else { self.derived(OpCode::Int(IntOp::ShiftRight(Unsigned)), vec![x, by], size, id) };
+                        Some(self.derived(op, vec![rest, b], size, id))
                     }
                     // A bit of several put together, moved to the bottom.
                     Kind::Op(OpCode::Int(IntOp::ShiftRight(Unsigned))) => {
@@ -181,6 +220,87 @@ impl Ssa {
                 Some(self.derived(OpCode::Bool(BoolOp::Negate), vec![less], 1, id))
             }
             _ => None,
+        }
+    }
+
+    /// A condition worked out as a number with no jump: what's left when a value is taken from
+    /// itself, less one, less whether that borrowed; or the sign of a value and its opposite together.
+    fn as_condition(&mut self, op: OpCode, id: Id) -> Option<Id> {
+        let size = self.node(id).size;
+        if size < 4 {
+            return None;
+        }
+        // All of its bits are zeros in front of the first one: it's zero.
+        if op == OpCode::Int(IntOp::ShiftRight(Unsigned))
+            && let Some(by) = self.constant(self.node(id).ins[1])
+            && let x = self.node(self.node(id).ins[0]).clone()
+            && x.kind == Kind::Op(OpCode::LzCount)
+            && by < 8
+            && 1 << by == 8 * u64::from(self.node(x.ins[0]).size)
+        {
+            let zero = self.number(0, self.node(x.ins[0]).size, id);
+            let none = self.derived(OpCode::Int(IntOp::Equal), vec![x.ins[0], zero], 1, id);
+            return Some(self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![none], size, id));
+        }
+        if op == OpCode::Int(IntOp::ShiftRight(Unsigned)) && self.constant(self.node(id).ins[1]) == Some(8 * u64::from(size) - 1) {
+            let x = self.resolve(self.node(id).ins[0]);
+            let ins = |s: &Self, v: Id, o: IntOp| (s.node(v).kind == Kind::Op(OpCode::Int(o))).then(|| s.node(v).ins.iter().map(|i| s.resolve(*i)).collect::<Vec<Id>>());
+            let sides = ins(self, x, IntOp::Bitwise(BoolOp::Or))?;
+            let less = |s: &Self, v: Id, of: Id| {
+                let zero = ins(s, v, IntOp::Subtract).is_some_and(|i| s.constant(i[0]) == Some(0) && i[1] == of);
+                zero || ins(s, v, IntOp::Negate).is_some_and(|i| i[0] == of)
+            };
+            let v = [(0, 1), (1, 0)].into_iter().find(|(a, b)| less(self, sides[*a], sides[*b])).map(|(_, b)| sides[b])?;
+            let zero = self.number(0, size, id);
+            let some = self.derived(OpCode::Int(IntOp::NotEqual), vec![v, zero], 1, id);
+            return Some(self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![some], size, id));
+        }
+        if !matches!(op, OpCode::Int(IntOp::Add | IntOp::Subtract)) {
+            return None;
+        }
+        let (mut rest, mut truths, mut more) = (Vec::new(), Vec::new(), 0i64);
+        self.terms(id, 1, 0, &mut rest, &mut truths, &mut more);
+        rest.retain(|t: &(Id, i64)| t.1 != 0);
+        let [(cond, times)] = truths[..] else { return None };
+        // Something has to have gone away, or it's only a sum.
+        if !rest.is_empty() || matches!((times, more), (1, 0)) {
+            return None;
+        }
+        match (times, more) {
+            (-1, 1) => {
+                let not = self.derived(OpCode::Bool(BoolOp::Negate), vec![cond], 1, id);
+                Some(self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![not], size, id))
+            }
+            _ => None,
+        }
+    }
+
+    /// What a value is moved up by a number, and how far.
+    fn moved_up(&self, id: Id) -> Option<(Id, u64)> {
+        let n = self.node(id);
+        let up = n.kind == Kind::Op(OpCode::Int(IntOp::ShiftLeft));
+        up.then(|| Some((self.resolve(n.ins[0]), self.constant(n.ins[1])?))).flatten()
+    }
+
+    /// A sum's parts: values with how many times each is in it, conditions, and the number.
+    fn terms(&self, id: Id, times: i64, depth: u32, rest: &mut Vec<(Id, i64)>, truths: &mut Vec<(Id, i64)>, more: &mut i64) {
+        let id = self.resolve(id);
+        let n = self.node(id);
+        match n.kind {
+            Kind::Const(c) => *more += times * signed(c, n.size),
+            Kind::Op(OpCode::Int(IntOp::Extension(Unsigned))) if self.is_bool(n.ins[0]) => truths.push((self.resolve(n.ins[0]), times)),
+            Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract))) if depth < 5 => {
+                self.terms(n.ins[0], times, depth + 1, rest, truths, more);
+                self.terms(n.ins[1], if o == IntOp::Add { times } else { -times }, depth + 1, rest, truths, more);
+            }
+            Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Negate))) if depth < 5 => {
+                *more -= times;
+                self.terms(n.ins[0], -times, depth + 1, rest, truths, more);
+            }
+            _ => match rest.iter_mut().find(|t| t.0 == id) {
+                Some(t) => t.1 += times,
+                None => rest.push((id, times)),
+            },
         }
     }
 
@@ -353,23 +473,65 @@ impl Ssa {
             return None;
         }
         let holds = if o == BoolOp::And { p.holds & q.holds } else { p.holds | q.holds };
-        let mut c = Compared { holds, sign: p.sign.or(q.sign), ..p };
+        Some(self.related(Compared { holds, sign: p.sign.or(q.sign), ..p }, id))
+    }
+
+    /// The comparison that's true for these relations.
+    fn related(&mut self, mut c: Compared, id: Id) -> Id {
         if self.constant(c.x).is_some() && self.constant(c.y).is_none() {
             c = c.turned();
         }
         let sign = c.sign.unwrap_or(Signed);
         let (op, not) = match c.holds {
-            0 => return Some(self.number(0, 1, id)),
+            0 => return self.number(0, 1, id),
             LESS => (IntOp::LessThan(sign), false),
             SAME => (IntOp::Equal, false),
             MORE => (IntOp::LessThanOrEqual(sign), true),
             LESS_OR_SAME => (IntOp::LessThanOrEqual(sign), false),
             MORE_OR_SAME => (IntOp::LessThan(sign), true),
             LESS_OR_MORE => (IntOp::NotEqual, false),
-            _ => return Some(self.number(1, 1, id)),
+            _ => return self.number(1, 1, id),
         };
         let r = self.derived(OpCode::Int(op), vec![c.x, c.y], 1, id);
-        Some(if not { self.derived(OpCode::Bool(BoolOp::Negate), vec![r], 1, id) } else { r })
+        if not { self.derived(OpCode::Bool(BoolOp::Negate), vec![r], 1, id) } else { r }
+    }
+
+    /// A comparison with a number of what a helper says two whole numbers compare as: the numbers'
+    /// own. It's one less than for two that are the same, or one more.
+    fn told(&mut self, op: OpCode, a: Id, b: Id, id: Id) -> Option<Id> {
+        let OpCode::Int(o @ (IntOp::Equal | IntOp::NotEqual | IntOp::LessThan(_) | IntOp::LessThanOrEqual(_))) = op else { return None };
+        let order = |s: &Self, v: Id| {
+            let (n, same) = match (&s.node(v).kind, s.node(v).ins.get(1).and_then(|c| s.constant(*c))) {
+                (Kind::Op(OpCode::Int(IntOp::Add)), Some(c)) => (s.node(s.node(v).ins[0]), signed(c, 4)),
+                _ => (s.node(v), 0),
+            };
+            let sign = match n.kind {
+                Kind::Math(ORDER) => Signed,
+                Kind::Math(ORDER_UNSIGNED) => Unsigned,
+                _ => return None,
+            };
+            Some((s.resolve(n.ins[0]), s.resolve(n.ins[1]), sign, same))
+        };
+        let ((x, y, sign, same), c, left) = match (order(self, a), order(self, b)) {
+            (Some(l), None) => (l, self.constant(b)?, true),
+            (None, Some(r)) => (r, self.constant(a)?, false),
+            _ => return None,
+        };
+        let lets = |r: i64| {
+            let (v, c) = (r + same, signed(c, 4));
+            let (p, q) = if left { (v, c) } else { (c, v) };
+            let (up, uq) = (p as u32, q as u32);
+            match o {
+                IntOp::Equal => p == q,
+                IntOp::NotEqual => p != q,
+                IntOp::LessThan(Signed) => p < q,
+                IntOp::LessThan(Unsigned) => up < uq,
+                IntOp::LessThanOrEqual(Signed) => p <= q,
+                _ => up <= uq,
+            }
+        };
+        let holds = [(-1, LESS), (0, SAME), (1, MORE)].into_iter().filter(|(r, _)| lets(*r)).fold(0, |a, (_, h)| a | h);
+        Some(self.related(Compared { x, y, holds, sign: Some(sign) }, id))
     }
 
     /// A sum's sign and whether it went over, together: the number was less than this.
@@ -390,6 +552,34 @@ impl Ssa {
         }
         let c = self.number(c.wrapping_neg() as u64, size, id);
         Some(self.derived(OpCode::Int(IntOp::LessThan(Signed)), vec![x, c], 1, id))
+    }
+}
+
+/// Conversions of numbers without a sign, where a processor or its library only has those with one:
+/// half of it twice, or less by what a sign's bit counts for and that put back.
+pub fn converted(s: &mut Ssa) {
+    let live = s.live();
+    let mut some = false;
+    for id in (0..live.len()).filter(|k| live[*k]).map(|k| k as Id) {
+        let n = s.node(id).clone();
+        if s.resolve(id) != id || n.kind != Kind::Phi || n.ins.len() != 2 {
+            continue;
+        }
+        let (a, b) = (s.resolve(n.ins[0]), s.resolve(n.ins[1]));
+        let Some((x, whole)) = s.unsigned_ways(a, b).or_else(|| s.unsigned_ways(b, a)) else { continue };
+        let new = if whole {
+            let new = s.raw(Kind::Math(TO_UNSIGNED), vec![x], n.size, n.addr, n.block);
+            s.nodes[new as usize].at = n.at;
+            new
+        } else {
+            let wide = s.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![x], 8, id);
+            s.derived(OpCode::Float(FloatOp::IntToFloat), vec![wide], n.size, id)
+        };
+        s.moved[id as usize] = new;
+        some = true;
+    }
+    if some {
+        s.settle();
     }
 }
 
@@ -422,6 +612,27 @@ pub fn through_phis(s: &mut Ssa) {
 }
 
 impl Ssa {
+    /// What's converted when `a` is the plain way and `b` the one for what has the sign's bit set, and
+    /// whether to a whole number.
+    fn unsigned_ways(&self, a: Id, b: Id) -> Option<(Id, bool)> {
+        let ins = |x: Id, o: OpCode| (self.node(x).kind == Kind::Op(o)).then(|| self.node(x).ins.iter().map(|i| self.resolve(*i)).collect::<Vec<Id>>());
+        let bare = |x: Id| ins(x, OpCode::Float(FloatOp::FloatToFloat)).map_or(x, |i| i[0]);
+        if let Some(x) = ins(a, OpCode::Float(FloatOp::Truncate)) {
+            let up = ins(b, OpCode::Int(IntOp::Add)).or_else(|| ins(b, OpCode::Int(IntOp::Bitwise(BoolOp::Xor))))?;
+            if self.constant(up[1]) != Some(1 << (8 * self.node(a).size - 1)) {
+                return None;
+            }
+            let less = ins(ins(up[0], OpCode::Float(FloatOp::Truncate))?[0], OpCode::Float(FloatOp::Subtract))?;
+            return (bare(less[0]) == bare(x[0])).then_some((x[0], true));
+        }
+        let x = ins(a, OpCode::Float(FloatOp::IntToFloat))?[0];
+        let twice = ins(b, OpCode::Float(FloatOp::Add)).filter(|i| i[0] == i[1])?;
+        let half = ins(ins(twice[0], OpCode::Float(FloatOp::IntToFloat))?[0], OpCode::Int(IntOp::Bitwise(BoolOp::Or)))?;
+        let one = |v: Id, o: IntOp| ins(v, OpCode::Int(o)).is_some_and(|i| i[0] == x && self.constant(i[1]) == Some(1));
+        let (low, up) = (IntOp::Bitwise(BoolOp::And), IntOp::ShiftRight(Unsigned));
+        (one(half[0], low) && one(half[1], up) || one(half[1], low) && one(half[0], up)).then_some((x, false))
+    }
+
     /// The phi of one byte that a value is one bit of, and which bit.
     fn bit_of_phi(&self, id: Id) -> Option<(Id, u64)> {
         let n = self.node(id);

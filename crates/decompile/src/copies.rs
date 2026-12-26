@@ -268,3 +268,63 @@ pub fn halves(s: &mut Ssa) {
         }
     }
 }
+
+/// The last thing a block does to a place in memory: a value that's there afterwards, read or
+/// written, and whether it was read. `None` when something else may have changed it since.
+fn left_there(s: &Ssa, b: usize, v: Id) -> Option<((From, i64), Id, bool)> {
+    let effects = &s.blocks[b].effects;
+    let size = i64::from(s.node(v).size);
+    let own = effects.iter().rposition(|e| match s.node(*e).kind {
+        Kind::Load => s.resolve(*e) == v,
+        Kind::Store => s.node(*e).size == s.node(v).size && s.resolve(s.node(*e).ins[1]) == v,
+        _ => false,
+    })?;
+    let n = s.node(effects[own]);
+    let at = apart(s, n.ins[0]);
+    let quiet = |e: &Id| match s.node(*e).kind {
+        Kind::Load => true,
+        Kind::Store => {
+            let (f, k) = apart(s, s.node(*e).ins[0]);
+            f == at.0 && (k + i64::from(s.node(*e).size) <= at.1 || at.1 + size <= k)
+        }
+        _ => false,
+    };
+    effects[own + 1..].iter().all(quiet).then(|| (at, n.ins[0], n.kind == Kind::Load))
+}
+
+/// One value that's memory read on some ways and what was put there on the others is that memory,
+/// read where the ways meet.
+pub fn read_where_they_meet(s: &mut Ssa) {
+    let live = s.live();
+    let mut some = false;
+    for b in 0..s.blocks.len() {
+        for p in s.blocks[b].phis.clone() {
+            let n = s.node(p).clone();
+            if !live[p as usize] || s.resolve(p) != p || n.ins.len() != s.blocks[b].preds.len() || n.ins.len() < 2 {
+                continue;
+            }
+            let each: Option<Vec<_>> = n.ins.iter().zip(&s.blocks[b].preds).map(|(i, q)| left_there(s, *q, s.resolve(*i))).collect();
+            let Some(each) = each else { continue };
+            let (at, _, _) = each[0];
+            let From::Value(base) = at.0 else { continue };
+            // The pointer has to be the same on every way, and both kinds be there.
+            if each.iter().any(|e| e.0 != at) || each.iter().all(|e| e.2) || !each.iter().any(|e| e.2) || s.node(base).block as usize == b {
+                continue;
+            }
+            let word = s.node(base).size;
+            let mut to = base;
+            if at.1 != 0 {
+                let far = s.number(at.1 as u64, word, p);
+                to = s.derived(OpCode::Int(IntOp::Add), vec![base, far], word, p);
+            }
+            let load = s.raw(Kind::Load, vec![to], n.size, n.addr, b as u32);
+            s.nodes[load as usize].at = n.at;
+            s.blocks[b].effects.insert(0, load);
+            s.moved[p as usize] = load;
+            some = true;
+        }
+    }
+    if some {
+        s.settle();
+    }
+}
