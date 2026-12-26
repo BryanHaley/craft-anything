@@ -1582,6 +1582,7 @@ pub(super) fn place(folder: &Path, next: &sm::Next, code: &str, names: &[String;
     sm::call_by_name(folder, &mut answer);
     sm::declare_missing(folder, &mut answer);
     sm::declare_variable(folder, &next.asm_file, &mut answer);
+    sm::declare_in_class(folder, &mut answer);
     sm::declarations_first(folder, next, &mut answer);
     let spliced = sm::splice(folder, next, &answer)?;
     let mut symbols = answer.addresses.clone();

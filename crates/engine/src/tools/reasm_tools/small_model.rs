@@ -2807,6 +2807,53 @@ fn with_own_prototype(answer: &Answer) -> Vec<(String, String)> {
     decls
 }
 
+/// Declare a class's function in its class as the answer defines it, where the class (the answer's
+/// or matched.h's) doesn't have it so. Only one named by its address: there is one of those, so what
+/// it is declared to take is a guess the definition settles. One in twenty of FDNY's failed answers
+/// was refused for this alone, and seven of its local models' first 23.
+pub fn declare_in_class(folder: &Path, answer: &mut Answer) {
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    declared_in_class(&header, answer);
+}
+
+fn declared_in_class(header: &str, answer: &mut Answer) -> Option<()> {
+    let head = strip_comments(answer.definition.split('{').next().unwrap_or_default()).split_whitespace().collect::<Vec<_>>().join(" ");
+    // What a constructor starts its members with isn't its declaration; it has no address in its name.
+    let (before, rest) = head.split_once('(')?;
+    let (typed, name) = before.trim_end().rsplit_once("::")?;
+    address_in_name(name)?;
+    let class = typed.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?;
+    let returns = typed[..typed.len() - class.len()].trim().trim_end_matches("__thiscall").trim();
+    if returns.is_empty() {
+        return None;
+    }
+    let is_it = |k: &str, text: &str| text.contains('{') && ["class ", "struct "].iter().any(|w| k.strip_prefix(w) == Some(class));
+    let given = answer.declarations.iter().position(|(k, text)| is_it(k, text));
+    let (key, text) = match given {
+        Some(n) => answer.declarations[n].clone(),
+        None => items(header).into_iter().map(|i| (i.key.clone(), header[i.start..i.end].to_string())).find(|(k, text)| is_it(k, text))?,
+    };
+    let members = member_functions(&text);
+    let said = format!("{returns} {name}({rest}");
+    if members.iter().any(|m| m.name == name && parameter_types(&m.text) == parameter_types(&said)) {
+        return None;
+    }
+    let new = match members.iter().find(|m| m.name == name && text.matches(&m.text).count() == 1) {
+        Some(m) => text.replacen(&m.text, &format!("{}{said}", if m.text.starts_with("virtual ") { "virtual " } else { "" }), 1),
+        // Its body may be in the class.
+        None if identifiers(&text).contains(name) => return None,
+        None => {
+            let end = text.rfind('}')?;
+            format!("{}public: {said}; {}", &text[..end], &text[end..])
+        }
+    };
+    match given {
+        Some(n) => answer.declarations[n].1 = new,
+        None => answer.declarations.push((key, new)),
+    }
+    Some(())
+}
+
 /// `header` with what the answer's function returns, when that is a class's, as its definition says:
 /// the class came from an earlier answer's guess, and one that corrected it didn't compile (FDNY's
 /// CRocRender::sub_494ad0, an `int` that two answers made a `char` and a `bool`). Where the answer
@@ -3674,6 +3721,26 @@ mod tests {
         let at = |t: &str| h.find(t).unwrap_or_else(|| panic!("no {t} in {h}"));
         assert!(at("struct Own;") < at("void __fastcall sub_2000") && at("void __fastcall sub_2000") < at("struct Own {"), "{h}");
         assert_eq!(merge_header(&h, &[]).0, h, "once is enough");
+    }
+
+    /// A class's function named by its address is declared in its class as it is defined, whoever
+    /// gave the class; one of a name of its own may have another that takes something else.
+    #[test]
+    fn a_classs_function_is_declared_as_its_definition_says() {
+        let header = "class R {\n    int n;\npublic:\n    virtual int sub_1000(int a); /* 0x1000 */\n    int Get(int a);\n};\n";
+        let class = |code: &str, name: &str| {
+            let mut a = parse_answer(code, &[name]).unwrap();
+            declared_in_class(header, &mut a);
+            a.declarations.into_iter().find(|(k, _)| k == "class R").map(|(_, text)| text).unwrap_or_default()
+        };
+        let got = class("bool R::sub_1000(const char *text, int n)\n{\n    return text != 0;\n}\n", "sub_1000");
+        assert!(got.contains("virtual bool sub_1000(const char *text, int n); /* 0x1000 */") && got.contains("int Get(int a);"), "{got}");
+        let got = class("int R::sub_2000(R *other) { return other->n; }\n", "sub_2000");
+        assert!(got.contains("public: int sub_2000(R *other); }"), "{got}");
+        let got = class("class R { int n; };\nint R::sub_2000(R *other) { return other->n; }\n", "sub_2000");
+        assert!(got.contains("public: int sub_2000(R *other); }") && !got.contains("Get"), "{got}");
+        assert_eq!(class("int R::sub_1000(int b) { return b; }\n", "sub_1000"), "");
+        assert_eq!(class("int R::Get(char *a) { return a != 0; }\n", "Get"), "");
     }
 
     /// A class's function that an answer gives another return type has it in the class too, unless
