@@ -224,3 +224,52 @@ Seen by compiling our own samples (`samples/idioms16`) with Borland C++ 2.0 and 
 `samples/index.json` marks some programs as held: they are measured, never tuned on. lz4 was marked
 so, but its misses were read while the first x64 rules were written (2026-12-24). Leave it out of
 held-out numbers.
+
+## 32-bit Visual C++ by version (found by compiling variants, 2026-12-24)
+
+| What | 4.0-6.0 | 7.0-10.0 | 14.0-14.50 |
+|---|---|---|---|
+| Order of locals at `/Od` | by name: sixteen lists by a sum of the letters, the last declared first in each | the same with another sum | smallest first, then most used, then first used |
+| `static` functions' arguments | the stack | registers it chooses, eax first | the stack |
+| Result of a call that ends a function | 6.0: `pop ecx` when nobody wants it, `add esp, 4` when it's given on | the same; `jmp` when nothing is left to do | `jmp` |
+| `a \|\| b` before a short `return` | the return goes after everything else | the same; two `if`s with the same return share one right after a test | both give one return at the end |
+| `c ? n : 0` | `setcc; dec; and` | the same | `cmov` from 14.0 |
+| `strlen` | `repne scasb` | from 9.0 at the latest a loop to the zero | the loop |
+| Fractions | x87 | x87 | SSE2, results in ST0 |
+
+- `switch` takes each case's number off what is left (`sub`/`dec` and `je`) up to 10.0 and in most cases later. An `if` chain compares.
+- `shl r, 1` is `x << 1`; `x * 2` is `add r, r`.
+- `(int)((__int64)x >> 32)` makes 6.0 write `sar r, 32`, which does nothing: write `x >> 31`.
+- `/Od` keeps every variable in the frame, so each store is one statement of the source, and `for` puts its step before the test.
+- At `/O2` names and the order of declarations don't move locals; sizes and first uses do.
+- 4.2 gives `cmp` its two registers in one order whichever way round the source compares two variables. What decides the order isn't known.
+- A function called in the same file is looked into (7.0 on): what it leaves alone stays in registers across the call.
+
+## Compilers the loop doesn't run
+
+Checked on 2026-12-25. Nothing here was made to run by working around a licence or an expiry date.
+
+| Compiler | Targets | Why not |
+|---|---|---|
+| CodeWarrior (all versions) | GameCube, Wii, DS, Mac | Needs a licence we don't have, and has no evaluation mode |
+| ARM `armcc` 4.x (RealView) | 3DS, phones | Licence manager |
+| SN `ngccc` (ProDG) | GameCube, Wii | Contains a licence manager, and the copies we have were altered to skip it |
+| SN `pspsnc` | PSP | Licence server client |
+| Green Hills 5.3.22 | Wii U | Licence manager |
+| MIPSpro 7.4.4 | MIPS | Licence manager |
+| IDO 5.3 C++ front end | N64 | Licence check |
+| Intel C++ 5.0.1 | x86 | Licence manager, and no source we may download from |
+| Visual C++ 11.0 (2012) | x86, x64 | Only a release candidate was found, which doesn't start; probably expired |
+| Visual C++ 12.0 (2013), 14.20 to 14.28 | x86, x64 | Not found in an official download |
+| THINK C 4.0, 5.0.2, 6.0.1 and Symantec C++ 7.0 | 68k Mac | Not running in the emulated Mac; 7.0.5 and 8.6 are |
+| Symantec C++ 8.6 for PowerPC | Mac | Not running yet |
+
+What takes their place, so that each processor and system is still covered:
+
+- GameCube, Wii and Wii U: GCC for PowerPC with the same processor settings.
+- DS and 3DS: GCC for ARM. Phones: GCC for ARM too, as ARM ADS 1.2 is not among the compilers we have.
+- PSP: its GCC. MIPS: IDO 4.1 to 7.1 in C.
+- 68k and PowerPC Mac: Apple's MPW compilers and GCC.
+
+A program built with one of these still decompiles by its processor and calling convention, and its
+compiler can still be told from its style where samples exist. What can't be done is prove a match.

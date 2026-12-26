@@ -173,10 +173,20 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
             let ours = |k: usize| l.iter().any(|p| p.store == k || p.load == Some(k));
             let quiet = (first..=last).all(|k| ours(k) || s.node(effects[k]).kind == Kind::Load || gone[k]);
             let once = l.iter().filter_map(|p| p.load).all(|k| users.get(&s.resolve(effects[k])).copied().unwrap_or(0) <= 1);
-            if !quiet || !once {
+            let Some(low) = l.iter().min_by_key(|p| p.to.1) else { continue };
+            // What's done between the load and the store may be put after them, when it's in neither's way.
+            let (base, start) = low.to;
+            let apart_from = |k: usize| {
+                let e = s.node(effects[k]);
+                let (other, at) = e.ins.first().map_or((From::Nothing, 0), |i| apart(s, *i));
+                let size = if e.kind == Kind::Store { i64::from(s.node(e.ins[1]).size) } else { i64::from(e.size) };
+                matches!(e.kind, Kind::Store | Kind::Load) && other == base && (at + size <= start || at >= start + bytes)
+            };
+            let early = s.object && !quiet && l.len() == 1 && (first..=last).all(|k| ours(k) || gone[k] || apart_from(k));
+            if !(quiet || early) || !once {
                 continue;
             }
-            let Some(low) = l.iter().min_by_key(|p| p.to.1) else { continue };
+            let last = if early { first } else { last };
             let like = effects[low.store];
             let to = s.node(like).ins[0];
             let size = s.number(bytes as u64, 4, like);
@@ -256,5 +266,54 @@ pub fn halves(s: &mut Ssa) {
             }
             k = j.saturating_sub(2);
         }
+    }
+}
+
+/// The two halves of a value of sixteen bytes that was put together from them, the low one first.
+fn sixteen(s: &mut Ssa, v: Id, image: &crate::image::Image) -> Option<(Id, Id)> {
+    let n = s.node(v).clone();
+    if n.size != 16 {
+        return None;
+    }
+    match n.kind {
+        Kind::Op(OpCode::Piece) if s.node(n.ins[0]).size == 8 && s.node(n.ins[1]).size == 8 => Some((s.resolve(n.ins[1]), s.resolve(n.ins[0]))),
+        Kind::Op(OpCode::Int(IntOp::Extension(crate::pcode::IntSign::Unsigned))) if s.node(n.ins[0]).size == 8 => {
+            let none = s.number(0, 8, v);
+            Some((s.resolve(n.ins[0]), none))
+        }
+        // Constants kept side by side.
+        Kind::Load => {
+            let at = u32::try_from(s.constant(n.ins[0])?).ok()?;
+            image.section(at).filter(|x| !x.writable && !x.code)?;
+            let b = image.read(at, 16)?;
+            let half = |k: usize| b.get(k..k + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+            let (low, high) = (half(0)?, half(8)?);
+            Some((s.number(low, 8, v), s.number(high, 8, v)))
+        }
+        _ => None,
+    }
+}
+
+/// Two numbers put in a wide register to be stored in one go are two of the source's stores.
+pub fn split(s: &mut Ssa, image: &crate::image::Image) {
+    for b in 0..s.blocks.len() {
+        let mut out = Vec::new();
+        for e in s.blocks[b].effects.clone() {
+            let n = s.node(e).clone();
+            let two = if n.kind == Kind::Store { sixteen(s, n.ins[1], image) } else { None };
+            let Some((low, high)) = two else {
+                out.push(e);
+                continue;
+            };
+            let word = s.node(n.ins[0]).size;
+            let eight = s.number(8, word, e);
+            let next = s.derived(OpCode::Int(IntOp::Add), vec![n.ins[0], eight], word, e);
+            for (to, v) in [(n.ins[0], low), (next, high)] {
+                let id = s.raw(Kind::Store, vec![to, v], 8, n.addr, n.block);
+                s.nodes[id as usize].at = n.at;
+                out.push(id);
+            }
+        }
+        s.blocks[b].effects = out;
     }
 }

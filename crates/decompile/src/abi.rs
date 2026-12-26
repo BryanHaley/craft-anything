@@ -52,6 +52,9 @@ pub struct Abi {
     pub variadic: Option<&'static str>,
     /// A comparison is an instruction of its own, and nothing remembers how a subtraction came out.
     pub apart: bool,
+    /// Fractions, and numbers side by side, are in wide registers of their own, and putting half a
+    /// register clears the other half.
+    pub vectors: bool,
     /// Comparisons leave flags, or bits of a register, that are looked at in many ways, and bits are
     /// moved and masked in one instruction ([`crate::bits`]).
     pub flags: bool,
@@ -68,6 +71,8 @@ pub struct Abi {
     pub whole: bool,
     /// Bits of a code address that say something else (Thumb code).
     pub odd: u32,
+    /// 32-bit Visual C++'s, whose functions tell theirs apart by their code ([`crate::shape`]).
+    pub visual: bool,
     /// Its words have two bytes and are read as four ([`crate::short`]). Those of four are worked
     /// on in halves, and every variable on the stack is there each time it's used.
     pub short: bool,
@@ -98,7 +103,9 @@ const BASE: Abi = Abi {
     word: 4,
     address: 4,
     variadic: None,
+    vectors: false,
     odd: 0,
+    visual: false,
     flags: false,
     pools: false,
     aligned: false,
@@ -216,6 +223,7 @@ const X64: Abi = Abi {
     variadic: Some("RAX"),
     word: 8,
     address: 8,
+    vectors: true,
     ..BASE
 };
 
@@ -288,6 +296,7 @@ pub const ABIS: &[Abi] = &[
         ..BASE
     },
     X86,
+    Abi { name: "x86-visual", visual: true, ..X86 },
     // Every compiler for DOS, but Watcom's.
     Abi { name: "x86-16-cdecl", processor: crate::short::NAME, kept: &["ESI", "EDI", "EBP"], short: true, ..X86 },
     Abi { name: "x86-16-far", processor: crate::short::NAME, first: 8, pushes: 8, kept: &["ESI", "EDI", "EBP"], short: true, ..X86 },

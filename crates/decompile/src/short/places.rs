@@ -82,14 +82,14 @@ pub fn chained(s: &mut Source) {
     // Only ever in a register no variable is in.
     let steps: BTreeSet<usize> =
         (0..s.vars.len()).filter(|v| s.vars[*v].role == Role::Local && (!s.steady || s.homes.get(v).is_some_and(|r| !super::is_home(*r)))).collect();
-    let put = |t: Ty, a: &Expr, v: Expr| Expr::Put(t, Box::new(a.clone()), Box::new(v));
+    let put = |t: Ty, a: &Expr, v: Expr| Expr::Assign(Box::new(Expr::At(t, Box::new(a.clone()))), Box::new(v));
     tree::each_body_mut(&mut s.body, &mut |b| {
         let mut k = 0;
         while k + 1 < b.len() {
             let new = match &b[k..] {
                 [Stmt::Store(t, a, v, n), Stmt::Store(u, c, w, m), ..] if t.size() == u.size() && t.size() <= 4 && same(n, m) && free(c, a) => {
                     // The first of them may have others in it already.
-                    let number = |e: &Expr| matches!(e, Expr::Num(..) | Expr::Put(..));
+                    let number = |e: &Expr| matches!(e, Expr::Num(..) | Expr::Assign(..));
                     (number(v) && number(w)).then(|| (1, Stmt::Store(*u, c.clone(), put(*t, a, v.clone()), *m)))
                 }
                 [

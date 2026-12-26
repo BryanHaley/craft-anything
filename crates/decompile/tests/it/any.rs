@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::{Habits, Language, PLAIN, Places};
+use craft_anything_decompile::language::{Habits, Language, PLAIN, Places, TO_SIX, VISUAL};
 
 const AT: u32 = 0x0040_1000;
 
@@ -58,6 +58,72 @@ fn a_wide_copy_is_one_assignment() {
     let s = source("x64", false, &[0xf3, 0x0f, 0x6f, 0x06, 0x0f, 0x11, 0x07, 0xc3]);
     assert_eq!(s.matches(" = ").count(), 1, "{s}");
     assert!(s.contains("struct S16"), "{s}");
+}
+
+/// A function of 32-bit Visual C++'s, through the front end that knows it.
+fn visual_as(code: &[u8], kept: bool) -> String {
+    let l = lifter("x86").expect("a processor");
+    let habits = Habits { names: TO_SIX, plain: kept, ..VISUAL.habits };
+    let language = Language { plus: false, habits, ..VISUAL };
+    let any = Any::new(laid("x86", false, code), Some("x86-visual"), language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
+}
+
+fn visual(code: &[u8]) -> String {
+    visual_as(code, false)
+}
+
+/// Taking each case's number off what's left says `switch`, and which cases.
+#[test]
+fn numbers_taken_off_one_after_another_are_cases() {
+    // mov eax, [esp+4]; sub eax, 5; je 1; sub eax, 2; je 2; xor eax, eax; ret; 1: mov eax, 1; ret; 2: mov eax, 2; ret
+    let s = visual(&[
+        0x8b, 0x44, 0x24, 0x04, 0x83, 0xe8, 0x05, 0x74, 0x08, 0x83, 0xe8, 0x02, 0x74, 0x09, 0x33, 0xc0, 0xc3, 0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3,
+    ]);
+    assert!(s.contains("switch (a1)") && s.contains("case 5:") && s.contains("case 7:"), "{s}");
+}
+
+/// Where each number is looked for as it is, they were conditions.
+#[test]
+fn numbers_looked_for_as_they_are_are_conditions() {
+    // mov eax, [esp+4]; cmp eax, 5; je 1; cmp eax, 7; je 2; xor eax, eax; ret; 1: mov eax, 1; ret; 2: mov eax, 2; ret
+    let s = visual(&[
+        0x8b, 0x44, 0x24, 0x04, 0x83, 0xf8, 0x05, 0x74, 0x08, 0x83, 0xf8, 0x07, 0x74, 0x09, 0x33, 0xc0, 0xc3, 0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3,
+    ]);
+    assert!(!s.contains("switch"), "{s}");
+}
+
+/// A register changed only where something holds is one variable, changed under a condition.
+#[test]
+fn a_conditional_move_changes_a_variable() {
+    // mov eax, [esp+4]; mov ecx, 32; cmp eax, ecx; cmovb eax, ecx; mov edx, [esp+8]; mov [edx], eax; ret
+    let s = visual(&[0x8b, 0x44, 0x24, 0x04, 0xb9, 32, 0, 0, 0, 0x3b, 0xc1, 0x0f, 0x42, 0xc1, 0x8b, 0x54, 0x24, 0x08, 0x89, 0x02, 0x89, 0x42, 0x04, 0xc3]);
+    assert!(s.contains("a1 = 32;") && !s.contains('?'), "{s}");
+}
+
+/// A change of a register's second byte is one of the number in it.
+#[test]
+fn a_byte_of_a_register_changed_changes_the_whole() {
+    // mov eax, [esp+4]; or ah, 128; ret
+    let s = visual(&[0x8b, 0x44, 0x24, 0x04, 0x80, 0xcc, 0x80, 0xc3]);
+    assert!(s.contains("return a1 | 32768;"), "{s}");
+}
+
+/// Where nothing was optimised, each store to a variable is a statement, and the variable has a
+/// name that gets it its place.
+#[test]
+fn a_variable_kept_in_the_frame_is_one() {
+    // push ebp; mov ebp, esp; push ecx; mov eax, [ebp+8]; mov [ebp-4], eax; mov ecx, [ebp-4];
+    // add ecx, 1; mov [ebp-4], ecx; mov eax, [ebp-4]; mov esp, ebp; pop ebp; ret
+    let s = visual_as(
+        &[
+            0x55, 0x8b, 0xec, 0x51, 0x8b, 0x45, 0x08, 0x89, 0x45, 0xfc, 0x8b, 0x4d, 0xfc, 0x83, 0xc1, 0x01, 0x89, 0x4d, 0xfc, 0x8b, 0x45, 0xfc, 0x8b, 0xe5,
+            0x5d, 0xc3,
+        ],
+        true,
+    );
+    let name = format!("v{}", TO_SIX[0]);
+    assert!(s.contains(&format!("{name} = a1;")) && s.contains(&format!("{name} = {name} + 1;")) && s.contains(&format!("return {name};")), "{s}");
 }
 
 /// What's pushed for a call each time round a loop is its arguments.
@@ -204,6 +270,34 @@ fn a_call_is_written_once() {
     assert_eq!(body.matches("sub_").count(), 2, "{s}");
 }
 
+/// A division done with a multiplication is a division again.
+#[test]
+fn a_multiplication_that_divides_is_a_division() {
+    // mov ecx, [esp+4]; mov eax, 0x66666667; imul ecx; sar edx, 2; mov eax, edx; shr eax, 31; add eax, edx; ret
+    let s = visual(&[0x8b, 0x4c, 0x24, 0x04, 0xb8, 0x67, 0x66, 0x66, 0x66, 0xf7, 0xe9, 0xc1, 0xfa, 0x02, 0x8b, 0xc2, 0xc1, 0xe8, 0x1f, 0x03, 0xc2, 0xc3]);
+    assert!(s.contains("return a1 / 10;"), "{s}");
+}
+
+/// Memory compared in words and then the bytes left is one `memcmp` of the whole length.
+#[test]
+fn words_and_the_bytes_left_are_one_comparison() {
+    // push esi; push edi; mov ecx, [esp+20]; mov esi, [esp+12]; mov edi, [esp+16]; mov edx, ecx; shr ecx, 2;
+    // repe cmpsd; jne 1; mov ecx, edx; and ecx, 3; repe cmpsb; jne 1; mov eax, 1; pop edi; pop esi; ret; 1: xor eax, eax; pop edi; pop esi; ret
+    let s = visual(&[
+        0x56, 0x57, 0x8b, 0x4c, 0x24, 0x14, 0x8b, 0x74, 0x24, 0x0c, 0x8b, 0x7c, 0x24, 0x10, 0x8b, 0xd1, 0xc1, 0xe9, 0x02, 0xf3, 0xa7, 0x75, 0x11, 0x8b, 0xca,
+        0x83, 0xe1, 0x03, 0xf3, 0xa6, 0x75, 0x08, 0xb8, 1, 0, 0, 0, 0x5f, 0x5e, 0xc3, 0x33, 0xc0, 0x5f, 0x5e, 0xc3,
+    ]);
+    assert!(s.matches("memcmp((").count() == 1 && s.contains(", a3)"), "{s}");
+}
+
+/// The loop later versions write for `strlen` is the call.
+#[test]
+fn a_loop_to_the_zero_is_a_length() {
+    // mov eax, [esp+4]; lea edx, [eax+1]; 1: mov cl, [eax]; inc eax; test cl, cl; jne 1; sub eax, edx; ret
+    let s = visual(&[0x8b, 0x44, 0x24, 0x04, 0x8d, 0x50, 0x01, 0x8a, 0x08, 0x40, 0x84, 0xc9, 0x75, 0xf9, 0x2b, 0xc2, 0xc3]);
+    assert!(s.contains("return strlen(") && !s.contains("while"), "{s}");
+}
+
 fn signs(code: &[u8]) -> craft_anything_decompile::signs::Signs {
     let l = lifter("x86").expect("a processor");
     Any::new(laid("x86", false, code), None, PLAIN, &l).expect("a convention").signs(AT, &l)
@@ -224,6 +318,55 @@ fn a_plain_function_has_no_signs() {
     // mov eax, [esp+4]; imul eax, eax, 7; test eax, eax; jne +2; dec eax; nop; ret
     let s = signs(&[0x8b, 0x44, 0x24, 4, 0x6b, 0xc0, 7, 0x85, 0xc0, 0x75, 2, 0x48, 0x90, 0xc3]);
     assert!(s.shield.is_empty() && s.hand.is_empty() && s.watch.is_empty(), "{s:?}");
+}
+
+/// Fractions come and go in registers wider than they are.
+#[test]
+fn a_sum_of_fractions_is_one() {
+    // addsd xmm0, xmm1; ret
+    let s = source("x64", false, &[0xf2, 0x0f, 0x58, 0xc1, 0xc3]);
+    assert!(s.contains("double sub_00401000(double a1, double a2)") && s.contains("return a1 + a2;"), "{s}");
+}
+
+/// A multiplication and a shift that divide are a division, and what's left of one is that.
+#[test]
+fn divisions_by_a_constant_are_found() {
+    // mov eax, edi; mov edx, 0xcccccccd; imul rax, rdx; shr rax, 35; ret
+    let s = source("x64", false, &[0x89, 0xf8, 0xba, 0xcd, 0xcc, 0xcc, 0xcc, 0x48, 0x0f, 0xaf, 0xc2, 0x48, 0xc1, 0xe8, 0x23, 0xc3]);
+    assert!(s.contains("/ 10") && s.contains("unsigned"), "{s}");
+    let seven: &[u8] = &[
+        0x48, 0x63, 0xc7, 0x89, 0xfa, 0x48, 0x69, 0xc0, 0x93, 0x24, 0x49, 0x92, 0xc1, 0xfa, 0x1f, 0x48, 0xc1, 0xe8, 0x20, 0x01, 0xf8, 0xc1, 0xf8, 0x02, 0x29,
+        0xd0, 0x8d, 0x14, 0xc5, 0, 0, 0, 0, 0x29, 0xc2, 0x89, 0xf8, 0x29, 0xd0, 0xc3,
+    ];
+    let s = source("x64", false, seven);
+    assert!(s.contains("a1 % 7"), "{s}");
+}
+
+/// A jump to another function under a condition is a call of it, not the end.
+#[test]
+fn a_jump_away_under_a_condition_is_a_call() {
+    // test edi, edi; je 0x402000; mov eax, 1; ret
+    let s = source("x64", false, &[0x85, 0xff, 0x0f, 0x84, 0xf8, 0x0f, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3]);
+    assert!(s.contains("sub_00402000(") && s.contains("return 1;"), "{s}");
+}
+
+/// A block that tests a number and comes back to itself is a loop, not a `switch` to be followed
+/// round and round.
+#[test]
+fn a_test_that_goes_back_to_itself_ends() {
+    // sub edi, 1; cmp edi, 5; jne back; ret
+    let s = source("x64", false, &[0x83, 0xef, 0x01, 0x83, 0xff, 0x05, 0x75, 0xf8, 0xc3]);
+    assert!(s.contains("sub_00401000(") && !s.contains("switch"), "{s}");
+}
+
+/// Addresses read through one another many times over are each written once.
+#[test]
+fn a_long_way_through_addresses_is_written_once() {
+    // mov rdi, [rdi+8], over and over; mov rax, rdi; ret
+    let mut code = [0x48, 0x8b, 0x7f, 0x08].repeat(40);
+    code.extend([0x48, 0x89, 0xf8, 0xc3]);
+    let s = source("x64", false, &code);
+    assert_eq!(s.matches("return").count(), 1, "{s}");
 }
 
 /// 16-bit x86 code, in the language of its compilers.

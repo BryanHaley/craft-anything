@@ -45,6 +45,15 @@ pub fn known(name: &str) -> Option<Known> {
     of(name).or_else(|| of(name.strip_prefix('_')?))
 }
 
+/// Whether what a function gives back is seldom looked at.
+pub fn ignored(name: &str) -> bool {
+    let rest = name.trim_start_matches('_');
+    rest.ends_with("printf")
+        || rest.ends_with("printf_chk")
+        || ["memcpy", "memmove", "memset", "strcpy", "strncpy", "strcat", "strncat"].iter().any(|n| rest.trim_end_matches("_chk") == *n)
+        || matches!(rest, "puts" | "fputs" | "putc" | "fputc" | "putchar" | "fwrite" | "fclose" | "fflush" | "setvbuf" | "remove" | "unlink")
+}
+
 /// Whether Visual C++ and Clang know by themselves that a function gives back its first argument.
 pub fn echoes(name: &str) -> bool {
     matches!(name, "memcpy" | "memset" | "strcpy" | "strcat")
@@ -79,6 +88,12 @@ impl Known {
         }
     }
 
+    /// The types a format text asks for after the named arguments, where it takes one.
+    pub fn asks(self, format: &str, long: u32, word: u32) -> Option<Vec<Ty>> {
+        let scans = self.name.contains("scanf");
+        (self.varargs() && (scans || self.name.contains("printf"))).then(|| asked(format, scans, long, word))?
+    }
+
     /// The type an argument is written with where it isn't a plain number.
     pub fn pointer(self, k: usize) -> Option<&'static str> {
         self.letters().nth(k + 1).filter(|c| matches!(c, 'p' | 'P' | 's' | 'S')).map(|c| spelled(c, ""))
@@ -101,6 +116,58 @@ impl Known {
         let pure = if attributes && self.signature.contains('#') { " __attribute__((const))" } else { "" };
         format!("{gives} {}({takes}){pure}", self.name)
     }
+}
+
+/// The types of the arguments a format asks for; none when it can't be told.
+fn asked(format: &str, scans: bool, long: u32, word: u32) -> Option<Vec<Ty>> {
+    let b = format.as_bytes();
+    let (mut out, mut k) = (Vec::new(), 0);
+    while k < b.len() {
+        if b[k] != b'%' {
+            k += 1;
+            continue;
+        }
+        k += 1;
+        if b.get(k) == Some(&b'%') {
+            k += 1;
+            continue;
+        }
+        let (mut size, mut kept) = (4, true);
+        loop {
+            match *b.get(k)? {
+                b'*' if scans => kept = false,
+                b'*' => out.push(Ty::Int(4, true)),
+                b'-' | b'+' | b' ' | b'#' | b'\'' | b'.' | b'0'..=b'9' | b'h' => {}
+                b'l' if b.get(k + 1) == Some(&b'l') => (size, k) = (8, k + 1),
+                b'l' => size = long,
+                b'j' | b'q' => size = 8,
+                b'z' | b't' => size = word,
+                b'I' if b[k..].starts_with(b"I64") => (size, k) = (8, k + 2),
+                b'I' if b[k..].starts_with(b"I32") => k += 2,
+                b'I' => size = word,
+                _ => break,
+            }
+            k += 1;
+        }
+        let kind = match (scans, b[k]) {
+            (true, b'[') => {
+                k += 1;
+                k += usize::from(b.get(k) == Some(&b'^'));
+                k += 1 + b.get(k + 1..)?.iter().position(|c| *c == b']')?;
+                Ty::Int(word, true)
+            }
+            (true, _) | (_, b's' | b'p' | b'n') => Ty::Int(word, true),
+            (_, b'd' | b'i' | b'u' | b'x' | b'X' | b'o') => Ty::Int(size, true),
+            (_, b'c') => Ty::Int(4, true),
+            (_, b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A') => Ty::Float(8),
+            _ => return None,
+        };
+        if kept {
+            out.push(kind);
+        }
+        k += 1;
+    }
+    Some(out)
 }
 
 fn ty(c: char, word: u32, short: bool) -> Ty {

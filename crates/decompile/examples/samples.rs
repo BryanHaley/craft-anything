@@ -5,7 +5,7 @@
 #[path = "running/mod.rs"]
 mod running;
 
-use craft_anything_decompile::any::{Any, Near, lifter, mode};
+use craft_anything_decompile::any::{Any, Near, Written, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
 use craft_anything_decompile::linked;
 use craft_anything_decompile::maker::{Maker, Unit};
@@ -19,12 +19,15 @@ use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 struct Done {
+    entry: u32,
     name: String,
     near: Option<Near>,
     /// Whether it does what the original does, when that was looked at.
     does: Option<running::Verdict>,
     /// Why there's nothing to compare.
     why: String,
+    /// It's what the second try gave.
+    again: bool,
 }
 
 fn first_line(s: &str) -> String {
@@ -34,14 +37,19 @@ fn first_line(s: &str) -> String {
     l.unwrap_or("").chars().take(200).collect()
 }
 
-fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &Path) -> Vec<Done> {
+fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[String], out: &Path) -> Vec<Done> {
     let names: Vec<(u32, String)> = original.functions.iter().map(|f| (f.at, f.name.clone())).collect();
     let name = |e: u32| names.iter().find(|n| n.0 == e).map_or_else(String::new, |n| n.1.clone());
-    let failed = |why: &str| names.iter().map(|n| Done { name: n.1.clone(), near: None, does: None, why: why.to_string() }).collect::<Vec<_>>();
+    let failed = |why: &str| {
+        names.iter().map(|n| Done { entry: n.0, name: n.1.clone(), near: None, does: None, why: why.to_string(), again: false }).collect::<Vec<_>>()
+    };
     let Some(l) = lifter(mode(original)) else { return failed("no processor definition") };
     let language = maker.language(original.processor, flags);
+    // Only this front end reads what C++ adds.
+    let plus = cpp && maker.convention() == Some("x86-visual");
     // To see what each is worth: `HABITS=-tails,+rereads`.
     let mut language = language;
+    language.plus = plus;
     for h in std::env::var("HABITS").unwrap_or_default().split(',') {
         let on = h.starts_with('+');
         let place = match h.trim_start_matches(['+', '-']) {
@@ -62,60 +70,113 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     }
     let Some(any) = Any::new(original.clone().stripped(), maker.convention(), language, &l) else { return failed("no calling convention") };
     let file = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    busy().push((file.clone(), Instant::now()));
-    let written = any.decompile(&l);
-    busy().retain(|b| b.0 != file);
-    let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
-    let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
-    let mut made = maker.compile(&units, flags, &out.join("work"));
-    // One that doesn't compile with its callees may alone.
-    let fine: Vec<usize> = (0..written.len()).filter(|k| written[*k].text.is_ok()).collect();
-    let again: Vec<usize> = (0..made.len()).filter(|k| made[*k].is_err() && written[fine[*k]].alone.is_some()).collect();
-    let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: false })).collect();
-    if !units.is_empty() {
-        for (k, m) in again.into_iter().zip(maker.compile(&units, flags, &out.join("work"))) {
-            made[k] = m;
-        }
-    }
-    let mut made = made.into_iter();
-    let mut done = Vec::new();
-    for w in written {
-        let mut d = Done { name: name(w.entry), near: None, does: None, why: String::new() };
-        let safe: String = d.name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '-' }).take(80).collect();
-        let file = out.join(format!("{safe}.c"));
-        match w.text {
-            Err(e) => d.why = format!("not written: {e}"),
-            Ok(text) => {
-                let mut text = text;
-                match made.next().unwrap_or(Err("not compiled".into())) {
-                    Err(e) => d.why = format!("doesn't compile: {}", first_line(&e)),
-                    Ok(b) => match laid::read(&b).ok().and_then(|l| l.into_iter().next()) {
-                        None => d.why = "its object can't be read".into(),
-                        Some(m) => {
-                            let at = m.functions.iter().find(|f| craft_anything_decompile::score::address_in(&f.name) == Some(w.entry)).map(|f| f.at);
-                            d.near = at.and_then(|a| any.compare(w.entry, &m, a, &l));
-                            if let (Some(a), true) = (at, std::env::var_os("SAMPLES_SHOW").is_some()) {
-                                text.push_str(&beside(&any.laid, w.entry, &m, a, &l));
-                            }
-                            if std::env::var_os("SAMPLES_RUN").is_some() {
-                                d.does = at.map(|a| running::compare(&any, w.entry, &m, a));
-                            }
-                            if d.near.is_none() {
-                                d.why = at.map_or("it isn't in its object", |_| "its object's code can't be followed").into();
-                            }
-                        }
-                    },
-                }
-                text.push_str(&format!("\n// {} {:?} {}\n", d.name, d.near, d.why));
-                let _ = std::fs::write(file, text);
+    // Only the decompiling is timed: a compiler may have to wait for its turn.
+    let timed = |write: &dyn Fn() -> Vec<Written>| {
+        busy().push((file.clone(), Instant::now()));
+        let written = write();
+        busy().retain(|b| b.0 != file);
+        written
+    };
+    let first = timed(&|| any.decompile(&l));
+    let run = Tries { maker, any: &any, lifter: &l, flags, cpp: plus };
+    let (mut done, mut sources) = run.compare(first, &name, out);
+    // One more try for those that didn't come out the same.
+    let missed = |d: &Done| !d.near.as_ref().is_some_and(|n| n.exact);
+    if std::env::var("SAMPLES_TRIES").as_deref() != Ok("1") {
+        let second = out.join("other");
+        let again: Vec<Written> = timed(&|| any.other_way(&l)).into_iter().filter(|w| done.iter().any(|d| d.entry == w.entry && missed(d))).collect();
+        let (others, texts) = run.compare(again, &name, &second);
+        for mut o in others {
+            let Some(d) = done.iter_mut().find(|d| d.entry == o.entry) else { continue };
+            if missed(&o) && (d.near.is_some() || o.near.is_none()) {
+                continue;
             }
+            if let Some(t) = texts.iter().find(|t| t.0 == o.entry) {
+                sources.retain(|s| s.0 != o.entry);
+                sources.push(t.clone());
+            }
+            let _ = std::fs::rename(second.join(source_name(&o.name)), out.join(source_name(&o.name)));
+            o.again = true;
+            *d = o;
         }
-        done.push(d);
     }
-    if std::env::var_os("SAMPLES_LINK").is_some() {
+    // C++ names say more than a function's own, so no line can give them.
+    if std::env::var_os("SAMPLES_LINK").is_some() && !plus {
         link(maker, original, bytes, flags, out, &sources, &mut done);
     }
     done
+}
+
+fn source_name(function: &str) -> String {
+    let safe: String = function.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '-' }).take(80).collect();
+    format!("{safe}.c")
+}
+
+/// What every try at a file has in common.
+struct Tries<'a> {
+    maker: &'a Maker,
+    any: &'a Any,
+    lifter: &'a Lifter,
+    flags: &'a [String],
+    cpp: bool,
+}
+
+impl Tries<'_> {
+    /// Compile what was written, and compare each with the original; its texts go with it.
+    fn compare(&self, written: Vec<Written>, name: &dyn Fn(u32) -> String, out: &Path) -> (Vec<Done>, Vec<(u32, String)>) {
+        let Self { maker, any, lifter: l, flags, cpp: plus } = *self;
+        if written.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let _ = std::fs::create_dir_all(out);
+        let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: plus })).collect();
+        let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
+        let mut made = maker.compile(&units, flags, &out.join("work"));
+        // One that doesn't compile with its callees may alone.
+        let fine: Vec<usize> = (0..written.len()).filter(|k| written[*k].text.is_ok()).collect();
+        let again: Vec<usize> = (0..made.len()).filter(|k| made[*k].is_err() && written[fine[*k]].alone.is_some()).collect();
+        let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: plus })).collect();
+        if !units.is_empty() {
+            for (k, m) in again.into_iter().zip(maker.compile(&units, flags, &out.join("work"))) {
+                made[k] = m;
+            }
+        }
+        let mut made = made.into_iter();
+        let mut done = Vec::new();
+        for w in written {
+            let mut d = Done { entry: w.entry, name: name(w.entry), near: None, does: None, why: String::new(), again: false };
+            let file = out.join(source_name(&d.name));
+            match w.text {
+                Err(e) => d.why = format!("not written: {e}"),
+                Ok(text) => {
+                    let mut text = text;
+                    match made.next().unwrap_or(Err("not compiled".into())) {
+                        Err(e) => d.why = format!("doesn't compile: {}", first_line(&e)),
+                        Ok(b) => match laid::read(&b).ok().and_then(|l| l.into_iter().next()) {
+                            None => d.why = "its object can't be read".into(),
+                            Some(m) => {
+                                let at = m.functions.iter().find(|f| craft_anything_decompile::score::address_in(&f.name) == Some(w.entry)).map(|f| f.at);
+                                d.near = at.and_then(|a| any.compare(w.entry, &m, a, l));
+                                if let (Some(a), true) = (at, std::env::var_os("SAMPLES_SHOW").is_some()) {
+                                    text.push_str(&beside(&any.laid, w.entry, &m, a, l));
+                                }
+                                if std::env::var_os("SAMPLES_RUN").is_some() {
+                                    d.does = at.map(|a| running::compare(any, w.entry, &m, a));
+                                }
+                                if d.near.is_none() {
+                                    d.why = at.map_or("it isn't in its object", |_| "its object's code can't be followed").into();
+                                }
+                            }
+                        },
+                    }
+                    text.push_str(&format!("\n// {} {:?} {}\n", d.name, d.near, d.why));
+                    let _ = std::fs::write(file, text);
+                }
+            }
+            done.push(d);
+        }
+        (done, sources)
+    }
 }
 
 /// Put the whole file together again: what compiles as source, the rest as it was, linked as a
@@ -145,7 +206,7 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
         Ok(b) => format!("links: {} bytes, {kept_count} functions as they were", b.len()),
         Err(e) => format!("doesn't link: {}", first_line(&e)),
     };
-    done.push(Done { name: "(whole)".into(), near: None, does: None, why });
+    done.push(Done { entry: 0, name: "(whole)".into(), near: None, does: None, why, again: false });
 }
 
 /// Link a sample, and read what came out with its own names only for saying which function is which.
@@ -226,21 +287,37 @@ fn main() {
     let results: Vec<(String, Vec<Done>)> = samples
         .par_iter()
         .zip(objects)
-        .map(|(s, o)| {
+        .zip(&units)
+        .map(|((s, o), u)| {
             let stem = Path::new(s).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
             let folder = out.join(&stem);
             let _ = std::fs::create_dir_all(&folder);
             let done = match o {
-                Err(e) => vec![Done { name: format!("({stem})"), near: None, does: None, why: format!("sample doesn't compile: {}", first_line(&e)) }],
+                Err(e) => vec![Done {
+                    entry: 0,
+                    name: format!("({stem})"),
+                    near: None,
+                    does: None,
+                    why: format!("sample doesn't compile: {}", first_line(&e)),
+                    again: false,
+                }],
                 Ok(b) => match linked.as_ref().map_or_else(|| laid::read(&b), |how| together(&maker, &b, how == "shared", &own, &folder)) {
-                    Err(e) => vec![Done { name: format!("({stem})"), near: None, does: None, why: format!("sample's object can't be read: {e}") }],
-                    Ok(list) => list.iter().flat_map(|l| one(&maker, l, &b, &own, &folder)).collect(),
+                    Err(e) => vec![Done {
+                        entry: 0,
+                        name: format!("({stem})"),
+                        near: None,
+                        does: None,
+                        why: format!("sample's object can't be read: {e}"),
+                        again: false,
+                    }],
+                    Ok(list) => list.iter().flat_map(|l| one(&maker, l, (&b, u.cpp), &own, &folder)).collect(),
                 },
             };
             (stem, done)
         })
         .collect();
     let mut total = (0, 0, 0, 0.0, 0);
+    let second = results.iter().flat_map(|r| &r.1).filter(|d| d.again && d.near.as_ref().is_some_and(|n| n.exact)).count();
     let mut lines = String::new();
     let mut whys: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for (stem, done) in &results {
@@ -282,6 +359,7 @@ fn main() {
         total.4,
         100.0 * total.3 / total.0.max(1) as f64
     );
+    println!("  {second} of the exact ones by the second try");
     let mut whys: Vec<_> = whys.into_iter().collect();
     whys.sort_by_key(|w| std::cmp::Reverse(w.1));
     for (w, n) in whys.iter().take(12) {

@@ -130,6 +130,8 @@ pub enum Helper {
     Math(&'static str, u32),
     /// 64-bit arithmetic.
     Long(&'static str),
+    /// A 64-bit number moved by so many bits.
+    Shift(&'static str),
     /// Room on the stack, eax bytes.
     Stack,
     /// Sets up an exception frame.
@@ -165,6 +167,24 @@ const HELPERS: &[(&str, Helper)] = &[
     ("__EH_prolog", Helper::Prolog),
 ];
 
+/// Those only looked for in object files ([`crate::program::Program::object`]).
+const LATER: &[(&str, Helper)] =
+    &[("__ftol2_sse", Helper::FloatToInt), ("__allshl", Helper::Shift("<<")), ("__allshr", Helper::Shift(">>")), ("__aullshr", Helper::Shift("u>>"))];
+
+pub fn later(name: &str) -> Option<Helper> {
+    LATER.iter().find(|h| h.0 == name).map(|h| h.1)
+}
+
+/// The proto of one of those.
+pub fn later_proto(name: &str) -> Option<Proto> {
+    let base = Proto { name: Some(name.to_string()), returns: true, gives: Gives::Long, ..Proto::default() };
+    Some(match later(name)? {
+        // The number in edx:eax, and how far in cl.
+        Helper::Shift(_) => Proto { chosen: 1 | 2 | 4, ..base },
+        _ => Proto { floats: 1, ..base },
+    })
+}
+
 pub fn helper(name: &str) -> Option<Helper> {
     HELPERS.iter().find(|h| h.0 == name).map(|h| h.1)
 }
@@ -182,7 +202,7 @@ pub fn library(name: &str) -> Option<Proto> {
             Helper::FloatToInt => Proto { floats: 1, gives: Gives::Long, ..base },
             Helper::Math(_, n) => Proto { floats: n, gives: Gives::Float, ..base },
             Helper::Long(_) => Proto { stack: 4, pops: 16, convention: Convention::Stdcall, gives: Gives::Long, ..base },
-            Helper::Stack | Helper::Prolog => base,
+            Helper::Stack | Helper::Prolog | Helper::Shift(_) => base,
         });
     }
     if VARARGS.contains(&name) {

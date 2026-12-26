@@ -69,19 +69,26 @@ fn numbers(e: &Expr, out: &mut BTreeSet<i64>) {
     });
 }
 
+/// Whether a number is taken off, or put on, what a test is about.
+fn less(c: &Expr) -> bool {
+    let mut found = false;
+    c.each(&mut |x| found |= matches!(x, Expr::Bin(Bin::Add | Bin::Sub, _, n) if matches!(**n, Expr::Num(..))));
+    found
+}
+
 /// Turn each such run of tests into one choice.
 ///
 /// `each` when its compiler asks for each number by itself, so that a range is no `switch`; `asked`
-/// is [`crate::raise::Raised::asked`].
+/// is [`crate::raise::Raised::asked`]; `takes` as in [`crate::language::Habits::takes`].
 pub fn find(
     b: &mut Vec<Piece>,
     edges: &mut HashMap<(usize, usize), Vec<Stmt>>,
     early: &HashMap<usize, Vec<(usize, Var)>>,
-    each: bool,
+    (each, takes): (bool, bool),
     asked: Option<&BTreeSet<u32>>,
 ) {
     for h in 0..b.len() {
-        one(b, edges, early, h, (each, asked));
+        one(b, edges, early, h, (each, takes, asked));
     }
 }
 
@@ -90,7 +97,7 @@ fn one(
     edges: &mut HashMap<(usize, usize), Vec<Stmt>>,
     early: &HashMap<usize, Vec<(usize, Var)>>,
     h: usize,
-    (each, asked): (bool, Option<&BTreeSet<u32>>),
+    (each, takes, asked): (bool, bool, Option<&BTreeSet<u32>>),
 ) -> Option<()> {
     let Out::If(c, ..) = &b[h].out else { return None };
     let x = subject(c).filter(|x| !matches!(x, Expr::Num(..))).cloned()?;
@@ -131,6 +138,9 @@ fn one(
     let ifs = tests.iter().filter(|k| matches!(b[**k].out, Out::If(..))).count();
     // All of them come before what they choose from.
     if ifs < 2 && !sure || tests.last().is_some_and(|l| l - h + 1 != tests.len()) {
+        return None;
+    }
+    if takes && !tests.iter().any(|k| matches!(&b[*k].out, Out::If(c, ..) if less(c))) {
         return None;
     }
     let equal = tests.iter().filter(|k| matches!(&b[**k].out, Out::If(Expr::Bin(Bin::Eq | Bin::Ne, ..), ..))).count();

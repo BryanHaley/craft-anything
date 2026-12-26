@@ -215,14 +215,12 @@ pub enum Expr {
     /// after it: the call hands it back, or is its constructor.
     Made(usize, Box<Call>),
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `(v = x)`, where a value is wanted: the place, and what it's given.
+    Assign(Box<Expr>, Box<Expr>),
+    /// `v++`, `v--`, or a step of more bytes: what the place held before.
+    Step(Box<Expr>, i64),
     /// A variable's value, and then so much is added to it: `v++`.
     Stepped(Var, i64),
-    /// What's in memory there, and then so much is added to it: `p->n--`.
-    After(Ty, Box<Expr>, i64),
-    /// What's in memory there gets a value, which is this one's too: `a = b = 0`.
-    Put(Ty, Box<Expr>, Box<Expr>),
-    /// A variable gets a value, which is this one's too: `(c = f()) != 0`.
-    Let(Var, Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -396,16 +394,17 @@ impl Expr {
 
     pub fn ty(&self, vars: &[Slot]) -> Ty {
         match self {
-            Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) | Self::After(t, ..) | Self::Put(t, ..) => *t,
+            Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) => *t,
             Self::Real(_, n) => Ty::Float(*n),
             Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Outer | Self::Local(..) | Self::Made(..) => INT,
-            Self::Var(v) | Self::Stepped(v, _) | Self::Let(v, _) => vars.get(*v).map_or(INT, |s| s.ty),
+            Self::Var(v) | Self::Stepped(v, _) => vars.get(*v).map_or(INT, |s| s.ty),
             Self::Un(Un::No, _) => Ty::Bool,
             Self::Un(_, a) => promoted(a.ty(vars)),
             Self::Bin(o, ..) if o.compares() || matches!(o, Bin::Both | Bin::Either) => Ty::Bool,
             Self::Bin(Bin::Shl | Bin::Shr, a, _) => promoted(a.ty(vars)),
             Self::Bin(_, a, b) | Self::Choose(_, a, b) => together(a.ty(vars), b.ty(vars)),
             Self::Call(c) => c.gives,
+            Self::Assign(v, _) | Self::Step(v, _) => v.ty(vars),
         }
     }
 
@@ -437,8 +436,8 @@ impl Expr {
 
     pub fn parts(&self) -> Vec<&Self> {
         match self {
-            Self::Un(_, a) | Self::Let(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::After(_, a, _) => vec![a],
-            Self::Bin(_, a, b) | Self::Put(_, a, b) => vec![a, b],
+            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::Step(a, _) => vec![a],
+            Self::Bin(_, a, b) | Self::Assign(a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
             Self::Call(c) | Self::Made(_, c) => match &c.who {
                 Who::Pointer { at, .. } => c.args.iter().chain([&**at]).collect(),
@@ -450,8 +449,8 @@ impl Expr {
 
     pub fn parts_mut(&mut self) -> Vec<&mut Self> {
         match self {
-            Self::Un(_, a) | Self::Let(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::After(_, a, _) => vec![a],
-            Self::Bin(_, a, b) | Self::Put(_, a, b) => vec![a, b],
+            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::Step(a, _) => vec![a],
+            Self::Bin(_, a, b) | Self::Assign(a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
             Self::Call(c) | Self::Made(_, c) => match &mut c.who {
                 Who::Pointer { at, .. } => c.args.iter_mut().chain([&mut **at]).collect(),

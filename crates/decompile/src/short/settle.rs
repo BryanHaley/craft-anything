@@ -168,7 +168,7 @@ fn after(whole: &[Stmt], b: &[Stmt], k: usize) -> Option<(Var, Expr)> {
             inside |= surely(e, *x);
         }
     });
-    (!others && (calls == 0 || calls == 1 && inside)).then(|| (*x, Expr::After(*t, a.clone(), if *o == Bin::Add { n } else { -n })))
+    (!others && (calls == 0 || calls == 1 && inside)).then(|| (*x, Expr::Step(Box::new(Expr::At(*t, a.clone())), if *o == Bin::Add { n } else { -n })))
 }
 
 /// Whether an expression always looks at a variable.
@@ -1005,7 +1005,7 @@ fn let_first(e: &mut Expr, v: Var, value: &Expr) -> bool {
     };
     match e {
         Expr::Var(w) if *w == v => {
-            *e = Expr::Let(v, Box::new(value.clone()));
+            *e = Expr::Assign(Box::new(Expr::Var(v)), Box::new(value.clone()));
             true
         }
         Expr::Bin(Bin::Both | Bin::Either, a, _) => let_first(a, v, value),

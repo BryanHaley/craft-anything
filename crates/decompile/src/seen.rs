@@ -91,12 +91,23 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
                 out.push('\n');
             }
         }
-        out.push_str("__declspec(noinline) ");
+        if !body.trim_start().starts_with("__declspec(noinline)") {
+            out.push_str("__declspec(noinline) ");
+        }
         out.push_str(&renamed(body));
         out.push('\n');
         given.extend(own);
     }
     let mut top = String::new();
+    // C's short names for structures come before any use of them.
+    let named = |t: &str| t.lines().filter(|l| l.starts_with("typedef struct ")).map(str::to_string).collect::<Vec<_>>();
+    for l in named(&out).into_iter().chain(named(caller)).collect::<BTreeSet<_>>() {
+        top.push_str(&l);
+        top.push('\n');
+    }
+    let without = |t: &str| t.split_inclusive('\n').filter(|l| !l.starts_with("typedef struct ")).collect::<String>();
+    out = without(&out);
+    let caller = &without(caller);
     // The caller's own definition is the first line that isn't a declaration.
     let defined = caller
         .lines()
