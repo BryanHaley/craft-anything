@@ -1624,7 +1624,14 @@ fn used_first(mut items: Vec<(String, String)>) -> Vec<(String, String)> {
 
 /// The order [`used_first`] puts `items` in, or the line to add that breaks a circle in it.
 fn in_order_of_use(items: &[(String, String)]) -> Result<Vec<usize>, (String, String)> {
-    let named = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()).unwrap_or("").to_string();
+    let named = |key: &str| {
+        let word = key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()).unwrap_or("");
+        // A constructor or destructor written outside its class isn't the class, which it needs:
+        // by one name, FDNY's `ScriptStr::~ScriptStr()` was put 500 lines above ScriptStr.
+        let full = key.rsplit(' ').next().unwrap_or(key);
+        let class = full.rsplit_once("::").map(|(c, _)| c.rsplit("::").next().unwrap_or(c));
+        if class == Some(word) { full.to_string() } else { word.to_string() }
+    };
     let names: Vec<String> = items.iter().map(|(k, _)| named(k)).collect();
     // The names each one uses that others declare. A name counts as declared once any of its
     // declarations is in place: a forward `typedef struct X X;` is enough for a pointer to it, so
@@ -4224,6 +4231,21 @@ mod tests {
         let code = "struct Data { int n; int m; };\nextern Data g_none;\nint sub_43d330(void)\n{\n    Str s;\n    return g_none.m;\n}\n";
         let own = copies(code, &["struct Data".into()]);
         assert!(own.contains("p = &g_none_in_sub_43d330;") && own.contains("    Str_in_sub_43d330 s;"), "{own}");
+    }
+
+    /// A destructor written outside its class comes after it, wherever an answer put the class.
+    #[test]
+    fn a_destructor_outside_its_class_comes_after_it() {
+        let d = |k: &str, t: &str| (k.to_string(), t.to_string());
+        let items = vec![
+            d("inline () Str::~Str", "inline Str::~Str()\n{\n    if (p != 0) Free(p);\n}"),
+            d("struct Str", "struct Str { Data *p; ~Str(); };"),
+            d("struct Data", "struct Data { int n; };"),
+            d("decl Free", "void Free(Data *d);"),
+        ];
+        let order: Vec<String> = used_first(items).into_iter().map(|(k, _)| k).collect();
+        let at = |k: &str| order.iter().position(|o| o == k).unwrap();
+        assert!(at("struct Str") < at("inline () Str::~Str") && at("struct Data") < at("inline () Str::~Str"), "{order:?}");
     }
 
     /// What holds a whole value of a type, or is based on it, comes after its definition, not only

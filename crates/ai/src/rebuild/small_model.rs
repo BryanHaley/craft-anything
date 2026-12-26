@@ -78,6 +78,8 @@ const LOCAL_TOKENS: u32 = 12_000;
 /// And one told not to think: of 435 of FDNY's answers all but a few were a sixth of this, and one
 /// that ran on for 16 minutes had no function in it.
 const STRAIGHT_TOKENS: u32 = 6_000;
+/// The most of a cut-off answer's thinking it is given back: about a third of the longest.
+const THOUGHT_BYTES: usize = 40 * 1024;
 /// Answers cut off at a backend's limit before any C that don't count as one of the session's.
 const CUT_OFFS: u32 = 2;
 /// Versions the permuter compiles at once, beside the model's server.
@@ -614,9 +616,7 @@ pub(super) fn session(
                 "Small model mode: {}'s answer ran out of room before its source was whole, so it was asked again, to answer straight away.",
                 wait.name
             ));
-            messages.push(Msg::user_text(format!(
-                "That answer ran out of room before its source was whole. Think less this time: answer straight away with the function's source in one ```{fence} block, the declarations it needs, then its definition."
-            )));
+            messages.push(Msg::user_text(cut_off_text(&thinking, fence)));
             continue;
         }
         let same = code.as_ref().map(|c| lookup::same_code(language, c)).unwrap_or_default();
@@ -871,6 +871,27 @@ fn lookup_of(text: &str) -> Option<String> {
     let rest = t.lines().find_map(|l| l.trim().strip_prefix("LOOKUP:"))?;
     let name = rest.trim();
     (!name.is_empty() && name.len() < 200).then(|| name.to_string())
+}
+
+/// What a model whose answer was cut off is asked: to answer now, from where its thinking had got to.
+/// It isn't sent its own thinking otherwise, and FDNY's local models began again with nothing of the
+/// 15 minutes each first answer had thought for.
+fn cut_off_text(thinking: &str, fence: &str) -> String {
+    let answer = format!("answer straight away with the function's source in one ```{fence} block, the declarations it needs, then its definition.");
+    let thinking = thinking.trim();
+    if thinking.is_empty() {
+        return format!("That answer ran out of room before its source was whole. Think less this time: {answer}");
+    }
+    // Its end is where it had got to.
+    let mut from = thinking.len().saturating_sub(THOUGHT_BYTES);
+    while !thinking.is_char_boundary(from) {
+        from += 1;
+    }
+    let from = if from == 0 { 0 } else { thinking[from..].find('\n').map_or(from, |n| from + n + 1) };
+    format!(
+        "That answer ran out of room before its source was whole. Your thinking had got this far:\n\n<thinking>\n{}\n</thinking>\n\nDon't go over it again: take what it found and {answer}",
+        &thinking[from..]
+    )
 }
 
 /// The fenced block a reply's thinking ends with, for a reply that is otherwise empty: DeepSeek
@@ -2797,6 +2818,16 @@ mod tests {
     use super::*;
     use crate::model::{StopReason, TurnResult};
     use std::sync::Arc;
+
+    /// A cut-off answer is asked again with the end of its thinking, from the start of a line.
+    #[test]
+    fn a_cut_off_answer_is_given_its_thinking_back() {
+        let long = format!("first idea\n{}\nthe loop counts down — so", "é\n".repeat(THOUGHT_BYTES));
+        let text = cut_off_text(&long, "cpp");
+        assert!(text.contains("the loop counts down — so\n</thinking>") && !text.contains("first idea") && text.contains("```cpp"));
+        assert!(text.len() < THOUGHT_BYTES + 1024);
+        assert!(cut_off_text("short", "c").contains("<thinking>\nshort\n") && !cut_off_text(" ", "c").contains("<thinking>"));
+    }
 
     /// A compile error in another function's C is put down to the answer's declarations, by name.
     #[test]
