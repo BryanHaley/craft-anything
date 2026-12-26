@@ -124,6 +124,7 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
     if !s.hops.is_empty() {
         asides(&mut out, &s.hops);
     }
+    out.splice(0..0, r.first.iter().cloned());
     tidy(&mut out);
     out
 }

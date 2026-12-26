@@ -93,6 +93,8 @@ pub struct Raised {
     pub leaves: bool,
     /// Its blocks are in the source's order (16-bit code whose loops nobody turned round).
     pub still: bool,
+    /// What the variables of a loop that the function starts with have the first time round.
+    pub first: Vec<Stmt>,
     /// See [`Habits::tests_last`].
     pub tests_last: bool,
     /// Blocks, by address, whose last jump goes to what comes right after it: `c ? f() : (void)0`.
@@ -197,6 +199,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     }
     let (blocks, edges) = r.statements(gives);
     let early = std::mem::take(&mut r.early);
+    let first = r.at_first();
     let params = r.arguments(&proto);
     let things = r.things(guard);
     let hops = crate::short::hops(&s, &p.image);
@@ -244,6 +247,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         leaves: choices.habits.leaves,
         outward: s.flags,
         still: s.step > 1 && !choices.habits.alone,
+        first,
         tests_last: choices.habits.tests_last,
         hops,
         asked,
@@ -2766,6 +2770,21 @@ impl<'a> Raise<'a> {
             out.push(Piece { start: block.start, body, out: end, preds: block.preds.clone() });
         }
         (out, edges)
+    }
+
+    /// The function's first block, when it's gone back to, takes values from no block before it: a
+    /// variable that isn't the argument's own is set to it first.
+    fn at_first(&self) -> Vec<Stmt> {
+        let start = &self.s.blocks[0];
+        let sets = start.phis.iter().filter(|p| self.live[**p as usize]).filter_map(|phi| {
+            let node = &self.s.nodes[*phi as usize];
+            let v = self.named[*phi as usize]?;
+            let i = *node.ins.first().filter(|_| node.ins.len() > start.preds.len())?;
+            let own = self.named[i as usize] == Some(v) || matches!(self.s.node(i).kind, Kind::Undef);
+            let e = if own { return None } else { self.value(i) };
+            (e != Expr::Var(v)).then_some((v, e))
+        });
+        one_at_a_time(sets.collect()).into_iter().map(|(v, e)| Stmt::Set(v, e)).collect()
     }
 
     /// A byte that was made a word before it was asked whether it's nothing: `!x` does that, and
