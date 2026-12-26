@@ -394,8 +394,6 @@ fn a_way_out_on_a_condition_is_one_of_two() {
 fn an_argument_put_back_is_given() {
     // addiu sp, -24; sw ra, 20(sp); sw s0, 16(sp); jal A; move s0, a0; jal B; move a0, s0; lw ra;
     // lw s0; jr ra; addiu sp, 24
-    let s = mips(&[
-        0x27bd_ffe8, 0xafbf_0014, 0xafb0_0010, 0x0c10_2000, 0x0080_8021, 0x0c10_2400, 0x0200_2021, 0x8fbf_0014, 0x8fb0_0010, RETURN, 0x27bd_0018,
-    ]);
+    let s = mips(&[0x27bd_ffe8, 0xafbf_0014, 0xafb0_0010, 0x0c10_2000, 0x0080_8021, 0x0c10_2400, 0x0200_2021, 0x8fbf_0014, 0x8fb0_0010, RETURN, 0x27bd_0018]);
     assert!(s.contains("sub_00409000(a1)"), "{s}");
 }
