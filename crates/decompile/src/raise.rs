@@ -2774,17 +2774,22 @@ impl<'a> Raise<'a> {
 
     /// The function's first block, when it's gone back to, takes values from no block before it: a
     /// variable that isn't the argument's own is set to it first.
-    fn at_first(&self) -> Vec<Stmt> {
+    fn at_first(&mut self) -> Vec<Stmt> {
         let start = &self.s.blocks[0];
-        let sets = start.phis.iter().filter(|p| self.live[**p as usize]).filter_map(|phi| {
-            let node = &self.s.nodes[*phi as usize];
-            let v = self.named[*phi as usize]?;
-            let i = *node.ins.first().filter(|_| node.ins.len() > start.preds.len())?;
-            let own = self.named[i as usize] == Some(v) || matches!(self.s.node(i).kind, Kind::Undef);
-            let e = if own { return None } else { self.value(i) };
-            (e != Expr::Var(v)).then_some((v, e))
-        });
-        one_at_a_time(sets.collect()).into_iter().map(|(v, e)| Stmt::Set(v, e)).collect()
+        let sets: Vec<_> = start
+            .phis
+            .iter()
+            .filter(|p| self.live[**p as usize])
+            .filter_map(|phi| {
+                let node = &self.s.nodes[*phi as usize];
+                let v = self.named[*phi as usize]?;
+                let i = *node.ins.first().filter(|_| node.ins.len() > start.preds.len())?;
+                let own = self.named[i as usize] == Some(v) || matches!(self.s.node(i).kind, Kind::Undef);
+                let e = if own { return None } else { self.value(i) };
+                (e != Expr::Var(v)).then_some((v, e))
+            })
+            .collect();
+        one_at_a_time(sets, self.s.code.is_empty().then_some(&mut self.vars)).into_iter().map(|(v, e)| Stmt::Set(v, e)).collect()
     }
 
     /// A byte that was made a word before it was asked whether it's nothing: `!x` does that, and
