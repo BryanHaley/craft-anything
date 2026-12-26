@@ -96,34 +96,6 @@ impl Maker {
 
     /// What it does with these flags that tells what its code came from.
     pub fn habits(&self, processor: &str, flags: &[String]) -> Habits {
-        let mut h = self.known_habits(processor, flags);
-        for n in std::env::var("TRY").unwrap_or_default().split(',') {
-            match n {
-                "tails" => h.tails = !h.tails,
-                "turns" => h.turns = !h.turns,
-                "counts" => h.counts = !h.counts,
-                "reverses" => h.reverses = !h.reverses,
-                "up" => h.places = Places::Up,
-                "down" => h.places = Places::Down,
-                "all" => h.places = Places::All,
-                "rereads" => h.rereads = !h.rereads,
-                "spares" => h.spares = !h.spares,
-                "scales" => h.scales = !h.scales,
-                "leaves" => h.leaves = !h.leaves,
-                "last" => h.last = !h.last,
-                "echoes" => h.echoes = !h.echoes,
-                "late" => h.late = Late::Always,
-                "straight" => h.late = Late::Straight,
-                "strict" => h.strict = !h.strict,
-                "merges" => h.merges = !h.merges,
-                "plain" => h.plain = !h.plain,
-                _ => {}
-            }
-        }
-        h
-    }
-
-    fn known_habits(&self, processor: &str, flags: &[String]) -> Habits {
         if processor == crate::short::NAME {
             // Borland's `-O` only shortens jumps; what works on the whole function came with 3.0.
             let whole =

@@ -12,7 +12,7 @@ mod settle;
 mod whole;
 
 pub use blocks::{asked, hops, thread};
-pub use places::{choices, stores};
+pub use places::{adds, choices, stores};
 pub use settle::{beyond, settle, tidy, upward};
 pub use whole::{gives_two, half, whole};
 
@@ -34,6 +34,8 @@ const DS: u64 = 3;
 
 /// SI and DI.
 pub const VARIABLES: [u32; 2] = [0x18, 0x1c];
+/// From here on a home is a register that a variable of a block has.
+pub const BLOCKS: u32 = 0x800;
 /// From here on a home is a place on the stack, by how far down it is.
 pub const PLACES: u32 = 0x1000;
 
@@ -52,7 +54,7 @@ pub fn home(l: crate::ssa::Loc) -> Option<u32> {
 
 /// Whether a home is one a variable of the source has, and not a register things pass through.
 pub fn is_home(r: u32) -> bool {
-    VARIABLES.contains(&r) || r >= PLACES
+    VARIABLES.contains(&r) || r >= BLOCKS
 }
 /// The registers that hold the segment near data is in, which a function leaves alone.
 pub const NEAR: [(u32, u32); 2] = [((NEW + 4 * SS) as u32, 4), ((NEW + 4 * DS) as u32, 4)];

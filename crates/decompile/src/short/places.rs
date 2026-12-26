@@ -46,6 +46,22 @@ pub fn stores(s: &Ssa, image: &Image) -> (BTreeSet<u32>, BTreeMap<u32, u32>) {
     (anew, kept)
 }
 
+/// Stores that add a number below nothing, which `m += -11` and one step of a pointer down are.
+pub fn adds(s: &Ssa, image: &Image) -> BTreeSet<u32> {
+    let below = |b: &[u8]| {
+        let [op @ (0x81 | 0x83), m, rest @ ..] = b else { return false };
+        let skip = match m >> 6 {
+            0 if m & 7 == 6 => 2,
+            0 => 0,
+            n => usize::from(n),
+        };
+        let last = if *op == 0x81 { skip + 1 } else { skip };
+        m >> 3 & 7 == 0 && rest.get(last).is_some_and(|x| *x > 0x7f)
+    };
+    let stores = s.blocks.iter().flat_map(|b| &b.effects).map(|e| s.node(*e)).filter(|n| s.step > 1 && n.kind == Kind::Store);
+    stores.filter(|n| image.read(n.addr, 6).is_some_and(below)).map(|n| n.addr).collect()
+}
+
 /// Whether AX is made zero, or given a number, between two addresses.
 fn cleared(image: &Image, from: u32, to: u32) -> bool {
     let Some(b) = to.checked_sub(from).and_then(|n| image.read(from, n as usize)) else { return true };

@@ -1118,7 +1118,10 @@ impl<'a> Printer<'a> {
                     && !self.s.anew.contains(n)
                     && let Some((o, by)) = own_change(e, &|x| matches!(x, Expr::At(u, b) if u.size() == t.size() && **b == *a)) =>
             {
-                let t = self.changed(&self.at(*t, a), o, by);
+                let t = match by {
+                    Expr::Num(k @ 2.., _) if o == Bin::Sub && self.s.adds.contains(n) => format!("{} += -{k}", self.at(*t, a)),
+                    by => self.changed(&self.at(*t, a), o, by),
+                };
                 self.line(depth, &format!("{t};"));
             }
             Stmt::Store(t, a, e, _) => {

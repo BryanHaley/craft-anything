@@ -898,7 +898,9 @@ fn adjacent(b: &[Stmt], v: Var, p: Var) -> bool {
 
 /// A copy of a variable that never changes, itself never changed, is that variable.
 fn same_all_along(s: &mut Source) {
-    for v in 0..s.vars.len() {
+    // One with a home of its own is no copy.
+    let own = |s: &Source, v: Var| s.steady && s.homes.get(&v).is_some_and(|r| super::is_home(*r)) && occurs(&s.body, v) > 2;
+    for v in (0..s.vars.len()).filter(|v| !own(s, *v)).collect::<Vec<_>>() {
         let (mut sets, mut from) = (0, None);
         tree::each_stmt(&s.body, &mut |x| {
             if let Stmt::Set(y, e) = x
@@ -1069,7 +1071,7 @@ fn scopes(s: &mut Source) {
     if !s.steady {
         return;
     }
-    let free = |r: &u32| matches!(r, 4 | 8);
+    let free = |r: &u32| matches!(r, 4 | 8) || (super::BLOCKS..super::PLACES).contains(r);
     let own: Vec<Var> = (0..s.vars.len())
         .filter(|v| s.vars[*v].role == Role::Local && (s.scoped.contains(v) || s.homes.get(v).is_some_and(free) && !s.places.contains_key(v)))
         .collect();

@@ -344,6 +344,8 @@ pub struct Source {
     pub far: BTreeSet<Var>,
     /// Stores, by address, of something worked out from what an instruction before had loaded there.
     pub anew: BTreeSet<u32>,
+    /// Stores, by address, that add a number below nothing.
+    pub adds: BTreeSet<u32>,
     /// Each variable is in a register or on the stack, and never in both.
     pub steady: bool,
     /// Those that are in one place one after the other: the first, and another.

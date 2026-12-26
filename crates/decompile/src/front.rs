@@ -2347,12 +2347,12 @@ impl Build<'_> {
                     let half = self.front.abi.halves && self.image.u32(addr).is_some_and(|w| w >> 31 == 0);
                     self.put.insert(r, if half { out.size.min(4) } else { out.size });
                 }
-                let own = matches!(l, Loc::Reg(r) if k == 0 && self.front.steady && crate::short::VARIABLES.contains(&r));
-                let v = if own { self.another(v, false, addr) } else { v };
+                let whole = k == 0 && self.front.steady && out.size == self.front.abi.word;
+                let to = if let Loc::Reg(r) = l { whole.then_some(r) } else { None };
+                let home = to.and_then(|r| if crate::short::VARIABLES.contains(&r) { Some(r) } else { self.block_home(r, v, addr) });
+                let v = if let Some(h) = home { self.another(v, h, addr) } else { v };
                 // One that was in a variable's own register is that variable, wherever else it goes.
-                if let Loc::Reg(r) = l
-                    && k == 0
-                    && self.front.steady
+                if let Some(r) = home.or(to)
                     && !self.weave.s.held.get(&v).is_some_and(|r| crate::short::is_home(*r))
                 {
                     self.weave.s.held.insert(v, r);
@@ -2516,17 +2516,35 @@ impl Build<'_> {
         self.weave.effect(Kind::Load, vec![at], size, addr)
     }
 
+    /// Whether a place is the top of the stack: a fraction is passed by storing it there.
+    fn on_top(&self, k: i32) -> bool {
+        let sp = self.weave.s.at_end[self.weave.here].get(&Loc::Reg(self.front.sp.0));
+        sp.is_some_and(|v| self.weave.s.node(self.weave.s.resolve(*v)).kind == Kind::Stack(k))
+    }
+
+    /// The home of a variable of a block, when that's what's put in a register: another variable's
+    /// value moved to one that's used for little else.
+    fn block_home(&self, r: u32, v: Id, addr: u32) -> Option<u32> {
+        let v = self.weave.s.resolve(v);
+        let known = self.weave.s.held.get(&v).is_some_and(|r| crate::short::is_home(*r)) || self.slotted.contains(&v);
+        let word = self.front.abi.word;
+        let moved = |b: &[u8]| matches!(b, [0x8b, 0xc8..=0xd7]);
+        (known && (r == word || r == 2 * word) && self.image.read(addr, 2).is_some_and(moved)).then_some(crate::short::BLOCKS + r)
+    }
+
     /// A value that's put in a variable's place: when it's another variable's already, a copy of it.
-    fn another(&mut self, v: Id, stack: bool, addr: u32) -> Id {
+    fn another(&mut self, v: Id, home: u32, addr: u32) -> Id {
         let v = self.weave.s.resolve(v);
         let n = self.weave.s.node(v);
         let (kind, size) = (n.kind.clone(), n.size);
-        let held = self.weave.s.held.get(&v).is_some_and(|r| crate::short::VARIABLES.contains(r));
+        let held = self.weave.s.held.get(&v).copied().filter(|r| crate::short::is_home(*r));
         let had = match kind {
-            Kind::Const(_) | Kind::Undef | Kind::Stack(_) => false,
-            Kind::Entry(Loc::Slot(k)) => stack && k >= self.front.past(),
+            Kind::Undef => false,
+            // Nothing's known of what a variable holds.
+            Kind::Const(_) | Kind::Stack(_) => true,
+            Kind::Entry(Loc::Slot(k)) if k >= self.front.past() => home >= crate::short::PLACES || held.is_some_and(|h| h != home),
             Kind::Entry(_) => false,
-            _ => self.slotted.contains(&v) || stack && held,
+            _ => held.is_some_and(|h| h != home),
         };
         if !had {
             return v;
@@ -2574,7 +2592,8 @@ impl Build<'_> {
             if k < self.front.base() {
                 self.homed.insert(v);
             }
-            if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) && (!self.front.abi.short || self.moves.contains(&addr)) {
+            if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) && (!self.front.abi.short || self.moves.contains(&addr) || size > 4 && self.on_top(k))
+            {
                 self.fresh.insert(k, size);
             }
             self.touch(k, size, addr);
@@ -2582,7 +2601,7 @@ impl Build<'_> {
                 if let Some((l, o)) = self.place(k, size) {
                     // Not what's passed on: one variable that's put in another.
                     if self.front.steady && k < self.front.base() && !self.moves.contains(&addr) {
-                        let v = self.another(v, true, addr);
+                        let v = self.another(v, crate::short::place(k), addr);
                         self.slotted.insert(v);
                         self.weave.s.held.insert(v, crate::short::place(k));
                         return self.weave.set(l, o, v, addr);

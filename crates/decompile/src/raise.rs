@@ -188,6 +188,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         homes: r.homes(),
         far: std::collections::BTreeSet::new(),
         anew,
+        adds: crate::short::adds(&s, &p.image),
         steady: !s.held.is_empty(),
         one_home: std::mem::take(&mut r.one_home),
         scoped: std::collections::BTreeSet::new(),

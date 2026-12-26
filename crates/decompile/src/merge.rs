@@ -62,8 +62,10 @@ fn pair(s: &Source, whole: &[Stmt], b: &[Stmt], to: &BTreeSet<u32>, result: u32)
         let Stmt::Set(y, Expr::Var(x)) = c else { return None };
         let (x, y) = (*x, *y);
         let kept = |v: Var| {
+            // One that's only looked at once in a register for blocks was the compiler's own.
+            let passing = s.homes.get(&v).is_some_and(|r| (crate::short::BLOCKS..crate::short::PLACES).contains(r)) && occurs(whole, v) < 3;
             s.places.contains_key(&v)
-                || s.homes.get(&v).is_some_and(|r| if s.steady { crate::short::is_home(*r) } else { *r != result })
+                || !passing && s.homes.get(&v).is_some_and(|r| if s.steady { crate::short::is_home(*r) } else { *r != result })
                 || s.vars[v].role != Role::Local
         };
         if s.vars[x].ty != s.vars[y].ty || taken(whole, x) || taken(whole, y) {
