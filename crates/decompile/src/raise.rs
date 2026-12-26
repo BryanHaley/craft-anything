@@ -1796,6 +1796,12 @@ impl<'a> Raise<'a> {
 
     /// A floating-point number that's worked on as the whole number its bits are.
     fn bits(&self, e: Expr) -> Expr {
+        let whole = Ty::Int(8, true);
+        match &e {
+            Expr::Var(v) if self.p.wide && e.ty(&self.vars) == Ty::Float(8) => return Expr::At(whole, Box::new(Expr::Local(*v, 0))),
+            Expr::At(Ty::Float(8), p) if self.p.wide => return Expr::At(whole, p.clone()),
+            _ => {}
+        }
         if e.ty(&self.vars) != Ty::Float(4) {
             return e;
         }
