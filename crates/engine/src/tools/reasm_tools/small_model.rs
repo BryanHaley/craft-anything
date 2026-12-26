@@ -2873,15 +2873,30 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
     // What it uses and doesn't repeat: a class based on a changed one, or a function that takes
     // one, is no use to it unless it goes by the copy too.
     let unsaid: Vec<(String, &str)> = reached(&header, code).into_iter().filter_map(|(i, text)| Some((named(&kept_as(&i, &header))?, text))).collect();
+    // A variable the answer gives another type: matched.h's own code is written for the one it has,
+    // and stays with it. A draft's `char DAT_00501908[]` was put into FDNY's string class, which
+    // no longer compiled. Unless its type has a copy: that code has one too, and takes the variable's.
+    let variables: BTreeMap<String, &str> = answer
+        .declarations
+        .iter()
+        .filter(|(k, text)| k.starts_with("decl ") && !text.contains('('))
+        .filter_map(|(k, text)| Some((named(k)?, text.as_str())))
+        .collect();
+    let types_of = |own: &BTreeSet<String>| -> BTreeSet<String> {
+        let stays = |n: &String| variables.get(n).is_some_and(|text| !identifiers(text).iter().any(|w| w != n && own.contains(*w)));
+        own.iter().filter(|n| !stays(n)).cloned().collect()
+    };
     loop {
+        let types = types_of(&own);
         let uses = |text: &str| identifiers(text).iter().any(|w| own.contains(*w));
+        let uses_type = |text: &str| identifiers(text).iter().any(|w| types.contains(*w));
         let more: Vec<String> = answer
             .declarations
             .iter()
             .filter_map(|(k, text)| named(k).map(|n| (n, text.as_str())))
-            .filter(|(n, _)| shared.contains(n))
-            .chain(unsaid.iter().map(|(n, text)| (n.clone(), *text)))
-            .filter(|(n, text)| !own.contains(n) && !its.contains(n) && uses(text))
+            .filter(|(n, text)| shared.contains(n) && uses(text))
+            .chain(unsaid.iter().map(|(n, text)| (n.clone(), *text)).filter(|(_, text)| uses_type(text)))
+            .filter(|(n, _)| !own.contains(n) && !its.contains(n))
             .map(|(n, _)| n)
             .collect();
         if more.is_empty() {
@@ -2901,9 +2916,9 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
     if own.is_empty() {
         return None;
     }
-    let mut whole: String = unsaid.iter().filter(|(n, _)| own.contains(n)).map(|(_, text)| format!("{text}\n\n")).collect();
-    whole.push_str(code);
-    Some(renamed(&whole, &own, &format!("{}{:x}", super::hybrid::OWN_COPY, next.entry)))
+    let suffix = format!("{}{:x}", super::hybrid::OWN_COPY, next.entry);
+    let copied: String = unsaid.iter().filter(|(n, _)| own.contains(n)).map(|(_, text)| format!("{text}\n\n")).collect();
+    Some(renamed(&copied, &types_of(&own), &suffix) + &renamed(code, &own, &suffix))
 }
 
 /// `code` with `suffix` after each of `names` in it, except in comments, strings and #includes.
@@ -4115,6 +4130,19 @@ mod tests {
         let own = own_copies(d.path(), &next(d.path()), &a, &["class Base".into()], &changed, false).unwrap();
         assert!(own.contains("class Str_in_sub_43d330 : public Base_in_sub_43d330") && own.contains("    Str_in_sub_43d330 s;"), "{own}");
         assert!(own.contains("sub_43d300_in_sub_43d330(Str_in_sub_43d330 *s);") && !own.contains("Plain_in"), "{own}");
+        // A variable of another type leaves the class whose code uses it alone; one whose type has
+        // a copy takes the class along.
+        let header = "struct Data { int n; };\nextern Data g_none;\nclass Str { Data *p; public: Str() { p = &g_none; } };\n";
+        std::fs::write(d.path().join(HEADER), header).unwrap();
+        let copies = |code: &str, changed: &[String]| {
+            let a = parse_answer(code, &["sub_43d330"]).unwrap();
+            own_copies(d.path(), &next(d.path()), &a, changed, code, false).unwrap()
+        };
+        let own = copies("extern char g_none[];\nint sub_43d330(void)\n{\n    Str s;\n    return g_none[0];\n}\n", &["decl g_none".into()]);
+        assert!(own.contains("char g_none_in_sub_43d330[]") && !own.contains("Str_in"), "{own}");
+        let code = "struct Data { int n; int m; };\nextern Data g_none;\nint sub_43d330(void)\n{\n    Str s;\n    return g_none.m;\n}\n";
+        let own = copies(code, &["struct Data".into()]);
+        assert!(own.contains("p = &g_none_in_sub_43d330;") && own.contains("    Str_in_sub_43d330 s;"), "{own}");
     }
 
     /// What holds a whole value of a type, or is based on it, comes after its definition, not only
