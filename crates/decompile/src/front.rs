@@ -825,7 +825,13 @@ impl Front {
     /// that isn't a variable's.
     fn missing(&self, s: &Ssa) -> Option<String> {
         let live = s.live();
+        // Of two registers one argument could be in, the other holds none.
+        let other = |k: i32| {
+            let n = (0..self.floats.len()).find(|n| self.slot(*n, true) == k).filter(|n| self.abi.shared && *n < self.ints.len());
+            n.is_some_and(|n| works(s, &live, self.slot(n, false)))
+        };
         let unknown = |i: Id| match s.node(i).kind {
+            Kind::Entry(Loc::Slot(k)) if other(k) => Some("what was in a register before the function"),
             Kind::Stack(k) if !s.objects.iter().any(|(a, b)| k >= *a && k <= *b) => Some("a place on the stack that isn't any variable's"),
             Kind::Entry(Loc::Reg(_)) => Some("what was in a register before the function"),
             Kind::Entry(Loc::Slot(k)) if k < self.base() + self.abi.first => Some("what its caller has on the stack"),
@@ -1306,6 +1312,7 @@ impl Front {
         let ints: Vec<i32> = (0..self.ints.len()).map(|n| self.slot(n, false)).collect();
         let floats: Vec<i32> = (0..self.floats.len()).map(|n| self.slot(n, true)).collect();
         let last = |l: &[i32]| l.iter().rposition(|k| sizes.contains_key(k)).map_or(0, |n| n + 1);
+        let used = |k: i32| works(s, &live, k);
         let own: Vec<i32> = (0..self.inner.len()).map(|n| self.own_slot(n)).collect();
         for k in own.iter().take(last(&own)) {
             out.push(Param { slot: *k, size: word, float: false });
@@ -1331,7 +1338,7 @@ impl Front {
             let a = Param { slot: *k, size: sizes.get(k).copied().unwrap_or(4).min(8), float: true };
             // Where an argument has one register or the other, only one of them counts.
             match out.get_mut(n).filter(|_| self.abi.shared) {
-                Some(o) if sizes.contains_key(k) => *o = a,
+                Some(o) if sizes.contains_key(k) && !(sizes.contains_key(&ints[n]) && used(ints[n])) => *o = a,
                 Some(_) => {}
                 None => out.push(a),
             }
@@ -1374,9 +1381,10 @@ impl Front {
         }
         let own = |p: &Param| read.iter().find(|r| r.slot == p.slot).copied();
         let mut out = Vec::new();
-        for (list, float) in [(&ints, false), (&floats, true)] {
+        for (list, float) in [(&ints, false), (&floats, true)].into_iter().take(if self.abi.shared { 1 } else { 2 }) {
             let regs = if float { self.floats.len() } else { self.ints.len() };
-            let last = (0..regs).rev().find(|k| read.iter().any(|r| r.slot == self.slot(*k, float))).map_or(0, |k| k + 1);
+            let mine = |r: &Param, k: usize| r.slot == self.slot(k, float) || self.abi.shared && r.slot == self.slot(k, true);
+            let last = (0..regs).rev().find(|k| read.iter().any(|r| mine(r, *k))).map_or(0, |k| k + 1);
             for k in 0..last.max(list.len()) {
                 let p = list.get(k).copied().unwrap_or(Param { slot: 0, size: self.abi.word, float });
                 let p = Param { slot: self.slot(k, p.float), size: if p.size == 0 { self.abi.address } else { p.size }, float: p.float };
