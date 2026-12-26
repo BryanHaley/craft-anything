@@ -1551,6 +1551,35 @@ fn with_real_members(code: &str, why: &str) -> Option<String> {
     (out != code).then_some(out)
 }
 
+/// An answer put in place in a split, not yet built.
+pub(super) struct Placed {
+    pub symbol: String,
+    /// The program's names it uses that the name table knows, and the addresses its comments give.
+    pub symbols: BTreeMap<String, u64>,
+    pub spliced: sm::Spliced,
+}
+
+/// Put `code` in place for `next`, with the declarations it leaves out. Nothing is changed when it
+/// can't be (the error says why).
+pub(super) fn place(folder: &Path, next: &sm::Next, code: &str, names: &[String; 3]) -> Result<Placed, String> {
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut answer = sm::parse_answer(code, &wanted)?;
+    sm::leave_to_headers(folder, &mut answer);
+    sm::call_by_name(folder, &mut answer);
+    sm::declare_missing(folder, &mut answer);
+    sm::declare_variable(folder, &next.asm_file, &mut answer);
+    sm::declarations_first(folder, next, &mut answer);
+    let spliced = sm::splice(folder, next, &answer)?;
+    let mut symbols = answer.addresses.clone();
+    let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    for (n, a) in sm::addresses_for(folder, next.entry, &used) {
+        if used.contains(&n) {
+            symbols.entry(n).or_insert(a);
+        }
+    }
+    Ok(Placed { symbol: answer.symbol, symbols, spliced })
+}
+
 /// [`build_answer`]'s build of `code` as it is, and the shared declarations it changed.
 fn build_as_written(
     call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
@@ -1560,31 +1589,21 @@ fn build_as_written(
     code: &str,
     names: &[String; 3],
 ) -> (Built, Vec<String>) {
-    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut answer = match sm::parse_answer(code, &wanted) {
-        Ok(a) => a,
-        Err(why) => return (Built::Failed(why), Vec::new()),
-    };
-    sm::leave_to_headers(folder, &mut answer);
-    sm::call_by_name(folder, &mut answer);
-    sm::declare_missing(folder, &mut answer);
-    sm::declare_variable(folder, &next.asm_file, &mut answer);
-    sm::declarations_first(folder, next, &mut answer);
     let before = sm::Saved::take(folder, source);
     let scored_before = scored_now(folder);
-    let spliced = match sm::splice(folder, next, &answer) {
-        Ok(s) => s,
+    let Placed { symbol, symbols, spliced } = match place(folder, next, code, names) {
+        Ok(p) => p,
         Err(why) => return (Built::Failed(why), Vec::new()),
     };
-    if !next.earlier.contains(&answer.symbol) {
-        next.earlier.push(answer.symbol.clone());
+    if !next.earlier.contains(&symbol) {
+        next.earlier.push(symbol.clone());
     }
     let next = &*next;
     let entry = format!("{:#x}", next.entry);
     let build = |symbols: &BTreeMap<String, u64>| -> Result<Value, ToolError> {
         let mut params = json!({"folder": folder.display().to_string()});
-        if !sm::register(folder, next, source, &answer.symbol, symbols)? {
-            params["functions"] = json!([{"entry": entry, "source": source.display().to_string(), "symbol": answer.symbol}]);
+        if !sm::register(folder, next, source, &symbol, symbols)? {
+            params["functions"] = json!([{"entry": entry, "source": source.display().to_string(), "symbol": symbol}]);
             params["symbols"] = symbols.iter().map(|(n, a)| (n.clone(), json!(format!("{a:#x}")))).collect::<serde_json::Map<_, _>>().into();
         }
         Ok(call("native_reasm_hybrid", params)?.to_json()["result"].clone())
@@ -1593,13 +1612,6 @@ fn build_as_written(
     // answer replaces it, and the session's end keeps the best or puts the files back.
     // The program's names it uses that the name table knows link from the first build; the
     // names its object uses as compiled (C++'s mangled ones) after a link that missed them.
-    let mut symbols = answer.addresses.clone();
-    let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
-    for (n, a) in sm::addresses_for(folder, next.entry, &used) {
-        if used.contains(&n) {
-            symbols.entry(n).or_insert(a);
-        }
-    }
     let mut v = match build(&symbols) {
         Ok(v) => v,
         Err(e) => return (Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())), spliced.changed),
@@ -1662,7 +1674,7 @@ fn build_as_written(
         }
     }
     if let Built::Failed(why) = &mut built
-        && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
+        && let Some(other) = failed_in_other(why, &spliced.source, &symbol)
     {
         let changed = if spliced.changed.is_empty() { String::new() } else { format!(" ({})", spliced.changed.join(", ")) };
         // Ahead of the errors, which the message to the model cuts at its end.

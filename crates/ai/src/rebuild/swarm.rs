@@ -21,7 +21,7 @@ use craft_anything_engine::tools::reasm_tools::shuffle;
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 
 /// The answers the lanes finished that the lead hasn't merged yet, in each split's folder: a pause
@@ -941,9 +941,9 @@ impl Worker {
         outs.into_iter().fold(None, |error, out| error.or(out.error))
     }
 
-    /// The lead merges each split's waiting answers into the build in the program's order: all
-    /// together in one build when each scores there as it did alone, else one at a time; one that
-    /// still doesn't hold up gets a session of the lead's own, shown the lane's answer.
+    /// The lead merges each split's waiting answers into the build in the program's order: as many
+    /// as score together as they did alone in one build, the others one at a time after it; one
+    /// that still doesn't hold up is done again next round, shown the lane's answer.
     fn swarm_merge(&mut self, ws: &mut Workspace, small: &mut SmallModel, splits: &[Split]) -> Result<Vec<String>, ToolError> {
         let mut lines = Vec::new();
         let records = ws.records_dir();
@@ -995,15 +995,21 @@ impl Worker {
                 }
             }
             placed.sort_by_key(|(next, _)| next.entry);
-            let together = self.swarm_merge_together(base, &placed)?;
+            let merged = merge_together(&|tool, params| self.call(tool, params), base, &placed)?;
+            if placed.len() > 1 {
+                self.emit(RunEvent::Agent(AgentEvent::Status {
+                    text: format!("Swarm mode: {} of the round's {} answers merged in one build.", merged.len(), placed.len()),
+                }));
+            }
             let mut put_back_any = false;
             for (found, a) in &placed {
                 let at = &found.entry;
+                let together = merged.contains_key(at);
                 let next = if together { found.clone() } else { pending(base, *at)?.unwrap_or_else(|| found.clone()) };
                 let (Some(code), Some(source)) = (a.code.as_deref(), next.source.clone()) else { continue };
                 let names: [String; 3] = std::array::from_fn(|i| a.names.get(i).cloned().unwrap_or_default());
                 let lane_best = a.best.unwrap_or((0, 1));
-                let mut own = None;
+                let mut own = merged.get(at).cloned();
                 let held = if together {
                     Some(lane_best)
                 } else {
@@ -1068,60 +1074,141 @@ impl Worker {
         }
         Ok(lines)
     }
+}
 
-    /// Put every answer in `placed` into the split and build once: `true` when it built and each
-    /// scores at least what it did alone with no other function matching less; else the split is put
-    /// back as it was and `false`. One answer alone goes the one-at-a-time way, which also gives a
-    /// failed link's names their addresses.
-    fn swarm_merge_together(&self, base: &Path, placed: &[(sm::Next, Answered)]) -> Result<bool, ToolError> {
-        if placed.len() < 2 {
-            return Ok(false);
+/// The builds [`merge_together`] tries before the rest go one at a time.
+const TOGETHER_TRIES: usize = 4;
+
+/// Merge as many of `placed` into the split at `base` as hold up in one build: each scores at
+/// least what it did alone, and no other function matches less. Those that don't are left out and
+/// the others tried again; where the build doesn't say which one is at fault, half are. Returns
+/// the entries merged; the split has nothing of the others. One answer alone goes the
+/// one-at-a-time way.
+///
+/// It was all or nothing, and put answers in place without what [`smm::place`] adds: none of
+/// FDNY's 77 were merged so, at two minutes each with every lane waiting.
+fn merge_together(
+    call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
+    base: &Path,
+    placed: &[(sm::Next, Answered)],
+) -> Result<BTreeMap<u64, String>, ToolError> {
+    let scored_before = smm::scored_now(base);
+    let build = || call("native_reasm_hybrid", json!({"folder": base.display().to_string()})).map_or(Value::Null, |o| o.to_json()["result"].clone());
+    let mut trying: Vec<&(sm::Next, Answered)> = placed.iter().collect();
+    // The addresses of names a link missed, for the tries after it.
+    let mut found_for: BTreeMap<u64, BTreeMap<String, u64>> = BTreeMap::new();
+    // Each with its own copies of the shared declarations it changes, once those hurt another.
+    let mut own = false;
+    for _ in 0..TOGETHER_TRIES {
+        if trying.len() < 2 {
+            break;
         }
         let snapshot = Snapshot::take(base)?;
-        let scored_before = smm::scored_now(base);
-        let mut held = true;
-        for (found, a) in placed {
-            let next = pending(base, found.entry)?.unwrap_or_else(|| found.clone());
-            let (Some(code), Some(source)) = (a.code.as_deref(), next.source.clone()) else {
-                held = false;
-                break;
-            };
-            let names: Vec<&str> = a.names.iter().map(String::as_str).collect();
-            let Ok(answer) = sm::parse_answer(code, &names) else {
-                held = false;
-                break;
-            };
-            if sm::splice(base, &next, &answer).is_err() {
-                held = false;
-                break;
+        let mut in_place: Vec<InPlace> = Vec::new();
+        for (index, (found, a)) in trying.iter().copied().enumerate() {
+            let next = found.clone();
+            let names: [String; 3] = std::array::from_fn(|i| a.names.get(i).cloned().unwrap_or_default());
+            let (Some(code), Some(source)) = (a.code.as_deref(), next.source.clone()) else { continue };
+            let code = sm::with_settled(base, &next, code).unwrap_or_else(|| code.to_string());
+            let Ok((mut p, code)) = place_beside(base, &next, &source, code, &names, own) else { continue };
+            p.symbols.extend(found_for.get(&next.entry).cloned().unwrap_or_default());
+            if !sm::register(base, &next, &source, &p.symbol, &p.symbols)? {
+                snapshot.put_back()?;
+                return Ok(BTreeMap::new());
             }
-            let mut symbols = answer.addresses.clone();
-            let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
-            for (n, addr) in sm::addresses_for(base, next.entry, &used) {
-                symbols.entry(n).or_insert(addr);
+            in_place.push(InPlace { index, best: a.best.unwrap_or((0, 1)), next, source, symbol: p.symbol, code });
+        }
+        let mut v = build();
+        // The names their objects use as compiled, after a link that missed them.
+        let undefined: Vec<String> = v["undefined"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        if v["built"] == false && !undefined.is_empty() {
+            let mut named = false;
+            for p in &in_place {
+                let found = sm::addresses_for(base, p.next.entry, &undefined);
+                named |= !found.is_empty() && sm::register(base, &p.next, &p.source, &p.symbol, &found)?;
+                found_for.entry(p.next.entry).or_default().extend(found);
             }
-            if !sm::register(base, &next, &source, &answer.symbol, &symbols)? {
-                held = false;
-                break;
+            if named {
+                v = build();
             }
         }
-        if held {
-            let v =
-                self.call("native_reasm_hybrid", json!({"folder": base.display().to_string()})).map(|o| o.to_json()["result"].clone()).unwrap_or(Value::Null);
-            held = v["built"] != false
-                && !v.is_null()
-                && placed.iter().all(|(next, a)| {
-                    let at = next.entry;
-                    let (m0, o0) = a.best.unwrap_or((0, 1));
-                    matches!(smm::built_from(&v, &format!("{at:#x}"), &scored_before),
-                        Built::Scored { matched, out_of, broke, .. } if broke.is_empty() && smm::share(matched, out_of) >= smm::share(m0, o0))
-                });
+        let (mut held, others_hurt) = judge(&v, &in_place, &scored_before);
+        let all_hold = |held: &BTreeSet<u64>, others_hurt: bool| !others_hurt && held.len() == in_place.len();
+        let kept = |in_place: &[InPlace]| in_place.iter().map(|p| (p.next.entry, p.code.clone())).collect();
+        if all_hold(&held, others_hurt) {
+            return Ok(kept(&in_place));
         }
-        if !held {
-            snapshot.put_back()?;
+        // One that comes nearer compiled the other way was, on its lane's copy. Not one that
+        // didn't compile: turned too, two of FDNY's failed the link for ten that held up.
+        let compiled = |p: &&InPlace| matches!(smm::built_from(&v, &format!("{:#x}", p.next.entry), &scored_before), Built::Scored { .. });
+        let mut turned = false;
+        for p in in_place.iter().filter(|p| !others_hurt && !held.contains(&p.next.entry)).filter(compiled) {
+            turned |= sm::other_way(base, &p.next, &p.code).is_some_and(|alone| sm::set_alone(base, &[p.next.entry], alone));
         }
-        Ok(held)
+        if turned {
+            let (now, others_hurt) = judge(&build(), &in_place, &scored_before);
+            if all_hold(&now, others_hurt) {
+                return Ok(kept(&in_place));
+            }
+            // Those that held up before it are known to.
+            if !others_hurt && now.len() > held.len() {
+                held = now;
+            }
+        }
+        snapshot.put_back()?;
+        if others_hurt && !own {
+            own = true;
+            continue;
+        }
+        // None is shown to be at fault: the first half may do without whichever is.
+        trying = if held.is_empty() || held.len() == in_place.len() {
+            trying[..trying.len() / 2].to_vec()
+        } else {
+            in_place.iter().filter(|p| held.contains(&p.next.entry)).map(|p| trying[p.index]).collect()
+        };
     }
+    Ok(BTreeMap::new())
+}
+
+/// Put `code` in place among the answers merged with it: with `own`, going by its own copies of
+/// the shared declarations it changes. Returns it as placed.
+fn place_beside(folder: &Path, next: &sm::Next, source: &Path, code: String, names: &[String; 3], own: bool) -> Result<(smm::Placed, String), String> {
+    let before = sm::Saved::take(folder, source);
+    let placed = smm::place(folder, next, &code, names)?;
+    if !own || placed.spliced.changed.is_empty() {
+        return Ok((placed, code));
+    }
+    before.put_back().map_err(|e| e.message)?;
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let answer = sm::parse_answer(&code, &wanted)?;
+    let code = sm::own_copies(folder, next, &answer, &placed.spliced.changed, &code, false).unwrap_or(code);
+    Ok((smm::place(folder, next, &code, names)?, code))
+}
+
+/// An answer [`merge_together`] put in place.
+struct InPlace {
+    /// Its place among those tried.
+    index: usize,
+    best: (u64, u64),
+    next: sm::Next,
+    source: PathBuf,
+    symbol: String,
+    code: String,
+}
+
+/// Which of the answers in place score in the build `v` at least what they did alone, and whether
+/// it failed or another function matches less in it than `before`.
+fn judge(v: &Value, in_place: &[InPlace], before: &BTreeMap<String, u64>) -> (BTreeSet<u64>, bool) {
+    let scores = |p: &InPlace| {
+        matches!(smm::built_from(v, &format!("{:#x}", p.next.entry), before),
+            Built::Scored { matched, out_of, .. } if smm::share(matched, out_of) >= smm::share(p.best.0, p.best.1))
+    };
+    let held = in_place.iter().filter(|p| scores(p)).map(|p| p.next.entry).collect();
+    let ours: BTreeSet<String> = in_place.iter().map(|p| format!("{:#x}", p.next.entry)).collect();
+    let now: BTreeMap<&str, u64> =
+        v["functions"].as_array().into_iter().flatten().filter_map(|f| Some((f["entry"].as_str()?, f["matched"].as_u64()?))).collect();
+    let hurt = before.iter().any(|(e, m)| !ours.contains(e) && now.get(e.as_str()).copied().unwrap_or(0) < *m);
+    (held, hurt || v["built"] == false || now.is_empty())
 }
 
 #[cfg(test)]
@@ -1250,5 +1337,80 @@ mod tests {
         assert_eq!(std::fs::read_to_string(base.join("include").join("matched.h")).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(base.join("hybrid.json")).unwrap(), "{}");
         assert!(!base.join("include").join("added.h").exists());
+    }
+
+    /// One answer that doesn't hold up beside the others is left out, and they are merged.
+    #[test]
+    fn answers_that_hold_up_together_are_merged_without_the_one_that_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path();
+        for dir in ["src", "include"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let source = base.join("src/a.cpp");
+        let entries = [0x30u64, 0x40, 0x50];
+        let asm = |e: u64| format!("asm/0_text/{e:08x}_sub_{e:x}.s");
+        std::fs::write(&source, entries.map(|e| format!("INCLUDE_ASM(\"{}\");\n", asm(e))).concat()).unwrap();
+        std::fs::write(base.join("include/matched.h"), "").unwrap();
+        std::fs::write(
+            base.join("hybrid.json"),
+            r#"{"version": 1, "compiler": {"family": "msvc", "program": "cl", "runs_in": "host"}, "flags": [], "flags_from": "", "functions": []}"#,
+        )
+        .unwrap();
+        let placed: Vec<(sm::Next, Answered)> = entries
+            .iter()
+            .map(|e| {
+                let name = format!("sub_{e:x}");
+                let next = sm::Next {
+                    entry: *e,
+                    name: name.clone(),
+                    split_name: name.clone(),
+                    insns: 9,
+                    asm_file: asm(*e),
+                    source: Some(source.clone()),
+                    in_c: false,
+                    score: None,
+                    persons_source: None,
+                    earlier: Vec::new(),
+                };
+                let code = Some(format!("int {name}(void) {{ return {e}; }}\n"));
+                (next, Answered { names: vec![name; 3], code, best: Some((5, 9)), ..Answered::default() })
+            })
+            .collect();
+        // Which of them have their C in the source; 0x40 comes out worse beside another's.
+        let build = |fails: bool| {
+            let source = source.clone();
+            move |_: &str, _: Value| -> Result<ToolOutput, ToolError> {
+                let text = std::fs::read_to_string(&source).unwrap();
+                let there: Vec<u64> = entries.into_iter().filter(|e| text.contains(&format!("int sub_{e:x}("))).collect();
+                if fails && there.contains(&0x50) {
+                    return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(9) : error C2039: 'n'"})));
+                }
+                let score = |e: &u64| if *e == 0x40 && !fails && there.len() > 1 { 2 } else { 5 };
+                let functions: Vec<Value> = there.iter().map(|e| json!({"entry": format!("{e:#x}"), "matched": score(e), "out_of": 9})).collect();
+                Ok(ToolOutput::Value(json!({"built": true, "functions": functions})))
+            }
+        };
+        let untouched = Snapshot::take(base).unwrap();
+        assert_eq!(merge_together(&build(false), base, &placed).unwrap().into_keys().collect::<Vec<_>>(), [0x30, 0x50]);
+        let text = std::fs::read_to_string(&source).unwrap();
+        assert!(text.contains(&asm(0x40)) && !text.contains(&asm(0x30)) && !text.contains(&asm(0x50)), "{text}");
+        // A build that doesn't say whose fault it is leaves the split as it was in the end.
+        untouched.put_back().unwrap();
+        assert!(merge_together(&build(true), base, &placed).unwrap().is_empty());
+        // One that gives a type another function uses another shape has a copy of its own.
+        std::fs::write(base.join("include/matched.h"), "class Str { int n; };\n").unwrap();
+        std::fs::write(base.join("scores.json"), r#"{"0x10": {"matched": 4, "out_of": 4}}"#).unwrap();
+        let mut two = placed[..2].to_vec();
+        two[1].1.code = Some("class Str { char *p; };\nint sub_40(Str *s) { return s != 0; }\n".into());
+        let shared = |_: &str, _: Value| -> Result<ToolOutput, ToolError> {
+            let kept = std::fs::read_to_string(base.join("include/matched.h")).unwrap().contains("class Str { int n; };");
+            let f = |e: &str, matched: u64| json!({"entry": e, "matched": matched, "out_of": 9});
+            Ok(ToolOutput::Value(json!({"built": true, "functions": [f("0x10", if kept { 4 } else { 1 }), f("0x30", 5), f("0x40", 5)]})))
+        };
+        let merged = merge_together(&shared, base, &two).unwrap();
+        assert!(merged.len() == 2 && merged[&0x40].contains("Str_in_sub_40"), "{merged:?}");
+        untouched.put_back().unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), entries.map(|e| format!("INCLUDE_ASM(\"{}\");\n", asm(e))).concat());
     }
 }
