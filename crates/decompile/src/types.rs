@@ -198,7 +198,9 @@ fn same(out: &mut Vec<(usize, usize)>, a: Option<(usize, i32)>, b: Option<(usize
 
 /// The functions of a table of virtual functions at an address.
 pub fn slots(p: &Program, at: u32) -> Vec<u32> {
-    (0..512).map_while(|k| p.image.u32(at.wrapping_add(4 * k)).filter(|f| p.functions.contains_key(f))).collect()
+    let end = if p.object { p.image.section(at).map_or(at, |s| s.va + s.size) } else { u32::MAX };
+    let is = |f: &u32| p.functions.contains_key(f) || p.open.contains(f);
+    (0..512).map(|k| at.wrapping_add(4 * k)).take_while(|a| *a < end).map_while(|a| p.image.u32(a).filter(is)).collect()
 }
 
 /// An address as a place and a distance from it.

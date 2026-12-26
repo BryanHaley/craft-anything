@@ -34,14 +34,17 @@ fn first_line(s: &str) -> String {
     l.unwrap_or("").chars().take(200).collect()
 }
 
-fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &Path) -> Vec<Done> {
+fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[String], out: &Path) -> Vec<Done> {
     let names: Vec<(u32, String)> = original.functions.iter().map(|f| (f.at, f.name.clone())).collect();
     let name = |e: u32| names.iter().find(|n| n.0 == e).map_or_else(String::new, |n| n.1.clone());
     let failed = |why: &str| names.iter().map(|n| Done { name: n.1.clone(), near: None, does: None, why: why.to_string() }).collect::<Vec<_>>();
     let Some(l) = lifter(mode(original)) else { return failed("no processor definition") };
     let language = maker.language(original.processor, flags);
+    // Only this front end reads what C++ adds.
+    let plus = cpp && maker.convention() == Some("x86-visual");
     // To see what each is worth: `HABITS=-tails,+rereads`.
     let mut language = language;
+    language.plus = plus;
     for h in std::env::var("HABITS").unwrap_or_default().split(',') {
         let on = h.starts_with('+');
         let place = match h.trim_start_matches(['+', '-']) {
@@ -65,13 +68,13 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     busy().push((file.clone(), Instant::now()));
     let written = any.decompile(&l);
     busy().retain(|b| b.0 != file);
-    let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
+    let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: plus })).collect();
     let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
     let mut made = maker.compile(&units, flags, &out.join("work"));
     // One that doesn't compile with its callees may alone.
     let fine: Vec<usize> = (0..written.len()).filter(|k| written[*k].text.is_ok()).collect();
     let again: Vec<usize> = (0..made.len()).filter(|k| made[*k].is_err() && written[fine[*k]].alone.is_some()).collect();
-    let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: false })).collect();
+    let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: plus })).collect();
     if !units.is_empty() {
         for (k, m) in again.into_iter().zip(maker.compile(&units, flags, &out.join("work"))) {
             made[k] = m;
@@ -112,7 +115,8 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
         }
         done.push(d);
     }
-    if std::env::var_os("SAMPLES_LINK").is_some() {
+    // C++ names say more than a function's own, so no line can give them.
+    if std::env::var_os("SAMPLES_LINK").is_some() && !plus {
         link(maker, original, bytes, flags, out, &sources, &mut done);
     }
     done
@@ -226,7 +230,8 @@ fn main() {
     let results: Vec<(String, Vec<Done>)> = samples
         .par_iter()
         .zip(objects)
-        .map(|(s, o)| {
+        .zip(&units)
+        .map(|((s, o), u)| {
             let stem = Path::new(s).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
             let folder = out.join(&stem);
             let _ = std::fs::create_dir_all(&folder);
@@ -234,7 +239,7 @@ fn main() {
                 Err(e) => vec![Done { name: format!("({stem})"), near: None, does: None, why: format!("sample doesn't compile: {}", first_line(&e)) }],
                 Ok(b) => match linked.as_ref().map_or_else(|| laid::read(&b), |how| together(&maker, &b, how == "shared", &own, &folder)) {
                     Err(e) => vec![Done { name: format!("({stem})"), near: None, does: None, why: format!("sample's object can't be read: {e}") }],
-                    Ok(list) => list.iter().flat_map(|l| one(&maker, l, &b, &own, &folder)).collect(),
+                    Ok(list) => list.iter().flat_map(|l| one(&maker, l, (&b, u.cpp), &own, &folder)).collect(),
                 },
             };
             (stem, done)

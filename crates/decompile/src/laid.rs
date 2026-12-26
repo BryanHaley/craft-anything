@@ -202,6 +202,10 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
     for s in f.symbols() {
         let name = s.name().unwrap_or("").to_string();
         if let Some(sec) = s.section_index() {
+            // The pieces that clean up after an exception are parts of other functions.
+            if l.coff && f.section_by_index(sec).is_ok_and(|x| x.name() == Ok(".text$x")) {
+                continue;
+            }
             let Some(base) = placed.get(&sec.0) else { continue };
             let own = f.section_by_index(sec).map_or(0, |x| x.address());
             let mut a = base.wrapping_add(s.address().wrapping_sub(own) as u32);
@@ -222,6 +226,10 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
             }
             where_is.insert(s.index().0, a);
             if name.is_empty() || matches!(s.kind(), SymbolKind::Section | SymbolKind::File) {
+                continue;
+            }
+            // Visual C++ names the places a function jumps to as it does functions.
+            if l.coff && name.starts_with('$') {
                 continue;
             }
             // Some assemblers name a function like any label.

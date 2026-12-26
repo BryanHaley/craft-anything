@@ -173,10 +173,20 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
             let ours = |k: usize| l.iter().any(|p| p.store == k || p.load == Some(k));
             let quiet = (first..=last).all(|k| ours(k) || s.node(effects[k]).kind == Kind::Load || gone[k]);
             let once = l.iter().filter_map(|p| p.load).all(|k| users.get(&s.resolve(effects[k])).copied().unwrap_or(0) <= 1);
-            if !quiet || !once {
+            let Some(low) = l.iter().min_by_key(|p| p.to.1) else { continue };
+            // What's done between the load and the store may be put after them, when it's in neither's way.
+            let (base, start) = low.to;
+            let apart_from = |k: usize| {
+                let e = s.node(effects[k]);
+                let (other, at) = e.ins.first().map_or((From::Nothing, 0), |i| apart(s, *i));
+                let size = if e.kind == Kind::Store { i64::from(s.node(e.ins[1]).size) } else { i64::from(e.size) };
+                matches!(e.kind, Kind::Store | Kind::Load) && other == base && (at + size <= start || at >= start + bytes)
+            };
+            let early = s.object && !quiet && l.len() == 1 && (first..=last).all(|k| ours(k) || gone[k] || apart_from(k));
+            if !(quiet || early) || !once {
                 continue;
             }
-            let Some(low) = l.iter().min_by_key(|p| p.to.1) else { continue };
+            let last = if early { first } else { last };
             let like = effects[low.store];
             let to = s.node(like).ins[0];
             let size = s.number(bytes as u64, 4, like);

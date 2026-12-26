@@ -11,11 +11,13 @@ use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::raise::{Choices, Out, Raised};
 use crate::score::address_in;
-use crate::shape::{Gives, Shapes};
+use crate::seen::with_callees;
+use crate::shape::{Gives, Proto, Shapes};
 use crate::signs::{self, Signs};
 use crate::ssa::{Kind, Node};
-use crate::tree::{Bin, Call, Expr, Loop, Role, Slot, Source, Stmt, Ty, Un, Var, Who};
+use crate::tree::{Bin, Call, Expr, INT, Loop, Role, Slot, Source, Stmt, Ty, Un, Var, Who, Whole};
 use crate::types::Types;
+use crate::visual::Visual;
 use crate::{CHOICES, as_whole, plain, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +28,7 @@ pub struct Any {
     pub language: Language,
     front: Front,
     shapes: Shapes,
+    visual: Option<Visual>,
 }
 
 /// The C library's functions that never come back, without the underscores before them.
@@ -128,10 +131,23 @@ impl Any {
         let protos = front.protos(&program, &BTreeMap::new(), lifter);
         program.own = protos.iter().filter_map(|(a, p)| Some((*a, front.own_arguments(p)?))).collect();
         let shapes = Shapes { protos, ..Shapes::default() };
-        Some(Self { laid, program, language: Language { wide, ..language }, front, shapes })
+        let visual = front.abi.visual.then(|| Visual::new(&laid, &language, &program.never));
+        Some(Self { laid, program, language: Language { wide, ..language }, front, shapes, visual })
     }
 
     fn source(&self, entry: u32, lifter: &Lifter) -> Result<Source, String> {
+        if let Some(v) = &self.visual
+            && let Ok(mut s) = v.source(entry, lifter)
+        {
+            if !v.studied.program.kept {
+                self.polish(&mut s)?;
+            }
+            let mut unset = false;
+            tree::each_expr(&s.body, &mut |e| unset |= matches!(e, Expr::Call(c) if c.who == Who::Named(raise::UNSET)));
+            if !unset && plain::unfit(&s.body, &s.vars).is_none() {
+                return Ok(s);
+            }
+        }
         let f = self.program.functions.get(&entry).ok_or("not a function")?;
         if self.front.thunk(&self.program.image, entry).is_some() {
             return Err("the compiler's own, to learn where its code is".into());
@@ -147,8 +163,6 @@ impl Any {
             return Err("a number of sixteen bytes".into());
         }
         let habits = self.language.habits;
-        // Those that only change what these compilers did themselves; others left loops as they were.
-        let arrays = !self.language.short || habits.alone;
         let mut raised = raise::raise(&built.ssa, &self.program, &self.shapes, Choices { habits, repeat: CHOICES.repeat || habits.spelled, ..CHOICES }, None);
         if self.language.short {
             crate::short::thread(&mut raised);
@@ -182,6 +196,16 @@ impl Any {
         if habits.places != Places::Unknown {
             scalars(&mut source);
         }
+        self.polish(&mut source)?;
+        plain::unfit(&source.body, &source.vars).map_or(Ok(source), |why| Err(why.into()))
+    }
+
+    /// Statements as they're written by people, where the compiler changed them.
+    fn polish(&self, source: &mut Source) -> Result<(), String> {
+        let habits = self.language.habits;
+        let whole = self.laid.processor.starts_with("mips");
+        // Those that only change what these compilers did themselves; others left loops as they were.
+        let arrays = !self.language.short || habits.alone;
         tree::each_body_mut(&mut source.body, &mut |b| own_value(b));
         if habits.tails && whole {
             without_sign(&mut source.body);
@@ -192,14 +216,16 @@ impl Any {
         plain::repeats(&mut source.body);
         plain::answers(&mut source.body, &source.vars);
         plain::empties(&mut source.body);
-        plain::once(&mut source.body);
+        if !habits.twice {
+            plain::once(&mut source.body);
+        }
         if habits.strict {
             plain::in_order(&mut source.body);
         }
         tree::each_body_mut(&mut source.body, &mut tested_last);
         steps_last(&mut source.body);
         if whole {
-            small(&mut source);
+            small(source);
         }
         if habits.reverses && whole {
             tree::each_body_mut(&mut source.body, &mut |b| turned_round(b));
@@ -224,18 +250,18 @@ impl Any {
             plain::late(&mut source.body, habits.late == Late::Straight);
         }
         if self.language.short {
-            crate::short::tidy(&mut source, habits.alone);
-            if crate::short::beyond(&source) {
+            crate::short::tidy(source, habits.alone);
+            if crate::short::beyond(source) {
                 return Err("more of a word than there is".into());
             }
         }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
-        if whole && never_set(&source) {
+        if whole && never_set(source) {
             return Err("a value whose place wasn't found".into());
         }
         plain::used_results(&mut source.body);
-        plain::unfit(&source.body, &source.vars).map_or(Ok(source), |why| Err(why.into()))
+        Ok(())
     }
 
     /// Signs that no compiler made a function as it is.
@@ -250,6 +276,9 @@ impl Any {
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
         let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter))).collect();
         let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
+        if let Some(v) = &self.visual {
+            return self.visual_texts(v, all, &sources);
+        }
         let mut types = Types::of(&self.program, &sources);
         types.single = true;
         let texts: BTreeMap<u32, Result<String, String>> =
@@ -283,10 +312,100 @@ impl Any {
         out.into_iter().collect()
     }
 
+    /// The same for 32-bit Visual C++'s.
+    fn visual_texts(&self, v: &Visual, mut all: Vec<(u32, Result<Source, String>)>, sources: &[Source]) -> Vec<Written> {
+        v.give_on(&mut all);
+        // What's after one in the same file that never comes back was left out by the compiler, which
+        // saw that for itself.
+        for (entry, s) in all.iter_mut().filter_map(|(e, s)| Some((*e, s.as_mut().ok()?))).filter(|s| s.1.gives.is_some()) {
+            let gone: BTreeSet<u32> = v.chosen(entry).into_iter().filter(|c| self.program.never.contains(c)).collect();
+            tree::each_body_mut(&mut s.body, &mut |b| {
+                if let [.., Stmt::Do(Expr::Call(c)), Stmt::Return(None)] = &b[..]
+                    && matches!(c.who, Who::At { at, .. } if gone.contains(&at))
+                {
+                    b.pop();
+                }
+            });
+        }
+        // One whose result something works with gives one, whatever its own code says; where it's
+        // only given on, it may be what was left over.
+        let mut wanted = BTreeSet::new();
+        for s in sources {
+            let mut given_on = Vec::new();
+            tree::each_stmt(&s.body, &mut |x| {
+                if let Stmt::Return(Some(Expr::Call(c))) = x {
+                    given_on.push(c.addr);
+                }
+            });
+            tree::each_expr(&s.body, &mut |e| {
+                if let Expr::Call(c) = e
+                    && let Who::At { at, .. } = c.who
+                    && c.gives != Ty::Void
+                    && !given_on.contains(&c.addr)
+                {
+                    wanted.insert(at);
+                }
+            });
+        }
+        let nothing: BTreeSet<u32> =
+            all.iter().filter_map(|s| s.1.as_ref().ok()).filter(|s| s.gives.is_none() && !wanted.contains(&s.entry)).map(|s| s.entry).collect();
+        for s in all.iter_mut().filter_map(|s| s.1.as_mut().ok()) {
+            if s.gives.is_none() && wanted.contains(&s.entry) && s.whole == Whole::Plain && !s.object {
+                s.gives = Some(INT);
+                if !structure::ends(&s.body) {
+                    s.body.push(Stmt::Return(Some(Expr::num(0))));
+                }
+            }
+            tree::each_body_mut(&mut s.body, &mut |b| {
+                let gives = |x: &Stmt| matches!(x, Stmt::Return(Some(Expr::Call(c))) if matches!(c.who, Who::At { at, .. } if nothing.contains(&at)));
+                while let Some(k) = b.iter().position(gives) {
+                    if let Stmt::Return(e) = &mut b[k]
+                        && let Some(mut call) = e.replace(Expr::num(0))
+                    {
+                        if let Expr::Call(c) = &mut call {
+                            c.gives = Ty::Void;
+                        }
+                        b.insert(k, Stmt::Do(call));
+                    }
+                }
+            });
+        }
+        let program = &v.studied.program;
+        let types = Types::of(program, sources);
+        let mut out: Vec<Written> = all
+            .into_iter()
+            .map(|(entry, s)| Written { entry, text: s.map(|s| crate::print::print_in(program, &types, &s, &self.language)), alone: None })
+            .collect();
+        let texts: BTreeMap<u32, String> = out.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
+        for w in &mut out {
+            let callees: Vec<(u32, &str)> = v.chosen(w.entry).iter().filter_map(|e| Some((*e, texts.get(e)?.as_str()))).collect();
+            if let (Ok(text), false) = (&w.text, callees.is_empty())
+                && let Some(both) = with_callees(text, &callees)
+            {
+                w.alone = std::mem::replace(&mut w.text, Ok(both)).ok();
+            }
+        }
+        out
+    }
+
     /// Each instruction's address and length.
     fn instructions(l: &Laid, at: u32, lifter: &Lifter) -> Option<Code> {
         let f = Function { entry: at, end: at + l.extent(at), ..Function::default() };
-        Code::read(&l.image, &f, &BTreeMap::new(), &BTreeSet::new(), lifter)
+        // A jump that's worked out goes to any place in the function that a table there names.
+        let to: Vec<u32> = l.fixes.range(f.entry..f.end).filter(|x| matches!(x.1.form, Form::Whole(_))).map(|x| x.1.to()).collect();
+        let to: Vec<u32> = to.into_iter().filter(|a| *a > f.entry && *a < f.end && !l.fixes.contains_key(a)).collect();
+        let mut tables = BTreeMap::new();
+        let mut last = None;
+        for _ in 0..16 {
+            let Some(c) = Code::read(&l.image, &f, &tables, &BTreeSet::new(), lifter) else { return last };
+            let more: Vec<u32> = c.ops.iter().filter(|o| o.code == OpCode::BranchIndirect).map(|o| o.addr as u32).filter(|a| !tables.contains_key(a)).collect();
+            if to.is_empty() || more.is_empty() {
+                return Some(c);
+            }
+            tables.extend(more.into_iter().map(|a| (a, to.clone())));
+            last = Some(c);
+        }
+        last
     }
 
     /// Compare what was made for a function with the original.
@@ -387,6 +506,7 @@ impl Any {
             let same = |b: &&String| b.trim_start_matches('_') == n.trim_start_matches('_');
             return self.laid.missing.iter().find(|m| same(&m.1)).map(|m| m.0.wrapping_add(x.add as u32));
         }
+        let table = x.name.as_deref().is_some_and(|n| n.starts_with("??_7"));
         // A segment is all there is to say.
         if x.form == Form::Segment {
             return self.laid.fixes.get(&here).filter(|f| f.form == x.form).map(Fix::to);
@@ -415,7 +535,24 @@ impl Any {
             return theirs.starts_with(&ours).then_some(to);
         }
         let (skip, over) = if matches!(x.form, Form::Far(..)) { (ours, theirs) } else { (0, 0) };
+        if table {
+            return self.same_table(made, x.to(), to).then_some(to);
+        }
         self.alike(made, x.to().wrapping_add(skip), to.wrapping_add(over)).then_some(to)
+    }
+
+    /// Whether two tables of virtual functions have the same ones, as far as names say.
+    fn same_table(&self, made: &Laid, a: u32, b: u32) -> bool {
+        let end = made.image.section(a).map_or(a, |s| s.va + s.size);
+        let mut some = false;
+        for (at, x) in made.fixes.range(a..end) {
+            let Some(own) = x.name.as_deref().and_then(address_in) else { continue };
+            if self.laid.fixes.get(&(b + (at - a))).map(Fix::to) != Some(own) {
+                return false;
+            }
+            some = true;
+        }
+        some
     }
 
     /// Another object's sections as they'd be beside the original, so far after its own addresses:
@@ -445,21 +582,46 @@ impl Any {
         )
     }
 
+    /// How a function is called, as far as is known.
+    fn proto(&self, entry: u32) -> Option<&Proto> {
+        self.visual.as_ref().map_or(&self.shapes, |v| &v.studied.shapes).protos.get(&entry)
+    }
+
     /// What a function gives back, as far as is known.
     pub fn gives(&self, entry: u32) -> Gives {
-        self.shapes.protos.get(&entry).map_or(Gives::Nothing, |p| p.gives)
+        self.proto(entry).map_or(Gives::Nothing, |p| p.gives)
     }
 
     /// How many arguments it takes in order; none for one that isn't known.
     pub fn takes(&self, entry: u32) -> usize {
-        self.shapes.protos.get(&entry).filter(|p| !p.open).map_or(0, |p| p.params.iter().filter(|a| !a.float).count())
+        let count = |p: &Proto| if self.visual.is_some() { p.stack as usize } else { p.params.iter().filter(|a| !a.float).count() };
+        self.proto(entry).filter(|p| !p.open && !p.varargs && p.chosen == 0).map_or(0, count)
+    }
+
+    /// Whether its compiler chose the registers it takes arguments in: it may choose others for
+    /// what's made of it, so the two can't be started alike.
+    pub fn chosen(&self, entry: u32) -> bool {
+        self.proto(entry).is_some_and(|p| p.chosen != 0)
+    }
+
+    /// Bytes a function takes off the stack besides the way back.
+    pub fn pops(&self, entry: u32) -> u32 {
+        self.proto(entry).map_or(0, |p| p.pops)
+    }
+
+    /// Whether it takes arguments in ecx and in edx, which only 32-bit x86 has beside the stack.
+    pub fn registers(&self, entry: u32) -> (bool, bool) {
+        self.proto(entry).map_or((false, false), |p| (p.ecx, p.edx))
     }
 
     fn alike(&self, made: &Laid, a: u32, b: u32) -> bool {
         let (Some(x), Some(y)) = (made.image.from(a), self.laid.image.from(b)) else { return false };
         // Text is compared to its end, anything else for as long as a number of eight bytes is.
         let text = x.iter().position(|c| *c == 0).filter(|n| *n > 0 && x[..*n].iter().all(|c| (0x09..0x7f).contains(c)));
-        let n = text.map_or_else(|| x.len().min(4), |n| n + 1);
+        // Windows' compilers put each number in a section or under a name of its own.
+        let next = made.data.range(a + 1..).next().map_or(usize::MAX, |d| (d.0 - a) as usize);
+        let most = if made.coff { next.min(8) } else { 4 };
+        let n = text.map_or_else(|| x.len().min(most), |n| n + 1);
         y.get(..n) == x.get(..n)
     }
 }

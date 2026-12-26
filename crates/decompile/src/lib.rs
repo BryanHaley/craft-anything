@@ -7,6 +7,7 @@ pub mod arrays;
 pub mod asm;
 pub mod bits;
 pub mod bytes;
+pub mod cases;
 pub mod compiler;
 pub mod copies;
 pub mod dated;
@@ -16,9 +17,11 @@ pub mod field;
 pub mod first;
 pub mod floats;
 pub mod flow;
+pub mod frame;
 pub mod front;
 pub mod guard;
 pub mod helpers;
+pub mod idioms;
 pub mod image;
 pub mod induction;
 pub mod jumps;
@@ -28,6 +31,7 @@ pub mod language;
 pub mod library;
 pub mod linked;
 pub mod maker;
+pub mod mangled;
 pub mod moves;
 pub mod narrow;
 pub mod numbered;
@@ -59,6 +63,7 @@ pub mod style;
 pub mod tree;
 pub mod types;
 pub mod untangle;
+pub mod visual;
 pub mod weave;
 pub mod when;
 pub mod which;
@@ -70,16 +75,25 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+/// A program, and what's known of its functions' outsides: all that reading them takes.
+#[derive(Debug, Default)]
+pub struct Studied {
+    pub program: program::Program,
+    pub shapes: shape::Shapes,
+    /// The functions to read: not a library's.
+    pub list: Vec<u32>,
+}
+
 /// Write each function's source, in one pass with no search.
-pub fn decompile(s: &split::Split, entries: &[u32]) -> Vec<(u32, String)> {
+pub fn decompile(s: &Studied, entries: &[u32]) -> Vec<(u32, String)> {
     let destructors = Destructors::of(s);
     let types = types_of(s, &destructors);
     in_parallel(entries, |e, l| Some((e, print::print(&s.program, &types, &source(s, e, l, &destructors, CHOICES, true)?))))
 }
 
 /// The program's structures, from the first draft of every function.
-pub fn types_of(s: &split::Split, destructors: &Destructors) -> types::Types {
-    let mut all = in_parallel(&s.own(), |e, l| source(s, e, l, destructors, Choices { table: false, ..CHOICES }, false));
+pub fn types_of(s: &Studied, destructors: &Destructors) -> types::Types {
+    let mut all = in_parallel(&s.list, |e, l| source(s, e, l, destructors, Choices { table: false, ..CHOICES }, false));
     all.sort_by_key(|s| s.entry);
     types::Types::of(&s.program, &all)
 }
@@ -107,12 +121,12 @@ pub struct Destructors {
 }
 
 impl Destructors {
-    pub fn of(s: &split::Split) -> Self {
+    pub fn of(s: &Studied) -> Self {
         let mut all = BTreeSet::new();
         // Those some function has without calling them were where it could see them.
         let mut inline = BTreeSet::new();
-        for e in s.own() {
-            let (Some(f), Some(shape)) = (s.program.functions.get(&e), s.shapes.shapes.get(&e)) else { continue };
+        for e in &s.list {
+            let (Some(f), Some(shape)) = (s.program.functions.get(e), s.shapes.shapes.get(e)) else { continue };
             let Some(g) = Guard::read(&s.program, f, shape) else { continue };
             let calls: BTreeSet<u32> =
                 s.program.instructions(f).iter().filter(|i| i.is_call_near() || i.is_jmp_near() || i.is_jmp_short()).map(|i| i.near_branch32()).collect();
@@ -179,11 +193,19 @@ fn news(out: &mut tree::Source, guard: &Guard, entered: &BTreeSet<i32>, left: &m
     }
 }
 
-fn written(s: &split::Split, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guard>) -> tree::Source {
+fn written(s: &Studied, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guard>) -> tree::Source {
     let raised = raise::raise(linked, &s.program, &s.shapes, choices, guard);
     let mut source = raised.source.clone();
     source.body = structure::structure(&s.program, &raised);
     shape_up(&mut source, &linked.code);
+    if s.program.kept {
+        frame::settle(&mut source);
+    } else if s.program.object {
+        frame::own_rooms(&mut source);
+        frame::changes(&mut source.body);
+        frame::one_compare(&mut source.body);
+        frame::one_end(&mut source.body);
+    }
     source
 }
 
@@ -236,7 +258,7 @@ fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction]) {
 
 /// A function's source, read one way; `objects` when its objects with destructors are to be
 /// written as such.
-fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
+fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
     let mut out = plain_source(s, entry, lifter, destructors, choices, objects)?;
     if choices.table {
         scope::table(&mut out, |t| !types::slots(&s.program, t).is_empty());
@@ -246,7 +268,7 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
     Some(out)
 }
 
-fn plain_source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
+fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
     let f = s.program.functions.get(&entry)?;
     let guard = s.shapes.shapes.get(&entry).and_then(|h| Guard::read(&s.program, f, h));
     let linked = ssa::build(&s.program, f, &s.shapes, lifter, guard.as_ref())?;

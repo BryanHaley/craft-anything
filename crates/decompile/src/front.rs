@@ -569,6 +569,7 @@ impl Front {
                 top: self.base(),
                 kept: BTreeMap::new(),
                 moved: Vec::new(),
+                object: false,
                 folds: Vec::new(),
                 parted: false,
                 variables: BTreeSet::new(),
