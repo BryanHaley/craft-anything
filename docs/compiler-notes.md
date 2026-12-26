@@ -244,3 +244,32 @@ held-out numbers.
 - At `/O2` names and the order of declarations don't move locals; sizes and first uses do.
 - 4.2 gives `cmp` its two registers in one order whichever way round the source compares two variables. What decides the order isn't known.
 - A function called in the same file is looked into (7.0 on): what it leaves alone stays in registers across the call.
+
+## Compilers the loop doesn't run
+
+Checked on 2026-12-25. Nothing here was made to run by working around a licence or an expiry date.
+
+| Compiler | Targets | Why not |
+|---|---|---|
+| CodeWarrior (all versions) | GameCube, Wii, DS, Mac | Needs a licence we don't have, and has no evaluation mode |
+| ARM `armcc` 4.x (RealView) | 3DS, phones | Licence manager |
+| SN `ngccc` (ProDG) | GameCube, Wii | Contains a licence manager, and the copies we have were altered to skip it |
+| SN `pspsnc` | PSP | Licence server client |
+| Green Hills 5.3.22 | Wii U | Licence manager |
+| MIPSpro 7.4.4 | MIPS | Licence manager |
+| IDO 5.3 C++ front end | N64 | Licence check |
+| Intel C++ 5.0.1 | x86 | Licence manager, and no source we may download from |
+| Visual C++ 11.0 (2012) | x86, x64 | Only a release candidate was found, which doesn't start; probably expired |
+| Visual C++ 12.0 (2013), 14.20 to 14.28 | x86, x64 | Not found in an official download |
+| THINK C 4.0, 5.0.2, 6.0.1 and Symantec C++ 7.0 | 68k Mac | Not running in the emulated Mac; 7.0.5 and 8.6 are |
+| Symantec C++ 8.6 for PowerPC | Mac | Not running yet |
+
+What takes their place, so that each processor and system is still covered:
+
+- GameCube, Wii and Wii U: GCC for PowerPC with the same processor settings.
+- DS and 3DS: GCC for ARM. Phones: GCC for ARM too, as ARM ADS 1.2 is not among the compilers we have.
+- PSP: its GCC. MIPS: IDO 4.1 to 7.1 in C.
+- 68k and PowerPC Mac: Apple's MPW compilers and GCC.
+
+A program built with one of these still decompiles by its processor and calling convention, and its
+compiler can still be told from its style where samples exist. What can't be done is prove a match.
