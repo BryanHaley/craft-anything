@@ -3202,7 +3202,7 @@ impl Build<'_> {
                     let alone = if self.front.abi.flags {
                         !used.contains(&v) && !self.busy(&calls, v)
                     } else {
-                        !used.contains(&v) && (!live[v as usize] || only_tested(&bare, &live, v))
+                        !used.contains(&v) && (!live[v as usize] || only_tested(&bare, &live, v) && !answers(&self.weave.s, v))
                             || !float && matches!(self.weave.s.node(v).kind, Kind::Stack(_))
                     };
                     x = if alone || plain && !float { Seen::Passed(n) } else { Seen::Used(n) };
