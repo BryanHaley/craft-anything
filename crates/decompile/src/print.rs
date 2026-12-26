@@ -442,7 +442,8 @@ impl<'a> Printer<'a> {
         }
         let plain = |f: u32| decls.iter().any(|d| d.0.0 == f && matches!(d.1, Call { who: Who::At { member: false, .. } | Who::Import { .. }, .. }));
         for f in code.iter().filter(|f| !plain(**f) && **f != self.s.entry && !self.p.known.contains_key(f)) {
-            let _ = writeln!(o, "{}{}void {}({});", self.linkage(*f), self.owned(*f), function_name(*f), if self.l.plus { "..." } else { "" });
+            let ours = if self.p.near.contains(f) { self.l.ours } else { "" };
+            let _ = writeln!(o, "{}{}void {}({}){ours};", self.linkage(*f), self.owned(*f), function_name(*f), if self.l.plus { "..." } else { "" });
         }
         for (n, (k, types, gives)) in self.tables.iter().enumerate() {
             let _ = write!(o, "struct V{n} {{ ");

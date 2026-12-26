@@ -96,9 +96,11 @@ impl Any {
         program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?.with_words(short)))).collect();
         front.name(&program.names, lifter);
         program.upper_first = front.upper_first;
-        if front.abi.flags {
+        if front.abi.flags || front.abi.vectors {
             let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !laid.missing.contains_key(&x.symbol);
-            program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
+            // An address that counts from the end of its place is written as four less.
+            let to = |x: &Fix| if matches!(x.form, Form::Far(..)) && front.abi.vectors { x.to().wrapping_add(4) } else { x.to() };
+            program.near = laid.fixes.values().filter(code).map(to).collect();
         }
         front.plain = language.habits.plain || front.abi.short;
         front.spares = language.habits.spares;
