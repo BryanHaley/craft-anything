@@ -1010,7 +1010,35 @@ fn declare_functions(folder: &Path, answer: &mut Answer) {
 /// guess at it, which FDNY's answers were failed for twice in one session, having been told only
 /// that `lpVtbl` isn't a member of that. Part of the answer, so where another function needs the
 /// guess, this one has a copy of its own. None when there is nothing to add.
+///
+/// And one, as bytes, of what it casts where it stands (`(int *)DAT_00501908`), as the decompiler's
+/// version does, and matched.h has as a structure, which has no such cast: nine of FDNY's answers.
 pub fn with_settled(folder: &Path, next: &Next, code: &str) -> Option<String> {
+    let objects = with_objects(folder, next, code);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    with_bytes(&header, objects.as_deref().unwrap_or(code)).or(objects)
+}
+
+fn with_bytes(header: &str, code: &str) -> Option<String> {
+    let own: BTreeSet<String> = items(code).into_iter().map(|i| i.key).collect();
+    let added: String = items(header)
+        .iter()
+        .filter_map(|i| Some((i.key.strip_prefix("decl ").filter(|_| !own.contains(&i.key))?, strip_comments(&header[i.start..i.end]))))
+        .filter(|(name, text)| name.starts_with("DAT_") && is_structure_variable(text) && used_as_array(code, name))
+        .map(|(name, _)| format!("extern char {name}[];\n"))
+        .collect();
+    (!added.is_empty()).then(|| added + code)
+}
+
+/// Whether `declaration` is of a variable that is a structure itself (`extern CStr DAT_00501908;`),
+/// not a number, a pointer or an array.
+fn is_structure_variable(declaration: &str) -> bool {
+    const PLAIN: &[&str] = &["char", "short", "int", "long", "float", "double", "bool", "unsigned", "signed", "void", "__int64"];
+    let d = declaration.trim();
+    d.starts_with("extern ") && !d.contains(['*', '[', '(', '&', '=']) && !identifiers(d).iter().any(|w| PLAIN.contains(w))
+}
+
+fn with_objects(folder: &Path, next: &Next, code: &str) -> Option<String> {
     if !code.contains("->lpVtbl") {
         return None;
     }
@@ -4006,6 +4034,11 @@ mod tests {
         // Data shown as bytes that matched.h has as a structure is whichever the answer uses it as.
         let (given, shown) = ("struct Data { int n; };\nextern Data DAT_00501908;\n", "extern char DAT_00501908[];\n");
         let lends = |c: &str| with_shown(shown, given, c).contains("char DAT_00501908[]");
+        // Shown only the structure, an answer that means the bytes has them too.
+        let bytes = |c: &str| with_bytes(given, c).is_some_and(|c| c.starts_with("extern char DAT_00501908[];\n"));
+        assert!(bytes("void f(void) { *(int *)DAT_00501908 = 2; }") && !bytes("void f(void) { DAT_00501908.n = 2; }"));
+        assert!(!bytes("extern char DAT_00501908[];\nvoid f(void) { *(int *)DAT_00501908 = 2; }"));
+        assert!(with_bytes("extern Data *DAT_00501908;\n", "void f(void) { *(int *)DAT_00501908 = 2; }").is_none());
         assert!(lends("void f(void) { *(int *)DAT_00501908 = 2; g((Data *)DAT_00501908); }"));
         assert!(!lends("void f(void) { DAT_00501908.n = 2; g((Data *)&DAT_00501908); }") && !lends("void f(void) { g(&DAT_00501908); }"));
         let a = parse_answer(&own, &["sub_43d330"]).unwrap();
