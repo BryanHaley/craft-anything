@@ -78,11 +78,17 @@ fn less(c: &Expr) -> bool {
 
 /// Turn each such run of tests into one choice.
 ///
-/// `each` when its compiler asks for each number by itself, so that a range is no `switch`;
-/// `takes` as in [`crate::language::Habits::takes`].
-pub fn find(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early: &HashMap<usize, Vec<(usize, Var)>>, each: bool, takes: bool) {
+/// `each` when its compiler asks for each number by itself, so that a range is no `switch`; `asked`
+/// is [`crate::raise::Raised::asked`]; `takes` as in [`crate::language::Habits::takes`].
+pub fn find(
+    b: &mut Vec<Piece>,
+    edges: &mut HashMap<(usize, usize), Vec<Stmt>>,
+    early: &HashMap<usize, Vec<(usize, Var)>>,
+    (each, takes): (bool, bool),
+    asked: Option<&BTreeSet<u32>>,
+) {
     for h in 0..b.len() {
-        one(b, edges, early, h, each, takes);
+        one(b, edges, early, h, (each, takes, asked));
     }
 }
 
@@ -91,8 +97,7 @@ fn one(
     edges: &mut HashMap<(usize, usize), Vec<Stmt>>,
     early: &HashMap<usize, Vec<(usize, Var)>>,
     h: usize,
-    each: bool,
-    takes: bool,
+    (each, takes, asked): (bool, bool, Option<&BTreeSet<u32>>),
 ) -> Option<()> {
     let Out::If(c, ..) = &b[h].out else { return None };
     let x = subject(c).filter(|x| !matches!(x, Expr::Num(..))).cloned()?;
@@ -101,6 +106,12 @@ fn one(
     if calls {
         return None;
     }
+    // A variable's copy is what a `switch` looks at, and the variable itself what an `if` does.
+    let told = asked.filter(|_| matches!(x, Expr::Var(_))).map(|a| a.contains(&b[h].start));
+    if told == Some(false) {
+        return None;
+    }
+    let sure = told == Some(true);
     let sets = |k: usize| early.get(&k).map_or(&[][..], |l| l);
     // Only what's set for one of the ways on is done in a test after the first.
     let only = |k: usize, from: usize| {
@@ -126,7 +137,7 @@ fn one(
     }
     let ifs = tests.iter().filter(|k| matches!(b[**k].out, Out::If(..))).count();
     // All of them come before what they choose from.
-    if ifs < 2 || tests.last().is_some_and(|l| l - h + 1 != tests.len()) {
+    if ifs < 2 && !sure || tests.last().is_some_and(|l| l - h + 1 != tests.len()) {
         return None;
     }
     if takes && !tests.iter().any(|k| matches!(&b[*k].out, Out::If(c, ..) if less(c))) {
@@ -207,7 +218,7 @@ fn one(
     let kinds: BTreeSet<usize> = cases.values().map(|c| c.0).collect();
     // One way for all of them is a condition with several parts, and so is a long run of numbers
     // that few tests tell from the rest.
-    if cases.len() < 2 || kinds.len() < 2 && cases.len() < 4 || kinds.len() < 3 && cases.len() > 4 * ifs {
+    if !sure && (cases.len() < 2 || kinds.len() < 2 && cases.len() < 4 || kinds.len() < 3 && cases.len() > 4 * ifs) || cases.is_empty() {
         return None;
     }
     let mut made: Vec<((usize, Vec<Stmt>), usize)> = Vec::new();

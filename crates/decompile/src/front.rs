@@ -43,7 +43,7 @@ pub struct Front {
     kept: Vec<Reg>,
     small: Vec<Reg>,
     sp: Reg,
-    result: Reg,
+    pub result: Reg,
     upper: Option<Reg>,
     float: Option<Reg>,
     link: Option<Reg>,
@@ -76,6 +76,8 @@ pub struct Front {
     pub last_store: u8,
     /// See [`crate::language::Habits::spelled`].
     pub spelled: bool,
+    /// The registers calls keep hold only variables of the source ([`crate::short::VARIABLES`]).
+    pub steady: bool,
     /// See [`crate::language::Habits::echoes`].
     pub echoes: bool,
     /// A `nop` goes after a call that's the last thing done, unless what it gives is given back.
@@ -261,6 +263,7 @@ impl Front {
             last_store: 0,
             ring: all(abi.ring),
             spelled: false,
+            steady: false,
             echoes: false,
             nops: false,
             alone: false,
@@ -563,6 +566,9 @@ impl Front {
                 crate::narrow::narrow(&mut out.ssa);
                 out.ssa.unfold();
                 crate::induction::index(&mut out.ssa, &code);
+                let steps = |v: &Id| crate::short::halfway(p.image.read(out.ssa.nodes[*v as usize].addr, 2));
+                let own: Vec<Id> = out.ssa.held.iter().filter(|x| crate::short::VARIABLES.contains(x.1) && !steps(x.0)).map(|x| *x.0).collect();
+                out.ssa.variables.extend(own);
                 out.ssa.variables = out.ssa.variables.iter().map(|v| out.ssa.resolve(*v)).collect();
                 if out.ssa.astray() {
                     out.odd.get_or_insert("an address on the stack where no variable is known".into());
@@ -669,6 +675,8 @@ impl Front {
                 folds: Vec::new(),
                 parted: false,
                 variables: BTreeSet::new(),
+                held: BTreeMap::new(),
+                put_from: BTreeSet::new(),
                 reset: Vec::new(),
                 sums: BTreeSet::new(),
                 steps: Arc::clone(&steps),
@@ -683,6 +691,9 @@ impl Front {
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);
             let mut weave = Weave::new(s, wide.clone(), Box::new(width));
             weave.base = sp;
+            if self.steady {
+                weave.home = crate::short::home;
+            }
             weave.sp = (self.abi.pushes > 0).then_some(Loc::Reg(self.sp.0));
             weave.s.sums.clone_from(&sums);
             weave.moving.clone_from(&moving);
@@ -704,6 +715,7 @@ impl Front {
                 stated: &code.states,
                 kept_past: if self.abi.spares { crate::keeps::read_after_calls(code, &self.ints) } else { BTreeSet::new() },
                 pushes: self.abi.spares.then(|| crate::keeps::Pushes::of(code, self.sp.0, self.ints.get(1..).unwrap_or(&[]))),
+                slotted: BTreeSet::new(),
                 just_put: if self.abi.spares { crate::keeps::put_before_calls(code, &self.ints) } else { BTreeMap::new() },
                 looked_at: BTreeSet::new(),
                 stored: BTreeSet::new(),
@@ -757,6 +769,9 @@ impl Front {
             b.arguments();
             if self.spelled {
                 b.weave.s.variables = b.homed.clone();
+            }
+            if self.steady {
+                b.weave.s.variables.extend(b.slotted.iter().copied());
             }
             if self.abi.processor.starts_with('x') {
                 crate::bytes::part(&mut b.weave.s);
@@ -984,7 +999,7 @@ impl Front {
             }
             read.extend(more);
         }
-        if self.abi.apart {
+        if self.abi.apart || self.abi.short {
             copied.retain(|b| !all[*b].succs.iter().any(|t| read.contains(t)));
         }
         for _ in 0..all.len().min(8) {
@@ -1013,7 +1028,9 @@ impl Front {
             .map(|(r, _)| {
                 let ops = &code.ops[r.clone()];
                 let last = ops.iter().rposition(|o| o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect));
-                (ops[last.map_or(0, |k| k + 1)..].iter().any(|o| o.ins.iter().any(mine)), last.is_some())
+                // The flags an instruction sets with a result are no look at it.
+                let itself = |o: &Op| self.abi.short && last.is_some_and(|k| ops[k].addr == o.addr);
+                (ops[last.map_or(0, |k| k + 1)..].iter().any(|o| !itself(o) && o.ins.iter().any(mine)), last.is_some())
             })
             .collect();
         // Whether it's read on the way from a block before anything is put there.
@@ -1090,7 +1107,7 @@ impl Front {
             let mut todo: Vec<(Id, usize, bool)> = todo.into_iter().map(|(v, k)| (v, k, false)).collect();
             let live = &lives[usize::from(float)];
             // The code read it, though what was made of that no longer does.
-            let read = |k: &usize| self.abi.apart && !float && b.read.contains(k);
+            let read = |k: &usize| (self.abi.apart || self.abi.short) && !float && b.read.contains(k);
             let (mut some, mut size, mut seen) = (false, 0, BTreeSet::new());
             // What's handed on from a function nobody knows is as wide as what's given elsewhere.
             let mut unsure = 0;
@@ -1200,7 +1217,13 @@ impl Front {
                             self.abi.short
                                 && s.nodes.iter().enumerate().any(|(j, m)| live.get(j) == Some(&true) && m.addr == n.addr && matches!(m.kind, Kind::Const(_)))
                         };
-                        some |= wide && !float || !live[id as usize] && !read(&k) && !used() || put && self.abi.flags;
+                        // Or that's only what was put somewhere last.
+                        let stored = s.blocks[n.block as usize]
+                            .effects
+                            .iter()
+                            .map(|e| s.node(*e))
+                            .any(|m| m.kind == Kind::Store && m.addr > n.addr && s.put_from.contains(&m.addr) && s.constant(m.ins[1]) == Some(*c));
+                        some |= wide && !float || !live[id as usize] && !read(&k) && !used() && !stored || put && self.abi.flags;
                         size = size.max(if n.size > 4 && *c >> 32 != 0 { 8 } else { 4 });
                     }
                     // Clearing the upper half comes with any change of the lower one.
@@ -1326,6 +1349,10 @@ impl Front {
         }
         let mut at = self.past();
         for (k, size) in sizes.range(at..ARGUMENTS) {
+            // The upper word of a far address, looked at by itself too.
+            if self.abi.short && *k < at {
+                continue;
+            }
             // Ones it never looks at still take their room.
             while at < *k && !(self.abi.pushes == 0 && word == 4 && *size == 8 && at + 4 == *k && (k - self.past()) % 8 == 0) {
                 out.push(Param { slot: at, size: self.abi.address, float: false });
@@ -2144,6 +2171,8 @@ struct Build<'a> {
     kept_past: BTreeSet<(u32, u32)>,
     /// Calls, each with a register something was put in since the last one, and how many bytes.
     just_put: BTreeMap<(u32, u32), u32>,
+    /// Values that are in a place on the stack of their own.
+    slotted: BTreeSet<Id>,
     /// What's put on the stack for a call, where that says which arguments it has.
     pushes: Option<crate::keeps::Pushes>,
     looked_at: BTreeSet<i32>,
@@ -2438,7 +2467,9 @@ impl Build<'_> {
         }
         // An argument read from the stack, with nothing looking at the register after.
         if self.front.abi.pushes > 0 && ops.iter().any(|o| o.addr == last.addr && o.code == OpCode::Load) {
-            let reads = |o: &Op| o.ins.iter().any(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
+            // Its sign put in the register above makes it the lower half of what's given.
+            let widens = |o: &Op| self.front.abi.short && o.code == OpCode::Int(IntOp::Extension(IntSign::Signed));
+            let reads = |o: &Op| !widens(o) && o.ins.iter().any(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
             return !ops.iter().rev().take_while(|o| o.addr != last.addr).any(reads);
         }
         // Some processors copy by adding nothing.
@@ -2456,7 +2487,13 @@ impl Build<'_> {
         for _ in 0..8 {
             let from: Vec<&Varnode> = match o.code {
                 OpCode::Copy | OpCode::Int(IntOp::Extension(_)) => o.ins.iter().collect(),
-                OpCode::Int(IntOp::Bitwise(BoolOp::Or)) if o.ins[0] == o.ins[1] => vec![&o.ins[0]],
+                // A register or-ed with itself is copied, but in place it's only looked at.
+                OpCode::Int(IntOp::Bitwise(BoolOp::Or)) if o.ins[0] == o.ins[1] => {
+                    if sets(&&Op { out: Some(o.ins[0]), ..o.clone() }) {
+                        return false;
+                    }
+                    vec![&o.ins[0]]
+                }
                 OpCode::Int(IntOp::Add | IntOp::Bitwise(BoolOp::Or)) if o.ins.iter().any(nothing) => o.ins.iter().filter(|v| !nothing(v)).collect(),
                 _ => return false,
             };
@@ -2506,6 +2543,9 @@ impl Build<'_> {
             }
             OpCode::Store => {
                 let (at, mut v) = (self.input(&o.ins[0], addr), self.input(&o.ins[1], addr));
+                if self.front.steady && !self.image.read(addr, 2).is_some_and(|b| matches!(b, [0xc6 | 0xc7, _] | [0x26 | 0x2e | 0x36 | 0x3e, 0xc6 | 0xc7])) {
+                    self.weave.s.put_from.insert(addr);
+                }
                 // How a small number was put in its register says whether it has a sign.
                 if self.front.abi.apart && o.ins[1].size < 4 && o.ins[1].space == Space::Register && self.weave.s.constant(v).is_some_and(|c| c != 0) {
                     let (l, _) = self.piece(o.ins[1].offset as u32, o.ins[1].size);
@@ -2573,6 +2613,16 @@ impl Build<'_> {
                     let half = self.front.abi.halves && self.image.u32(addr).is_some_and(|w| w >> 31 == 0);
                     self.put.insert(r, if half { out.size.min(4) } else { out.size });
                 }
+                let whole = k == 0 && self.front.steady && out.size == self.front.abi.word;
+                let to = if let Loc::Reg(r) = l { whole.then_some(r) } else { None };
+                let home = to.and_then(|r| if crate::short::VARIABLES.contains(&r) { Some(r) } else { self.block_home(r, v, addr) });
+                let v = if let Some(h) = home { self.another(v, h, addr) } else { v };
+                // One that was in a variable's own register is that variable, wherever else it goes.
+                if let Some(r) = home.or(to)
+                    && !self.weave.s.held.get(&v).is_some_and(|r| crate::short::is_home(*r))
+                {
+                    self.weave.s.held.insert(v, r);
+                }
                 self.weave.set(l, k, v, addr);
             }
             Space::Ram => {
@@ -2637,6 +2687,10 @@ impl Build<'_> {
             && let Some(v) = self.steady(r)
         {
             self.weave.keep(l, v);
+        }
+        // Nothing changes which segment near data is in, whatever loop this is.
+        if self.front.abi.short && crate::short::NEAR.iter().any(|s| s.0 == r) {
+            return self.weave.read(0, l);
         }
         let v = self.weave.get(l, k, size, addr);
         let v = if self.weave.s.node(v).kind == Kind::Phi { self.only(v) } else { v };
@@ -2749,6 +2803,44 @@ impl Build<'_> {
         self.weave.effect(Kind::Load, vec![at], size, addr)
     }
 
+    /// Whether a place is the top of the stack: a fraction is passed by storing it there.
+    fn on_top(&self, k: i32) -> bool {
+        let sp = self.weave.s.at_end[self.weave.here].get(&Loc::Reg(self.front.sp.0));
+        sp.is_some_and(|v| self.weave.s.node(self.weave.s.resolve(*v)).kind == Kind::Stack(k))
+    }
+
+    /// The home of a variable of a block, when that's what's put in a register: another variable's
+    /// value moved to one that's used for little else.
+    fn block_home(&self, r: u32, v: Id, addr: u32) -> Option<u32> {
+        let v = self.weave.s.resolve(v);
+        let known = self.weave.s.held.get(&v).is_some_and(|r| crate::short::is_home(*r)) || self.slotted.contains(&v);
+        let word = self.front.abi.word;
+        let moved = |b: &[u8]| matches!(b, [0x8b, 0xc8..=0xd7]);
+        (known && (r == word || r == 2 * word) && self.image.read(addr, 2).is_some_and(moved)).then_some(crate::short::BLOCKS + r)
+    }
+
+    /// A value that's put in a variable's place: when it's another variable's already, a copy of it.
+    fn another(&mut self, v: Id, home: u32, addr: u32) -> Id {
+        let v = self.weave.s.resolve(v);
+        let n = self.weave.s.node(v);
+        let (kind, size) = (n.kind.clone(), n.size);
+        let held = self.weave.s.held.get(&v).copied().filter(|r| crate::short::is_home(*r));
+        let had = match kind {
+            Kind::Undef => false,
+            // Nothing's known of what a variable holds.
+            Kind::Const(_) | Kind::Stack(_) => true,
+            Kind::Entry(Loc::Slot(k)) if k >= self.front.past() => home >= crate::short::PLACES || held.is_some_and(|h| h != home),
+            Kind::Entry(_) => false,
+            _ => held.is_some_and(|h| h != home),
+        };
+        if !had {
+            return v;
+        }
+        let new = self.weave.s.raw(Kind::Op(OpCode::Copy), vec![v], size, addr, self.weave.here as u32);
+        self.weave.s.variables.extend([v, new]);
+        new
+    }
+
     fn store(&mut self, at: Id, v: Id, addr: u32) {
         let (at, v) = (self.weave.s.resolve(at), self.weave.s.resolve(v));
         let size = self.weave.s.node(v).size;
@@ -2787,12 +2879,20 @@ impl Build<'_> {
             if k < self.front.base() {
                 self.homed.insert(v);
             }
-            if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) && (!self.front.abi.short || self.moves.contains(&addr)) {
+            if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) && (!self.front.abi.short || self.moves.contains(&addr) || size > 4 && self.on_top(k))
+            {
                 self.fresh.insert(k, size);
             }
             self.touch(k, size, addr);
             if !self.weave.object_at(k) {
                 if let Some((l, o)) = self.place(k, size) {
+                    // Not what's passed on: one variable that's put in another.
+                    if self.front.steady && k < self.front.base() && !self.moves.contains(&addr) {
+                        let v = self.another(v, crate::short::place(k), addr);
+                        self.slotted.insert(v);
+                        self.weave.s.held.insert(v, crate::short::place(k));
+                        return self.weave.set(l, o, v, addr);
+                    }
                     return self.weave.set(l, o, v, addr);
                 }
                 if size == 8 {
@@ -2846,6 +2946,21 @@ impl Build<'_> {
         )
     }
 
+    /// How much a near or far call's caller takes off the stack right after it, as this code counts it.
+    fn taken_off(&self, addr: u32) -> u32 {
+        let long = match self.image.read(addr, 1) {
+            Some([0xe8]) => 3,
+            Some([0x9a]) => 5,
+            _ => return 0,
+        };
+        let Some(b) = self.image.from(addr + long) else { return 0 };
+        let step = self.weave.s.step as u32;
+        match b {
+            [0x83, 0xc4, n @ 1..=0x7f, ..] => step * u32::from(*n),
+            _ => step * 2 * b.iter().take_while(|x| **x == 0x59).count() as u32,
+        }
+    }
+
     /// The same with the arguments on the stack after those in registers.
     fn stacked(&self, mut out: Vec<Param>, addr: u32, depth: i32) -> Vec<Param> {
         let f = self.front;
@@ -2858,6 +2973,12 @@ impl Build<'_> {
         let first = out.len();
         if out.len() >= f.ints.len() || f.abi.spares && out.is_empty() {
             out.extend(self.on_stack(depth));
+        }
+        // What was put there before ways met is one of them too: the caller takes all of them off.
+        let taken = if f.abi.short { self.taken_off(addr) } else { 0 };
+        let have = |l: &[Param]| l.iter().map(|p| p.size.max(f.abi.word)).sum::<u32>();
+        while have(&out) < taken && out.len() < 24 {
+            out.push(Param { slot: f.past() + have(&out) as i32, size: f.abi.word, float: false });
         }
         // Room to keep the stack at a round address, made by pushing any register at all.
         let held = |b: &Self, a: &Param| b.weave.s.at_end[b.weave.here].get(&Loc::Slot(a.slot - f.base() + depth)).map(|v| b.weave.s.resolve(*v));

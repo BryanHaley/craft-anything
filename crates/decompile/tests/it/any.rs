@@ -379,6 +379,17 @@ fn short(code: &[u8]) -> String {
     any.decompile(&l).remove(0).text.expect("a source")
 }
 
+/// The same for a compiler that keeps variables where the source has them.
+fn steady(code: &[u8]) -> String {
+    let l = lifter("x86-16").expect("a processor");
+    let mut laid = laid("x86-16", false, code);
+    laid.image.short = true;
+    let habits = Habits { merges: true, ..PLAIN.habits };
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, habits, ..PLAIN };
+    let any = Any::new(laid, None, language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
+}
+
 /// A word is an `int` and an address takes one: `int f(int *a, int n)`.
 #[test]
 fn a_word_of_two_bytes_is_an_int() {
@@ -494,6 +505,85 @@ fn words(all: &[u32], big: bool) -> Vec<u8> {
     all.iter().flat_map(|w| if big { w.to_be_bytes() } else { w.to_le_bytes() }).collect()
 }
 
+/// What a call gave and the variable it's put in are one where nothing sets either in between.
+#[test]
+fn a_copy_that_only_starts_a_variable_is_that_variable() {
+    // push bp; mov bp, sp; push si; call f; mov si, ax; inc ax; cmp ax, 10; jbe L; xor si, si; L: mov ax, si; pop si; pop bp; ret
+    let s = steady(&[0x55, 0x8b, 0xec, 0x56, 0xe8, 0xf9, 0x07, 0x8b, 0xf0, 0x40, 0x3d, 0x0a, 0x00, 0x76, 0x02, 0x33, 0xf6, 0x8b, 0xc6, 0x5e, 0x5d, 0xc3]);
+    assert_eq!(s.lines().filter(|l| l.starts_with("    int i") && l.ends_with(';')).count(), 1, "{s}");
+}
+
+/// One that's kept on the stack and then put in a register is another variable's.
+#[test]
+fn a_variable_put_in_another_is_two() {
+    // push bp; mov bp, sp; dec sp; dec sp; push si; call f; mov [bp-2], ax; mov si, [bp-2]; mov word [si+4], 5; mov ax, si;
+    // pop si; mov sp, bp; pop bp; ret
+    let s = steady(&[
+        0x55, 0x8b, 0xec, 0x4c, 0x4c, 0x56, 0xe8, 0xf7, 0x07, 0x89, 0x46, 0xfe, 0x8b, 0x76, 0xfe, 0xc7, 0x44, 0x04, 0x05, 0x00, 0x8b, 0xc6, 0x5e, 0x8b, 0xe5,
+        0x5d, 0xc3,
+    ]);
+    assert_eq!(s.lines().filter(|l| l.starts_with("    ") && l.ends_with(';') && !l.contains(['=', '(']) && !l.contains("return")).count(), 2, "{s}");
+}
+
+/// A word whose sign fills the register above it is given back as a `long`.
+#[test]
+fn a_word_given_back_with_its_sign_is_a_long() {
+    // push bp; mov bp, sp; mov ax, [bp+4]; cwd; pop bp; ret
+    let s = steady(&[0x55, 0x8b, 0xec, 0x8b, 0x46, 0x04, 0x99, 0x5d, 0xc3]);
+    assert!(s.contains("long sub_") && s.contains("return"), "{s}");
+}
+
+/// A word compared as a `long` with a number of two words is one comparison.
+#[test]
+fn a_word_compared_as_a_long_is_compared_once() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; mov ax, [bx+6]; cwd; cmp dx, 1dh; jne N; cmp ax, 4a11h; je Y; N: xor ax, ax; jmp E;
+    // Y: mov ax, 1; E: pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x8b, 0x47, 0x06, 0x99, 0x83, 0xfa, 0x1d, 0x75, 0x05, 0x3d, 0x11, 0x4a, 0x74, 0x04, 0x33, 0xc0, 0xeb, 0x03, 0xb8,
+        0x01, 0x00, 0x5d, 0xc3,
+    ]);
+    assert!(s.contains("1d4a11") || s.contains(&0x1d_4a11.to_string()), "{s}");
+}
+
+/// Variables are given their first values in the order the code has.
+#[test]
+fn first_values_keep_their_order() {
+    // push bp; mov bp, sp; push si; push di; xor di, di; xor si, si; jmp T; B: add di, si; inc si; T: cmp si, [bp+4]; jl B;
+    // mov ax, di; pop di; pop si; pop bp; ret
+    let s = steady(&[
+        0x55, 0x8b, 0xec, 0x56, 0x57, 0x33, 0xff, 0x33, 0xf6, 0xeb, 0x03, 0x03, 0xfe, 0x46, 0x3b, 0x76, 0x04, 0x7c, 0xf8, 0x8b, 0xc7, 0x5f, 0x5e, 0x5d, 0xc3,
+    ]);
+    let given = s.split("return ").nth(1).and_then(|r| r.split(';').next()).expect("a result");
+    assert!(s.lines().find(|l| l.contains("= 0;")).is_some_and(|l| l.contains(given)), "{s}");
+}
+
+/// Two steps of one right after each other are one step of a word.
+#[test]
+fn a_step_of_two_bytes_is_one_step() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: mov word [si], 0; inc si; inc si; T: cmp si, [bp+6]; jb B; pop si; pop bp; ret
+    let s = steady(&[0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x06, 0xc7, 0x04, 0x00, 0x00, 0x46, 0x46, 0x3b, 0x76, 0x06, 0x72, 0xf5, 0x5e, 0x5d, 0xc3]);
+    assert_eq!(s.matches("++").count(), 1, "{s}");
+    assert!(!s.contains("+ 1"), "{s}");
+}
+
+/// What a pointer goes through one after another is as large as its steps.
+#[test]
+fn a_structure_is_as_large_as_the_steps_over_it() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: mov word [si+2], 0; add si, 10; T: cmp si, [bp+6]; jb B; pop si; pop bp; ret
+    let s = steady(&[
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x08, 0xc7, 0x44, 0x02, 0x00, 0x00, 0x83, 0xc6, 0x0a, 0x3b, 0x76, 0x06, 0x72, 0xf3, 0x5e, 0x5d, 0xc3,
+    ]);
+    assert!(s.contains("++") && !s.contains("+ 10"), "{s}");
+}
+
+/// A number in memory that's looked at and then changed is `p->n--`.
+#[test]
+fn a_place_is_changed_after_its_looked_at() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; mov ax, [bx+2]; dec word [bx+2]; or ax, ax; je L; mov word [bx], 5; L: pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x8b, 0x47, 0x02, 0xff, 0x4f, 0x02, 0x0b, 0xc0, 0x74, 0x04, 0xc7, 0x07, 0x05, 0x00, 0x5d, 0xc3]);
+    assert!(s.lines().any(|l| l.contains("if (") && l.contains("--")), "{s}");
+}
+
 /// A pointer stepped first in a loop is stepped after what's read behind it.
 #[test]
 fn a_step_moved_to_the_end_is_after_the_last_look() {
@@ -511,6 +601,26 @@ fn a_step_moved_to_the_end_is_after_the_last_look() {
     let s = Any::new(laid, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source");
     let (step, look) = (s.find("a1++"), s.find("*a1"));
     assert!(s.contains("*a1++") || s.contains("[-1]") || look < step, "{s}");
+}
+
+/// `m -= k` is done in memory, and `m = m - k` isn't.
+#[test]
+fn a_place_worked_on_in_a_register_is_written_as_that() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; ... ; pop bp; ret
+    let of = |middle: &[u8]| short(&[&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04][..], middle, &[0x5d, 0xc3]].concat());
+    // mov ax, [bp+6]; sub [bx+2], ax
+    let there = of(&[0x8b, 0x46, 0x06, 0x29, 0x47, 0x02]);
+    // mov ax, [bx+2]; sub ax, [bp+6]; mov [bx+2], ax
+    let anew = of(&[0x8b, 0x47, 0x02, 0x2b, 0x46, 0x06, 0x89, 0x47, 0x02]);
+    assert!(there.contains("-=") && !anew.contains("-="), "{there}{anew}");
+}
+
+/// A zero in a register put in two places was written once.
+#[test]
+fn one_zero_in_two_places_is_one_statement() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; xor ax, ax; mov [bx+2], ax; mov [bx+6], ax; pop bp; ret
+    let s = steady(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x33, 0xc0, 0x89, 0x47, 0x02, 0x89, 0x47, 0x06, 0x5d, 0xc3]);
+    assert_eq!(s.matches("= 0").count(), 1, "{s}");
 }
 
 /// ESI has no name for its lowest byte: bringing it to EAX to store that gives nothing back.
@@ -539,4 +649,67 @@ fn an_argument_put_back_is_given() {
     // lw s0; jr ra; addiu sp, 24
     let s = mips(&[0x27bd_ffe8, 0xafbf_0014, 0xafb0_0010, 0x0c10_2000, 0x0080_8021, 0x0c10_2400, 0x0200_2021, 0x8fbf_0014, 0x8fb0_0010, RETURN, 0x27bd_0018]);
     assert!(s.contains("sub_00409000(a1)"), "{s}");
+}
+
+/// `or ax, ax` looks at a result: it doesn't put it there to be given back.
+#[test]
+fn a_tested_result_is_not_given_back() {
+    // push bp; mov bp, sp; push word [bp+4]; call self; pop cx; or ax, ax; je L; push word [bp+6]; call self; pop cx; L: pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0xff, 0x76, 0x04, 0xe8, 0xf7, 0x07, 0x59, 0x0b, 0xc0, 0x74, 0x07, 0xff, 0x76, 0x06, 0xe8, 0xec, 0x07, 0x59, 0x5d, 0xc3]);
+    assert!(!s.contains("return sub_"), "{s}");
+}
+
+/// What comes after a far address is the second argument, though that has two words.
+#[test]
+fn a_far_address_is_one_argument() {
+    // push bp; mov bp, sp; les bx, [bp+4]; mov dx, [bp+6]; mov ax, es:[bx]; add ax, [bp+8]; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0xc4, 0x5e, 0x04, 0x8b, 0x56, 0x06, 0x26, 0x8b, 0x07, 0x03, 0x46, 0x08, 0x5d, 0xc3]);
+    assert!(s.contains("far *a1, int a2)") && s.contains("a2") && !s.contains("a3"), "{s}");
+}
+
+/// `!c` makes a word of a byte first, and `c == 0` compares the byte.
+#[test]
+fn a_byte_made_a_word_is_asked_with_not() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; ...; jne L; mov word [bx], 5; L: pop bp; ret
+    let of = |middle: &[u8]| short(&[&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04][..], middle, &[0x75, 0x04, 0xc7, 0x07, 0x05, 0x00, 0x5d, 0xc3]].concat());
+    // mov al, [bx+2]; mov ah, 0; or ax, ax
+    let word = of(&[0x8a, 0x47, 0x02, 0xb4, 0x00, 0x0b, 0xc0]);
+    // cmp byte [bx+2], 0
+    let byte = of(&[0x80, 0x7f, 0x02, 0x00]);
+    assert!(word.contains("if (!") && byte.contains("== 0)"), "{word}{byte}");
+}
+
+/// A jump to the next instruction is what's left of the other side of `c ? f() : (void)0`.
+#[test]
+fn a_jump_that_goes_nowhere_is_an_expressions() {
+    // push bp; mov bp, sp; cmp word [bp+4], 5; jle L; push word [bp+4]; call self; pop cx; jmp L; L: pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x83, 0x7e, 0x04, 0x05, 0x7e, 0x09, 0xff, 0x76, 0x04, 0xe8, 0xf1, 0xff, 0x59, 0xeb, 0x00, 0x5d, 0xc3]);
+    assert!(s.contains(": (void)0;") && !s.contains("if ("), "{s}");
+}
+
+/// What's put on the stack before two ways meet is passed by the call after that.
+#[test]
+fn an_argument_pushed_on_each_way_is_passed() {
+    // push bp; mov bp, sp; cmp word [bp+4], 0; je A; xor ax, ax; push ax; mov ax, 5; jmp C; A: mov ax, 1; push ax; mov ax, 6;
+    // C: push ax; call self; add sp, 4; pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x83, 0x7e, 0x04, 0x00, 0x74, 0x08, 0x33, 0xc0, 0x50, 0xb8, 0x05, 0x00, 0xeb, 0x07, 0xb8, 0x01, 0x00, 0x50, 0xb8, 0x06, 0x00, 0x50,
+        0xe8, 0xe4, 0x07, 0x83, 0xc4, 0x04, 0x5d, 0xc3,
+    ]);
+    let call = s.lines().filter(|l| l.starts_with("    ")).find_map(|l| l.split("sub_00401800(").nth(1)).unwrap_or_default();
+    assert!(call.contains(", "), "{s}");
+}
+
+/// The last thing in a loop that's done on a condition stays on it, where the way past it is the loop's own test.
+#[test]
+fn a_call_before_the_loops_test_keeps_its_condition() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: cmp word [bp+6], 3; jne E; push si; call self; pop cx; jmp T;
+    // E: cmp word [bp+8], 0; je T; push si; call self; pop cx; T: mov ax, si; dec si; or ax, ax; jne B; pop si; pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x18, 0x83, 0x7e, 0x06, 0x03, 0x75, 0x07, 0x56, 0xe8, 0xed, 0x07, 0x59, 0xeb, 0x0b, 0x83, 0x7e, 0x08,
+        0x00, 0x74, 0x05, 0x56, 0xe8, 0xe0, 0x07, 0x59, 0x8b, 0xc6, 0x4e, 0x0b, 0xc0, 0x75, 0xe1, 0x5e, 0x5d, 0xc3,
+    ]);
+    // The second call is inside what asks for the third argument.
+    let asks = s.lines().position(|l| l.contains("if (") && l.contains("a3")).expect("a condition");
+    assert!(s.lines().nth(asks + 1).is_some_and(|l| l.contains("sub_00401800(")), "{s}");
 }
