@@ -708,6 +708,15 @@ fn a_counted_loop_counts_up() {
     assert!(s.contains(" + 1;") && !s.contains(" - 1"), "{s}");
 }
 
+/// A loop the function starts with has the arguments the first time round.
+#[test]
+fn a_loop_at_the_start_has_the_arguments() {
+    // 1: lea eax, [rdi+rsi*2]; add edi, esi; sub edx, 1; jne 1; ret
+    let s = source("x64", false, &[0x8d, 0x04, 0x77, 0x01, 0xf7, 0x83, 0xea, 0x01, 0x75, 0xf6, 0xc3]);
+    let body = &s[s.find('{').expect("a body")..];
+    assert!(["a1", "a2", "a3"].iter().all(|a| body.contains(a)), "{s}");
+}
+
 /// `or ax, ax` looks at a result: it doesn't put it there to be given back.
 #[test]
 fn a_tested_result_is_not_given_back() {
