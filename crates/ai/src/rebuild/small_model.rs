@@ -129,6 +129,9 @@ pub(super) struct SmallModel {
     pub attempts: u32,
     /// Swarm mode's workers, beside the lead (`slot`): empty when it's off.
     pub workers: Vec<ModelSlot>,
+    /// Lanes (0 is the lead) whose model has no credit left or won't take its key: out until the
+    /// run is started again.
+    pub out: BTreeSet<usize>,
     /// The thinking level chosen for the workers.
     pub workers_level: Option<crate::model::Effort>,
     /// The permuter's passes per function in swarm mode's cycle.
@@ -167,6 +170,9 @@ pub(super) fn start(
         for _ in 0..swarm.workers {
             workers.push(build(&entry)?);
         }
+        for name in &swarm.also {
+            workers.push(build(&named(&Some(name.clone()), &lead)?)?);
+        }
         if let Some(e) = swarm.effort.as_deref().and_then(crate::model::Effort::parse) {
             workers_level = Some(e);
         }
@@ -174,7 +180,7 @@ pub(super) fn start(
         second_level = swarm.second_effort.as_deref().and_then(crate::model::Effort::parse);
         if swarm.second_model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
             let entry = named(&swarm.second_model, &lead)?;
-            for _ in 0..=swarm.workers {
+            for _ in 0..=workers.len() {
                 second.push(build(&entry)?);
             }
         }
@@ -185,6 +191,7 @@ pub(super) fn start(
         prices: cfg.prices.clone(),
         attempts: mode.attempts,
         workers,
+        out: BTreeSet::new(),
         workers_level,
         permuter_passes,
         second,
@@ -835,7 +842,7 @@ fn ask(
         }
         match r {
             Ok(r) => return Ok(Some((r, thinking))),
-            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(e) if e.code == ErrorCode::Cancelled || no_use_asking(&e) => return Err(e),
             Err(e) => {
                 let Some(&wait) = waits.next() else { return Err(e) };
                 log::info!("small model mode: a request failed ({}), trying again in {wait} s", e.message);
@@ -846,6 +853,13 @@ fn ask(
             }
         }
     }
+}
+
+/// Whether a model's error comes again however often it is asked: no credit left, or a key it
+/// won't take.
+pub(super) fn no_use_asking(e: &ToolError) -> bool {
+    use crate::failure::{FailureKind, TurnFailure};
+    matches!(TurnFailure::from_api(e).kind, FailureKind::Billing | FailureKind::Authentication)
 }
 
 /// The name in an answer that's only `LOOKUP: name`.
@@ -3851,6 +3865,7 @@ mod round_tests {
             prices: BTreeMap::new(),
             attempts,
             workers: Vec::new(),
+            out: BTreeSet::new(),
             workers_level: None,
             permuter_passes: 0,
             second: Vec::new(),

@@ -525,6 +525,12 @@ pub fn small_model_options(ui: &mut Ui, mode: &mut craft_anything_engine::worksp
         }
         changed |= small_model_pick(ui, "swarm-model", "Workers' model", "The same model", backends, &mut s.model);
         changed |= small_model_pick(ui, "swarm-effort", "Workers' thinking", "The backend's own", &levels, &mut s.effort);
+        // One more on another model; any others set through the tool stay.
+        let mut also = s.also.first().cloned();
+        if small_model_pick(ui, "swarm-also", "Another worker's model", "None", backends, &mut also) {
+            s.also.splice(..s.also.len().min(1), also);
+            changed = true;
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr("Permuter passes")).size(theme::BODY).color(t.text));
             let mut passes = s.passes();
@@ -561,6 +567,7 @@ pub fn small_model_params(mode: &craft_anything_engine::workspace::SmallModelMod
         p["swarm_workers"] = s.workers.into();
         p["swarm_model"] = or_empty(&s.model).into();
         p["swarm_effort"] = or_empty(&s.effort).into();
+        p["swarm_also"] = s.also.clone().into();
         p["permuter_passes"] = s.passes().into();
         p["second_session_model"] = or_empty(&s.second_model).into();
         p["second_session_effort"] = or_empty(&s.second_effort).into();

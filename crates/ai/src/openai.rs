@@ -84,6 +84,8 @@ pub struct OpenAi {
     /// `reasoning_effort` (OpenRouter: `reasoning.effort`). Unset sends nothing, so a server that
     /// doesn't know the field never sees it and each model keeps its own default.
     pub reasoning: Option<Effort>,
+    /// The temperature and the like the person set for it.
+    pub sampling: Option<crate::config::Sampling>,
     /// A self-hosted server (llama.cpp, vLLM…), where `none` also turns a model's thinking off
     /// through its chat template (`enable_thinking`), as Qwen's is: those servers apply
     /// `reasoning_effort` only to models whose template reads it.
@@ -146,6 +148,7 @@ impl OpenAi {
             stream_limit: None,
             answer_cap: None,
             reasoning: None,
+            sampling: None,
             thinking_switch: false,
             asks_window: false,
             on_this_network: false,
@@ -210,6 +213,9 @@ impl OpenAi {
         });
         if let (Some(cap), Some(o)) = (self.answer_cap, body.as_object_mut()) {
             o.insert("max_tokens".into(), json!(cap));
+        }
+        if let (Some(Ok(Value::Object(set))), Some(o)) = (self.sampling.as_ref().map(serde_json::to_value), body.as_object_mut()) {
+            o.extend(set);
         }
         if let (Some(level), Some(o)) = (req.reasoning.or(self.reasoning), body.as_object_mut()) {
             if self.openrouter {
@@ -1207,6 +1213,7 @@ mod tests {
         let mut o = OpenAi::compatible("GMK", "http://127.0.0.1:9/v1", None, "qwen3.8-flash-next");
         let b = o.body(&req);
         assert!(b.get("reasoning_effort").is_none() && b.get("chat_template_kwargs").is_none(), "the loop's default isn't sent: {b}");
+        assert!(b.get("temperature").is_none(), "{b}");
         o.reasoning = Some(Effort::Low);
         o.thinking_switch = true;
         let b = o.body(&req);

@@ -1409,6 +1409,7 @@ impl AiHub {
         let with_limit = |mut o: openai::OpenAi| {
             o.stream_limit = limit;
             o.reasoning = reasoning;
+            o.sampling.clone_from(&e.options.sampling);
             if let Some(cap) = reply_cap {
                 o.answer_cap = Some(cap.into());
             }

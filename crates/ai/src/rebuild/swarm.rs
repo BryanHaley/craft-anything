@@ -24,6 +24,32 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 
+/// The lanes at work, each with how many functions it had done before the one it is on.
+#[derive(Default)]
+struct AtWork(Mutex<BTreeMap<usize, usize>>);
+
+impl AtWork {
+    fn on(&self, lane: usize, done: usize) -> Working<'_> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(lane, done);
+        Working(self, lane)
+    }
+
+    /// Whether a lane that has done fewer than `done` is still at work: one that has would wait
+    /// for it. A slow one isn't kept so by those that wait for it, which have done more.
+    fn slower_than(&self, done: usize) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).values().any(|d| *d < done)
+    }
+}
+
+/// A lane at work until this goes.
+struct Working<'a>(&'a AtWork, usize);
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.1);
+    }
+}
+
 /// The answers the lanes finished that the lead hasn't merged yet, in each split's folder: a pause
 /// between the two keeps them.
 const ANSWERED: &str = "swarm.json";
@@ -196,6 +222,12 @@ struct Lane<'a> {
     splits: &'a [Split],
     jobs: &'a [Job],
     queue: &'a AtomicUsize,
+    /// The jobs that are the round's own; those after them are only for a lane that would wait for
+    /// a slower one.
+    own_jobs: usize,
+    at_work: &'a AtWork,
+    /// Another lane's model failed, so there may be no one to finish the queue.
+    fewer: &'a AtomicBool,
     attempts: u32,
     records: &'a Path,
     answered: &'a Mutex<()>,
@@ -366,6 +398,9 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         splits,
         jobs,
         queue,
+        own_jobs,
+        at_work,
+        fewer,
         attempts,
         records,
         answered,
@@ -382,12 +417,22 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
     let stop = Stop::for_tool(cancel.clone());
     let tools = compiler_tools(engine);
     let looks_first = if tools.is_empty() { String::new() } else { smm::look_first(attempts) };
-    loop {
+    for taken in 0.. {
         // A pause asked from outside lands between functions.
         if quiet.load(Ordering::SeqCst) || cancel.is_cancelled() {
             break;
         }
-        let Some(job) = jobs.get(queue.fetch_add(1, Ordering::SeqCst)) else { break };
+        // The queue was made for every lane: fewer do a round's share each, and the rest is the
+        // next round's.
+        if fewer.load(Ordering::SeqCst) && taken >= smm::FUNCTIONS_PER_ROUND {
+            break;
+        }
+        let at = queue.fetch_add(1, Ordering::SeqCst);
+        if at >= own_jobs && !at_work.slower_than(taken) {
+            break;
+        }
+        let _working = at_work.on(lane, taken);
+        let Some(job) = jobs.get(at) else { break };
         let split = &splits[job.split];
         let folder = &folders[job.split];
         let Some(base_source) = job.next.source.clone() else { continue };
@@ -719,10 +764,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         }
         let best = best.into_inner();
         if let Some(e) = failed {
+            let failed = e.code != ErrorCode::Cancelled;
+            if failed {
+                fewer.store(true, Ordering::SeqCst);
+            }
             out.error = Some(e);
-            // A pause in the middle of a session keeps the best it had come to.
+            // A pause in the middle of a session keeps the best it had come to, and so does a
+            // model that gives out: a later round carries on from there.
             let new = best.as_ref().is_some_and(|(_, code)| job.first || job.current.as_ref() != Some(code));
-            if !(quiet.load(Ordering::SeqCst) && new) {
+            if !((failed || quiet.load(Ordering::SeqCst)) && new) {
                 break;
             }
         }
@@ -751,6 +801,19 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
     out
 }
 
+/// How many functions a round is made for: a share for each lane whose model still answers.
+fn own_jobs(small: &SmallModel) -> usize {
+    (1 + small.workers.len() - small.out.len()) * smm::FUNCTIONS_PER_ROUND
+}
+
+/// What ends the run after a round of `worked` lanes: a stop, or that every one of them failed.
+/// With any still at work the run goes on without the others: FDNY's had one service's eight
+/// workers beside two local models, and its credit was about to run out.
+fn stops_the_run(errors: Vec<ToolError>, worked: usize) -> Option<ToolError> {
+    let all = errors.len() >= worked;
+    errors.into_iter().find(|e| all || e.code == ErrorCode::Cancelled)
+}
+
 impl Worker {
     /// A round of swarm mode: what an earlier round's lanes left is merged, the lead and its
     /// workers answer the next functions at the same time, and the lead merges their answers.
@@ -761,7 +824,11 @@ impl Worker {
         }
         self.stop.check()?;
         let lanes = 1 + small.workers.len();
-        let jobs = self.swarm_jobs(ws, small, splits, lanes * smm::FUNCTIONS_PER_ROUND, &mut lines)?;
+        let working = lanes - small.out.len();
+        let own_jobs = own_jobs(small);
+        // As many again for lanes that would wait for a slower one: a local model takes hours over
+        // a function.
+        let jobs = self.swarm_jobs(ws, small, splits, 2 * own_jobs, &mut lines)?;
         if jobs.is_empty() {
             if lines.is_empty() {
                 return Err(self.small_model_over(splits, small.attempts));
@@ -773,7 +840,7 @@ impl Worker {
             ws,
             Step::Build,
             Status::Building,
-            &format!("Swarm mode: {} functions between the lead and {} workers, each in a session of its own…", jobs.len(), small.workers.len()),
+            &format!("Swarm mode: {} functions between {working} models, each in a session of its own…", jobs.len().min(own_jobs)),
         )?;
         let mut folders = Vec::new();
         let mut engines = Vec::new();
@@ -790,7 +857,7 @@ impl Worker {
         }
         let error = self.swarm_work(ws, small, splits, &jobs, &folders, &engines);
         let worked = started.elapsed().as_secs();
-        lines.push(format!("{} functions answered by {lanes} models at once in {} min {} s", jobs.len(), worked / 60, worked % 60));
+        lines.push(format!("{working} models answered at once for {} min {} s", worked / 60, worked % 60));
         lines.extend(self.swarm_merge(ws, small, splits)?);
         if let Some(e) = error {
             return Err(e);
@@ -893,6 +960,9 @@ impl Worker {
         engines: &[Engine],
     ) -> Option<ToolError> {
         let queue = AtomicUsize::new(0);
+        let own_jobs = own_jobs(small);
+        let at_work = AtWork::default();
+        let fewer = AtomicBool::new(false);
         let answered = Mutex::new(());
         let records = ws.records_dir();
         let attempts = small.attempts;
@@ -914,11 +984,14 @@ impl Worker {
         slots.extend(small.workers.iter_mut().map(|w| (w, workers_level)));
         let mut seconds: Vec<Option<&mut ModelSlot>> = small.second.iter_mut().map(Some).collect();
         seconds.resize_with(slots.len(), || None);
-        let outs: Vec<LaneOut> = std::thread::scope(|scope| {
+        let names: Vec<String> = slots.iter().map(|(s, _)| s.name.clone()).collect();
+        let resting = small.out.clone();
+        let outs: Vec<(usize, LaneOut)> = std::thread::scope(|scope| {
             let handles: Vec<_> = slots
                 .into_iter()
                 .zip(seconds)
                 .enumerate()
+                .filter(|(lane, _)| !resting.contains(lane))
                 .map(|(lane, ((slot, level), second))| {
                     let cx = Lane {
                         lane,
@@ -932,6 +1005,9 @@ impl Worker {
                         splits,
                         jobs,
                         queue: &queue,
+                        own_jobs,
+                        at_work: &at_work,
+                        fewer: &fewer,
                         attempts,
                         records: &records,
                         answered: &answered,
@@ -940,17 +1016,32 @@ impl Worker {
                         say: &say,
                         spent: &spent,
                     };
-                    scope.spawn(move || run_lane(cx))
+                    (lane, scope.spawn(move || run_lane(cx)))
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| LaneOut { usage: Vec::new(), error: Some(ToolError::internal("A swarm lane stopped with a crash.")) }))
+                .map(|(lane, h)| {
+                    let crashed = |_| LaneOut { usage: Vec::new(), error: Some(ToolError::internal("A swarm lane stopped with a crash.")) };
+                    (lane, h.join().unwrap_or_else(crashed))
+                })
                 .collect()
         });
         // The time worked; the tokens are in already.
         self.record_usage(None);
-        outs.into_iter().fold(None, |error, out| error.or(out.error))
+        let worked = outs.len();
+        let errors: Vec<(usize, ToolError)> = outs.into_iter().filter_map(|(lane, out)| Some((lane, out.error?))).collect();
+        for (lane, e) in errors.iter().filter(|(_, e)| e.code != ErrorCode::Cancelled) {
+            let for_good = smm::no_use_asking(e);
+            if for_good {
+                small.out.insert(*lane);
+            }
+            let then = if for_good { "it's left out until the run is started again" } else { "it's tried again next round" };
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: format!("Swarm mode: {} stopped, as {} failed ({}); {then}.", who(*lane), names[*lane], smm::cut(&e.message, 200)),
+            }));
+        }
+        stops_the_run(errors.into_iter().map(|(_, e)| e).collect(), worked)
     }
 
     /// The lead merges each split's waiting answers into the build in the program's order: as many
@@ -1426,5 +1517,29 @@ mod tests {
         assert!(merged.len() == 2 && merged[&0x40].contains("Str_in_sub_40"), "{merged:?}");
         untouched.put_back().unwrap();
         assert_eq!(std::fs::read_to_string(&source).unwrap(), entries.map(|e| format!("INCLUDE_ASM(\"{}\");\n", asm(e))).concat());
+    }
+
+    /// A lane with nothing left of the round takes more only while a slower one is at work, and
+    /// the slower one doesn't in turn.
+    #[test]
+    fn a_fast_lane_works_on_while_a_slower_one_does() {
+        let at_work = AtWork::default();
+        let slow = at_work.on(0, 1);
+        assert!(at_work.slower_than(5));
+        let fast = at_work.on(1, 5);
+        drop(slow);
+        assert!(!at_work.slower_than(2) && !at_work.slower_than(5));
+        drop(fast);
+        assert!(!at_work.slower_than(9));
+    }
+
+    /// The run goes on while any lane's model still answers; a stop, or none left, ends it.
+    #[test]
+    fn a_run_goes_on_without_a_model_that_gave_out() {
+        let credit = || ToolError::new(ErrorCode::BadInput, "no credit").with_details(json!({"status": 402}));
+        assert!(smm::no_use_asking(&credit()) && !smm::no_use_asking(&ToolError::new(ErrorCode::TimedOut, "slow")));
+        assert!(stops_the_run(vec![credit(), credit()], 3).is_none());
+        assert!(stops_the_run(vec![credit(), credit()], 2).is_some());
+        assert!(stops_the_run(vec![credit(), ToolError::cancelled()], 3).is_some_and(|e| e.code == ErrorCode::Cancelled));
     }
 }
