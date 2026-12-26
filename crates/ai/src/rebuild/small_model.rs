@@ -471,14 +471,20 @@ pub(super) fn session(
     }
     // Set once it has thought through the limit more often than is let go: it thinks no more.
     let mut spent = false;
+    // It has kept a note since its last answer: one is enough.
+    let mut noted = false;
     while answers < attempts {
         // The level chosen for small model mode is sent as this request's own, so an OpenAI-style
         // backend is asked for it too (it otherwise sends only the backend's setting).
         let reasoning = once.take().or(spent.then_some(crate::model::Effort::None)).or(level);
+        // One that goes on calling when told to answer isn't offered the tools until it has: FDNY's
+        // Qwen kept one note twelve times over, then asked its other five answers away. Only where
+        // the server takes a conversation with calls in it and no tools.
+        let offered: &[crate::model::ToolDef] = if refused >= REFUSED && model.keeps_thinking_level() { &[] } else { &tools };
         let req = TurnRequest {
             system: SYSTEM,
             messages: &messages,
-            tools: &tools,
+            tools: offered,
             effort: level.unwrap_or(effort),
             max_tokens: match (model.keeps_thinking_level(), reasoning) {
                 (true, Some(crate::model::Effort::None)) => STRAIGHT_TOKENS,
@@ -513,9 +519,13 @@ pub(super) fn session(
             let mut results = Vec::new();
             let mut turned_away = false;
             for (id, name, input) in uses {
-                let (said, left) = if name == keeps && notes < LOOKS {
+                let (said, left) = if name == keeps && notes < LOOKS && !noted {
                     notes += 1;
+                    noted = true;
                     (call(&name, input), String::new())
+                } else if name == keeps {
+                    turned_away = true;
+                    (Err(format!("A note is kept already. Answer now with the function's source ({} answers left).", attempts - answers)), String::new())
                 } else if follows.contains(&name.as_str()) && further < FOLLOWS_AT_ONCE {
                     further += 1;
                     read_on = None;
@@ -584,6 +594,7 @@ pub(super) fn session(
         }
         let looked = since + further > 0;
         (refused, since, further, read_on, held) = (0, 0, 0, None, None);
+        noted = false;
         messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
         if let Some(name) = lookup_of(&text)
             && lookups < LOOKUPS
@@ -3326,6 +3337,54 @@ mod tests {
         // One that goes on asking instead still comes to the session's end.
         let (ended, called, _) = go(500);
         assert!(!ended.matched && ended.answers == 2 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
+    }
+
+    /// A model that keeps the same note over and over is told once is enough, then has no tools to
+    /// call, and answers with none of its answers used up.
+    #[test]
+    fn a_model_stuck_on_a_note_answers() {
+        struct Stuck(Vec<usize>);
+        impl ChatModel for Stuck {
+            fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+                self.0.push(req.tools.len());
+                let block = if req.tools.is_empty() {
+                    Block::Text { text: c("int f(void) { return 1; }") }
+                } else {
+                    Block::ToolUse { id: format!("c{}", self.0.len()), name: "native_match_note".into(), input: json!({"note": "x"}) }
+                };
+                let message = Msg { role: Speaker::Assistant, blocks: vec![block] };
+                Ok(TurnResult { message, stop: StopReason::ToolUse, usage: Usage::default(), model: "m".into(), follow_up: None })
+            }
+            fn model(&self) -> String {
+                "stuck".into()
+            }
+            fn keeps_thinking_level(&self) -> bool {
+                true
+            }
+        }
+        let mut model = Stuck(Vec::new());
+        let mut kept = 0;
+        let mut call = |_: &str, _: Value| {
+            kept += 1;
+            Ok("kept".to_string())
+        };
+        let mut build = |_: Which, _: &str| Built::Scored { matched: 9, out_of: 9, difference: None, broke: Vec::new() };
+        let tools = vec![crate::model::ToolDef { name: "native_match_note".into(), description: String::new(), schema: json!({"type": "object"}) }];
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: lookup::language("C"),
+            first: None,
+            found: None,
+            look: Some(Look { tools, keeps: "native_match_note", follows: &[], call: &mut call }),
+            start: None,
+            start_over: &mut |_| String::new(),
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 8, &Stop::default(), hands).unwrap();
+        assert!(ended.matched && ended.answers == 1 && kept == 1, "{ended:?}");
+        assert!(model.0.ends_with(&[1, 0]), "{:?}", model.0);
     }
 
     #[test]
