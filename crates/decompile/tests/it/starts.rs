@@ -56,3 +56,16 @@ fn what_lies_between_functions_is_not_one() {
     let starts: Vec<u32> = found("arm", false, &arm).iter().map(|f| f.0).collect();
     assert_eq!(starts, [0, 12]);
 }
+
+/// What a compiler leaves after a call that never comes back is still that function's, and the
+/// next one starts where filling lines it up.
+#[test]
+fn leftovers_after_the_last_call_do_not_run_on() {
+    // call F; add esp, 8; filling; mov eax, 1; ret; filling; F: jmp F
+    let mut code = vec![0xe8, 27, 0, 0, 0, 0x83, 0xc4, 0x08];
+    code.resize(16, 0x90);
+    code.extend([0xb8, 1, 0, 0, 0, 0xc3]);
+    code.resize(32, 0x90);
+    code.extend([0xeb, 0xfe]);
+    assert_eq!(found("x86", false, &code), [(0, 8), (16, 6), (32, 2)]);
+}

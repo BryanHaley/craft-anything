@@ -401,14 +401,40 @@ impl<'a> Finder<'a> {
             let at = o.addr as u32;
             let to = o.ins.first().filter(|v| v.space == Space::Ram)?.offset as u32;
             let from = at + code.instructions.get(&at)?;
-            let mut end = from;
+            let end = self.next_function(from, limit)?;
+            let looked = targets.iter().any(|t| (from..=end).contains(&t.1));
+            (!looked && !never.contains(&to) && !never.contains(&site(o))).then(|| self.ender(o, to))
+        })
+    }
+
+    /// Where the next function starts, if what's after a call is only the way to one: filling that
+    /// lines it up, with at most a few instructions before it that put the stack right though
+    /// nothing gets there, or its first instructions themselves.
+    fn next_function(&self, from: u32, limit: u32) -> Option<u32> {
+        let mut at = from;
+        for _ in 0..5 {
+            let mut end = at;
             while self.fills(end, limit) > 0 {
                 end += self.fills(end, limit);
             }
-            let looked = targets.iter().any(|t| (from..=end).contains(&t.1));
-            let over = end > from && self.x86 && end.is_multiple_of(16) || self.enters(end);
-            (over && !looked && !never.contains(&to) && !never.contains(&site(o))).then(|| self.ender(o, to))
-        })
+            if end > at && self.x86 && end.is_multiple_of(16) || at == from && self.enters(end) {
+                return Some(end);
+            }
+            if !self.x86 || end > at {
+                return None;
+            }
+            at += self.goes_on(at)?;
+        }
+        None
+    }
+
+    /// How long an instruction is, if what's after it is done next.
+    fn goes_on(&self, at: u32) -> Option<u32> {
+        let (ops, n) = self.program.image.from(at).and_then(|b| self.lifter.lift(b.get(..32).unwrap_or(b), u64::from(at)).ok())?;
+        let leaves = |o: &Op| {
+            matches!(o.code, OpCode::Branch | OpCode::BranchConditional | OpCode::BranchIndirect | OpCode::Return | OpCode::Call | OpCode::CallIndirect)
+        };
+        (!ops.iter().any(leaves)).then_some(n.max(1))
     }
 
     /// What to note for a call that never comes back: what it calls, or only this call where that's

@@ -252,7 +252,9 @@ fn together(
     let own: Vec<&laid::Named> = named.laid.functions.iter().filter(|f| mine.contains(&f.name) || mine.contains(&format!("_{}", f.name))).collect();
     let right = own.iter().filter(|f| found.functions.iter().any(|g| g.at == f.at)).count();
     let _ = std::fs::write(out.join("found.txt"), format!("{right} of {} functions found, {} in all\n", own.len(), found.functions.len()));
-    // Those the linker brought aren't the sample's.
+    // Those the linker brought aren't the sample's: they're called as what's outside is.
+    let outside = |f: &laid::Named| !names.get(&f.at).is_some_and(|n| own.iter().any(|o| o.name == *n));
+    found.missing.extend(found.functions.iter().filter(|f| outside(f)).map(|f| (f.at, format!("static_{:x}", f.at))));
     found.functions.retain_mut(|f| {
         let name = names.get(&f.at).filter(|n| own.iter().any(|o| o.name == **n));
         f.name = name.cloned().unwrap_or_default();
