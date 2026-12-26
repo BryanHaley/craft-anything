@@ -533,6 +533,18 @@ fn a_word_given_back_with_its_sign_is_a_long() {
     assert!(s.contains("long sub_") && s.contains("return"), "{s}");
 }
 
+/// A word compared as a `long` with a number of two words is one comparison.
+#[test]
+fn a_word_compared_as_a_long_is_compared_once() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; mov ax, [bx+6]; cwd; cmp dx, 1dh; jne N; cmp ax, 4a11h; je Y; N: xor ax, ax; jmp E;
+    // Y: mov ax, 1; E: pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x8b, 0x47, 0x06, 0x99, 0x83, 0xfa, 0x1d, 0x75, 0x05, 0x3d, 0x11, 0x4a, 0x74, 0x04, 0x33, 0xc0, 0xeb, 0x03, 0xb8,
+        0x01, 0x00, 0x5d, 0xc3,
+    ]);
+    assert!(s.contains("1d4a11") || s.contains(&0x1d_4a11.to_string()), "{s}");
+}
+
 /// Variables are given their first values in the order the code has.
 #[test]
 fn first_values_keep_their_order() {

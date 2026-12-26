@@ -902,7 +902,9 @@ fn same_all_along(s: &mut Source) {
     // anything else is done.
     let params = |x: &&Stmt| matches!(x, Stmt::Set(_, Expr::Var(p)) if matches!(s.vars[*p].role, Role::Param(_)));
     let first: BTreeSet<Var> = s.body.iter().take_while(params).filter_map(|x| if let Stmt::Set(v, _) = x { Some(*v) } else { None }).collect();
-    let own = |s: &Source, v: Var| s.steady && !first.contains(&v) && s.homes.get(&v).is_some_and(|r| super::is_home(*r)) && occurs(&s.body, v) > 2;
+    let own = |s: &Source, v: Var| {
+        s.steady && !first.contains(&v) && s.homes.get(&v).is_some_and(|r| super::is_home(*r) && (*r >= super::PLACES || occurs(&s.body, v) > 2))
+    };
     for v in (0..s.vars.len()).filter(|v| !own(s, *v)).collect::<Vec<_>>() {
         let (mut sets, mut from) = (0, None);
         tree::each_stmt(&s.body, &mut |x| {
