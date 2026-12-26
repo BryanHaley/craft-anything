@@ -312,7 +312,7 @@ impl Maker {
             }
             _ if at_once.is_some() => at_once.map(|line| self.together(&dir, line, &flags, units.len())).unwrap_or_default(),
             _ if self.is_linux() => self.in_linux(&dir, &commands),
-            _ => self.here(&dir, &commands),
+            _ => self.in_one_go(&dir, &commands),
         };
         let out = said
             .into_iter()
@@ -357,6 +357,24 @@ impl Maker {
         let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
         let _ = std::fs::remove_dir_all(&dir);
         out
+    }
+
+    /// Compile many files with few commands where the compiler takes more than one source: starting
+    /// it takes longer than compiling. What gave no object is compiled again by itself, for what's
+    /// said about it alone.
+    fn in_one_go(&self, dir: &Path, commands: &[Vec<Vec<String>>]) -> Vec<String> {
+        let lines: Option<Vec<Vec<Vec<String>>>> = commands.chunks(100).enumerate().map(|(k, c)| Some(vec![joined(c, 100 * k)?])).collect();
+        let Some(lines) = lines.filter(|_| commands.len() > 1) else { return self.here(dir, commands) };
+        self.here(dir, &lines);
+        // Without a name for its object, a compiler calls it after its source.
+        let done = |k: &usize| std::fs::rename(dir.join(format!("u{k}.obj")), dir.join(format!("u{k}.o"))).is_ok();
+        let left: Vec<usize> = (0..commands.len()).filter(|k| !done(k)).collect();
+        let again: Vec<Vec<Vec<String>>> = left.iter().map(|k| commands[*k].clone()).collect();
+        let mut said = vec![String::new(); commands.len()];
+        for (k, text) in left.into_iter().zip(self.here(dir, &again)) {
+            said[k] = text;
+        }
+        said
     }
 
     fn here(&self, dir: &Path, commands: &[Vec<Vec<String>>]) -> Vec<String> {
@@ -447,4 +465,27 @@ fn optimises(flag: &str) -> bool {
         Some(l) => l != "0",
         None => f == "opt" || f.strip_prefix(['O', 'o']).is_some_and(level),
     }
+}
+
+/// One command for what several do, the first of them for source `from`, when they're one of the
+/// Windows compilers' that differ in nothing but their source and object.
+pub fn joined(commands: &[Vec<Vec<String>>], from: usize) -> Option<Vec<String>> {
+    let mut whole: Option<Vec<String>> = None;
+    let mut sources = Vec::new();
+    for (k, c) in commands.iter().enumerate() {
+        let [line] = c.as_slice() else { return None };
+        let stem = format!("u{}", from + k);
+        let (object, source) = (format!("/Fo{stem}.o"), [format!("{stem}.c"), format!("{stem}.cpp")]);
+        let mut rest = line.clone();
+        let count = rest.len();
+        rest.retain(|a| *a != object && !source.contains(a));
+        if rest.len() + 2 != count || whole.as_ref().is_some_and(|w| *w != rest) {
+            return None;
+        }
+        sources.extend(line.iter().find(|a| source.contains(a)).cloned());
+        whole = Some(rest);
+    }
+    let mut whole = whole?;
+    whole.extend(sources);
+    Some(whole)
 }
