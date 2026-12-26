@@ -3695,7 +3695,16 @@ impl Build<'_> {
                 // As far as the last thing wider than a number in it goes.
                 let wide = large.range(k + 1..=k + 16).next().copied().unwrap_or(k + 1);
                 end = filled.filter(|f| k < f && *f < end && !self.touched.range(f..&end).any(|_| true)).unwrap_or(end);
-                (*k, end.max(wide).max(runs.get(k).copied().unwrap_or(end)))
+                end = end.max(wide).max(runs.get(k).copied().unwrap_or(end));
+                // The frame is a multiple of sixteen bytes: the last eight may only be there for that,
+                // which what's put in the eight before them shows.
+                let spare = self.front.abi.vectors && self.front.abi.homes && *k < top && list.get(n + 1).is_none_or(|x| *x >= top);
+                let half = end - 8;
+                let put = |from: i32, to: i32| self.touched.iter().any(|(a, n)| *a < to && a + *n as i32 > from);
+                if spare && (half - k) % 16 == 0 && half > *k && put(half - 8, half) && !put(half, end) {
+                    end = half;
+                }
+                (*k, end)
             })
             .collect()
     }
