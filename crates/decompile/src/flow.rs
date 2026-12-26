@@ -74,9 +74,15 @@ fn inner(o: &Op) -> bool {
     o.ins.first().is_some_and(|v| v.space == Space::Const)
 }
 
-/// Whether a call never comes back.
+/// What says that this one call never comes back: a number that's no function's address.
+pub fn site(o: &Op) -> u32 {
+    !(o.addr as u32)
+}
+
+/// Whether a call never comes back: what it calls is among those, or its own place where that's
+/// only known there.
 fn stops(o: &Op, never: &BTreeSet<u32>) -> bool {
-    o.ins.first().is_some_and(|v| never.contains(&(v.offset as u32)))
+    never.contains(&site(o)) || o.code == OpCode::Call && o.ins.first().is_some_and(|v| never.contains(&(v.offset as u32)))
 }
 
 impl Code {
@@ -151,7 +157,7 @@ impl Code {
                             on = maybe;
                         }
                         OpCode::BranchIndirect | OpCode::Return => on = maybe,
-                        OpCode::Call if stops(o, never) => on = maybe,
+                        OpCode::Call | OpCode::CallIndirect if stops(o, never) => on = maybe,
                         _ => {}
                     }
                 }
@@ -247,7 +253,7 @@ impl Code {
                 // One that goes back to a place it put there itself is a jump.
                 OpCode::Return if tables.contains_key(&(o.addr as u32)) => first.get(tables[&(o.addr as u32)].first()?).copied().map(Go::To)?,
                 OpCode::Return => Go::Return,
-                OpCode::Call if stops(o, never) => Go::Stop,
+                OpCode::Call | OpCode::CallIndirect if stops(o, never) => Go::Stop,
                 _ => match next(k) {
                     Some(n) if n == k + 1 => continue,
                     Some(n) => Go::To(n),

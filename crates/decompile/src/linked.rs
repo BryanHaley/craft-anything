@@ -5,10 +5,12 @@
 
 use crate::field::{Form, Order};
 use crate::flow::Code;
+use crate::front::Front;
 use crate::image::{Image, Section};
 use crate::laid::{Fix, Laid, Named, processor};
 use crate::pcode::{Lifter, OpCode, Space, Varnode, evaluate};
 use crate::program::Function;
+use crate::starts::Finder;
 use object::{BinaryFormat, Object as _, ObjectSection as _, ObjectSymbol as _, SectionKind, SymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,6 +23,8 @@ pub struct Linked {
     pub laid: Laid,
     /// Addresses that functions are known to start at, and end at where that's known too.
     starts: BTreeMap<u32, u32>,
+    /// Pieces of functions that are away from the rest.
+    pieces: BTreeMap<u32, u32>,
     /// Whether it's a library other programs load.
     pub shared: bool,
 }
@@ -105,6 +109,10 @@ pub fn read(bytes: &[u8], named: bool) -> Result<Linked, String> {
             out.starts.remove(&at);
         }
     }
+    if processor == "arm" && out.laid.thumb.is_empty() && is_thumb(&out.laid) {
+        let all = out.laid.image.sections.iter().filter(|s| s.code).map(|s| (s.va, true)).collect();
+        out.laid.thumb = all;
+    }
     Ok(out)
 }
 
@@ -120,6 +128,9 @@ fn elf(f: &object::File<'_>, shift: u64, order: Order, out: &mut Linked) {
     let here = |a: u64| a.wrapping_add(shift) as u32;
     let l = &mut out.laid;
     let mut slots: BTreeMap<u32, String> = BTreeMap::new();
+    // What such code asks of others gets a place past everything, as it has none here.
+    let beyond = l.image.sections.iter().map(|s| s.va + s.size).max().unwrap_or(0).next_multiple_of(0x1000);
+    let mut outside: BTreeMap<String, u32> = BTreeMap::new();
     for (at, r) in f.dynamic_relocations().into_iter().flatten() {
         let at = here(at);
         let symbol = match r.target() {
@@ -132,6 +143,21 @@ fn elf(f: &object::File<'_>, shift: u64, order: Order, out: &mut Linked) {
             }
             continue;
         };
+        // Code that can't go anywhere has its calls filled in when it's loaded, where they are.
+        if l.image.is_code(at)
+            && let (Some(s), object::RelocationFlags::Elf { r_type }) = (&symbol, r.flags())
+            && let Some((form, false)) = crate::field::elf(l.processor, r_type)
+        {
+            let add = if r.has_implicit_addend() { form.held(order, &l.image.data, o).unwrap_or(0) } else { r.addend() };
+            let to = if s.is_undefined() {
+                let next = beyond + 16 * outside.len() as u32;
+                *outside.entry(s.name().unwrap_or("").to_string()).or_insert(next)
+            } else {
+                here(s.address())
+            };
+            form.write(order, &mut l.image.data, o, at, to.wrapping_add(add as u32), l.gp);
+            continue;
+        }
         let held = order.get(&l.image.data, o, n).unwrap_or(0);
         let add = if r.has_implicit_addend() { held } else { r.addend() as u64 };
         let to = match symbol {
@@ -144,6 +170,11 @@ fn elf(f: &object::File<'_>, shift: u64, order: Order, out: &mut Linked) {
             None => add,
         };
         order.put(&mut l.image.data, o, n, u64::from(here(to)));
+    }
+    if !outside.is_empty() {
+        let size = 16 * outside.len() as u32;
+        l.image.sections.push(Section { name: "outside".into(), va: beyond, size, offset: 0, raw: 0, code: false, writable: true });
+        l.missing.extend(outside.into_iter().map(|(name, a)| (a, name)));
     }
     // A stub that jumps by way of one of those slots is what's called.
     for s in l.image.sections.clone().iter().filter(|s| s.name.starts_with(".plt") || s.name == ".MIPS.stubs") {
@@ -270,8 +301,12 @@ fn windows(f: &object::File<'_>, bytes: &[u8], shift: u64, order: Order, out: &m
             }
             // One that goes on from another entry is a piece of that function.
             let chained = l.image.read(here(base) + unwind, 1).is_some_and(|b| b[0] >> 3 & 4 != 0);
-            if !chained {
-                out.starts.insert(here(base) + a, here(base) + z);
+            let (a, z) = (here(base) + a, here(base) + z);
+            // It's part of that one when it's right behind it.
+            match out.starts.range_mut(..a).next_back().filter(|(_, end)| chained && **end == a) {
+                Some((_, end)) => *end = z,
+                None if chained => _ = out.pieces.insert(a, z),
+                None => _ = out.starts.insert(a, z),
             }
         }
     }
@@ -338,9 +373,28 @@ fn imports(l: &Laid, base: u32, bytes: &[u8], order: Order, wide: bool) -> Vec<(
     out
 }
 
+/// Whether an ARM file's code is Thumb where nothing says: nearly every ARM instruction is done
+/// always, which its highest four bits say.
+fn is_thumb(l: &Laid) -> bool {
+    let (mut all, mut always) = (0, 0);
+    for s in l.image.sections.iter().filter(|s| s.code) {
+        for a in (s.va.next_multiple_of(4)..(s.va + s.raw).saturating_sub(3)).step_by(4) {
+            all += 1;
+            always += usize::from(l.image.u32(a).is_some_and(|w| w >> 28 == 0xe));
+        }
+    }
+    always * 2 < all
+}
+
 impl Linked {
-    /// Find the functions: from where some are known to start, follow what they call and jump to;
-    /// then look at what's left over between them.
+    /// The file as it would be without tables for unwinding, as most consoles' programs are.
+    #[must_use]
+    pub fn without_tables(mut self) -> Self {
+        self.starts.retain(|_, end| *end == 0);
+        self
+    }
+
+    /// Find the functions ([`crate::starts`]).
     pub fn functions(mut self, lifter: &Lifter) -> Laid {
         let l = &mut self.laid;
         set_at_start(l, lifter);
@@ -350,51 +404,16 @@ impl Linked {
         if l.image.entry != 0 {
             starts.entry(l.image.entry & odd).or_insert(0);
         }
-        // Addresses of code kept in data are functions, or the cases of a jump, which are inside one.
-        let known_ends = starts.values().filter(|e| **e > 0).count() * 2 > starts.len();
-        let mut done: BTreeSet<u32> = BTreeSet::new();
-        loop {
-            let next: Vec<u32> = starts.keys().copied().filter(|a| !done.contains(a)).collect();
-            if next.is_empty() {
-                let gap = if known_ends { None } else { left_over(&l.image, &starts, &l.missing) };
-                match gap {
-                    Some(a) => _ = starts.insert(a, 0),
-                    None => break,
-                }
-                continue;
-            }
-            for a in next {
-                done.insert(a);
-                let end = starts.get(&a).copied().filter(|e| *e > a).or_else(|| Some(until(&l.image, &starts, &l.missing, a)));
-                let f = Function { entry: a, end: end.unwrap_or(a), ..Function::default() };
-                let Some(c) = Code::read(&l.image, &f, &BTreeMap::new(), &BTreeSet::new(), lifter) else { continue };
-                for o in c.ops.iter().filter(|o| o.code == OpCode::Call) {
-                    let Some(to) = o.ins.first().filter(|v| v.space != Space::Const).map(|v| v.offset as u32 & odd) else { continue };
-                    let next = c.instructions.get(&(o.addr as u32)).map_or(0, |n| o.addr as u32 + n);
-                    if l.image.is_code(to) && to != next && !l.missing.contains_key(&to) {
-                        starts.entry(to).or_insert(0);
-                    }
-                }
-                // Going on in another function is a jump to it. On x86 there's more to tell those by.
-                for o in c.ops.iter().filter(|o| o.code == OpCode::Branch && !l.processor.starts_with('x')) {
-                    let Some(to) = o.ins.first().filter(|v| v.space == Space::Ram).map(|v| v.offset as u32 & odd) else { continue };
-                    if !(f.entry..f.end).contains(&to) && l.image.is_code(to) && !l.missing.contains_key(&to) {
-                        starts.entry(to).or_insert(0);
-                    }
-                }
-            }
-        }
-        let list: Vec<u32> = starts.keys().copied().collect();
-        l.functions = list
-            .iter()
-            .filter(|a| l.image.is_code(**a))
-            .map(|a| {
-                let end = starts[a].max(*a);
-                let end = if end > *a { end } else { trimmed(&l.image, *a, until(&l.image, &starts, &l.missing, *a)) };
-                let known = names.get(a);
-                Named { at: *a, size: end - a, name: known.map_or(String::new(), |n| n.name.clone()), local: known.is_none_or(|n| n.local), shared: false }
+        let usual = if l.coff && l.processor == "x64" { "x64-windows" } else { l.convention.unwrap_or(crate::any::mode(l)) };
+        let front = crate::abi::abi(usual).and_then(|a| Front::new(a, lifter, &|r| l.held(r)));
+        let (found, never) = Finder::new(&l.image, front, lifter, &l.missing, starts).leaving_out(&self.pieces).find();
+        l.never = never;
+        l.functions = found
+            .into_iter()
+            .map(|(at, end)| {
+                let known = names.get(&at);
+                Named { at, size: end - at, name: known.map_or(String::new(), |n| n.name.clone()), local: known.is_none_or(|n| n.local), shared: false }
             })
-            .filter(|f| f.size > 0)
             .collect();
         places(l, lifter);
         self.laid
@@ -553,41 +572,4 @@ fn places(l: &mut Laid, lifter: &Lifter) {
         }
     }
     l.fixes = found.into_iter().map(|x| (x.at, x)).collect();
-}
-
-/// Where a function has to end at the latest: at the next one, or its section's end.
-fn until(image: &Image, starts: &BTreeMap<u32, u32>, stubs: &BTreeMap<u32, String>, a: u32) -> u32 {
-    let end = image.section(a).map_or(a, |s| s.va + s.raw);
-    let next = starts.range(a + 1..).next().map_or(end, |n| *n.0);
-    let stub = stubs.range(a + 1..).next().map_or(end, |n| *n.0);
-    end.min(next).min(stub)
-}
-
-fn fills(b: u8) -> bool {
-    matches!(b, 0 | 0x90 | 0xcc)
-}
-
-/// Its end without what only fills the room up to the next one.
-fn trimmed(image: &Image, a: u32, mut end: u32) -> u32 {
-    while end > a + 1 && image.read(end - 1, 1).is_some_and(|b| fills(b[0])) {
-        end -= 1;
-    }
-    // An instruction may end in such bytes.
-    end.next_multiple_of(4).min(until(image, &BTreeMap::new(), &BTreeMap::new(), a))
-}
-
-/// The first code after a stretch of filling that no function is known to have.
-fn left_over(image: &Image, starts: &BTreeMap<u32, u32>, stubs: &BTreeMap<u32, String>) -> Option<u32> {
-    for s in image.sections.iter().filter(|s| s.code && !s.name.starts_with(".plt")) {
-        if !starts.contains_key(&s.va) && !stubs.contains_key(&s.va) && image.read(s.va, 1).is_some_and(|b| !fills(b[0])) {
-            return Some(s.va);
-        }
-        for a in (s.va.next_multiple_of(16)..s.va + s.raw).step_by(16) {
-            let filled = image.read(a - 1, 1).is_some_and(|b| b[0] == 0x90 || b[0] == 0xcc);
-            if filled && !starts.contains_key(&a) && image.read(a, 1).is_some_and(|b| !fills(b[0])) {
-                return Some(a);
-            }
-        }
-    }
-    None
 }

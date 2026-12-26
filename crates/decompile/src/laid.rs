@@ -74,6 +74,9 @@ pub struct Laid {
     pub coff: bool,
     /// Which addresses hold Thumb code, where that changes.
     pub thumb: BTreeMap<u32, bool>,
+    /// Functions that were found never to come back by what's after calls of them, and single
+    /// calls that don't ([`crate::flow::site`]).
+    pub never: BTreeSet<u32>,
 }
 
 pub(crate) fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
@@ -502,6 +505,11 @@ pub(crate) fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String>
 }
 
 impl Laid {
+    /// What a register that small data is found from holds, where that's known.
+    pub fn held(&self, register: &str) -> Option<u32> {
+        self.bases.as_ref().map_or(Some(self.gp), |b| b.get(register).copied())
+    }
+
     /// How far a function's code goes: what the file says, or up to the next one.
     pub fn extent(&self, at: u32) -> u32 {
         let k = self.functions.partition_point(|f| f.at < at);
