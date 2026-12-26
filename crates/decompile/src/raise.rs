@@ -1850,6 +1850,9 @@ impl<'a> Raise<'a> {
                 IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| Expr::bin(Bin::Shl, a(), self.count(n))),
                 IntOp::ShiftRight(s) => {
                     let x = self.side(n, 0, s, a());
+                    // A small number is an `int` once it's widened, and shifted as one.
+                    let small = self.s.code.is_empty() && matches!(x.ty(&self.vars), Ty::Int(1 | 2, false)) && !matches!(x, Expr::Num(..));
+                    let x = if small && s == IntSign::Unsigned && self.node(n.ins[0]).size == 4 { Expr::cast(Ty::Int(4, false), x) } else { x };
                     Expr::bin(Bin::Shr, x, self.count(n))
                 }
                 IntOp::Bitwise(o) => {

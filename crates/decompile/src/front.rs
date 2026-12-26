@@ -344,7 +344,13 @@ impl Front {
         // Tables whose bounds are still to be found: what chooses looked like one number while the
         // code that changes it wasn't read.
         let mut open: BTreeSet<u32> = BTreeSet::new();
+        // What isn't a function's code may have tables that change each other's ends for ever.
+        let mut rounds = 0;
         loop {
+            rounds += 1;
+            if rounds > 100 {
+                return None;
+            }
             let mut code = Code::read(&p.image, f, &tables, &p.never, lifter)?;
             self.see_through(p, &mut code, lifter);
             let mut stops = BTreeSet::new();

@@ -110,7 +110,7 @@ impl Any {
         front.alone = language.habits.alone;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
-        program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_'))).map(|n| *n.0).collect();
+        program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_'))).map(|n| *n.0).chain(laid.never.iter().copied()).collect();
         loop {
             let mut more = BTreeSet::new();
             for f in program.functions.values() {
@@ -494,7 +494,13 @@ impl Any {
             known &= crate::pool::settle(side(made, at), side(&self.laid, entry), &mut code, original, &|a, b| self.alike(made, a, b));
         }
         let long = code.len().min(original.len());
-        let exact = known && code[..long] == original[..long] && padding(&code[long..]) && padding(&original[long..]);
+        let alike = code[..long] == original[..long] && padding(&code[long..]) && padding(&original[long..]);
+        // Which filling comes after a function depends on what comes next.
+        let own = || {
+            let (x, y) = (filled_from(made, at, n, &ours, lifter), filled_from(&self.laid, entry, m, &theirs, lifter));
+            x == y && code.get(..x as usize) == original.get(..y as usize)
+        };
+        let exact = known && (alike || own());
         let a = tokens(made, at, &ours, &|k| goes.get(&k).copied().flatten().map(u64::from).or(Some(u64::MAX)));
         let calls: BTreeMap<u32, u32> = inner_calls(&self.laid, entry, &theirs).into_iter().collect();
         let b = tokens(&self.laid, entry, &theirs, &|k| {
@@ -1406,6 +1412,19 @@ fn own_value(b: &mut [Stmt]) {
 /// How far the end of the instruction around an address is from it.
 fn past(c: &Code, a: u32) -> u32 {
     c.instructions.range(..=a).next_back().map_or(0, |(i, n)| (i + n).saturating_sub(a))
+}
+
+/// How much of a function's room is its own: up to what's reached, where only filling is after it.
+fn filled_from(l: &Laid, at: u32, size: u32, code: &Code, lifter: &Lifter) -> u32 {
+    let reached = code.instructions.iter().map(|(a, n)| a + n).max().unwrap_or(at + size);
+    let mut end = reached;
+    while end < at + size {
+        match crate::starts::filling(&l.image, lifter, end, at + size) {
+            0 => return size,
+            n => end += n,
+        }
+    }
+    reached - at
 }
 
 /// Whether bytes are only what fills the room between functions.

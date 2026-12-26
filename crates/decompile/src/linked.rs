@@ -23,6 +23,8 @@ pub struct Linked {
     pub laid: Laid,
     /// Addresses that functions are known to start at, and end at where that's known too.
     starts: BTreeMap<u32, u32>,
+    /// Pieces of functions that are away from the rest.
+    pieces: BTreeMap<u32, u32>,
     /// Whether it's a library other programs load.
     pub shared: bool,
 }
@@ -256,8 +258,12 @@ fn windows(f: &object::File<'_>, bytes: &[u8], shift: u64, order: Order, out: &m
             }
             // One that goes on from another entry is a piece of that function.
             let chained = l.image.read(here(base) + unwind, 1).is_some_and(|b| b[0] >> 3 & 4 != 0);
-            if !chained {
-                out.starts.insert(here(base) + a, here(base) + z);
+            let (a, z) = (here(base) + a, here(base) + z);
+            // It's part of that one when it's right behind it.
+            match out.starts.range_mut(..a).next_back().filter(|(_, end)| chained && **end == a) {
+                Some((_, end)) => *end = z,
+                None if chained => _ = out.pieces.insert(a, z),
+                None => _ = out.starts.insert(a, z),
             }
         }
     }
@@ -356,8 +362,9 @@ impl Linked {
         }
         let usual = if l.coff && l.processor == "x64" { "x64-windows" } else { l.convention.unwrap_or(crate::any::mode(l)) };
         let front = crate::abi::abi(usual).and_then(|a| Front::new(a, lifter, l.gp));
-        l.functions = Finder::new(&l.image, front, lifter, &l.missing, starts)
-            .find()
+        let (found, never) = Finder::new(&l.image, front, lifter, &l.missing, starts).leaving_out(&self.pieces).find();
+        l.never = never;
+        l.functions = found
             .into_iter()
             .map(|(at, end)| {
                 let known = names.get(&at);

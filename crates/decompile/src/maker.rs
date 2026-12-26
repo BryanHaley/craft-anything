@@ -342,7 +342,7 @@ impl Maker {
         };
         args.extend(names);
         let commands = [vec![args]];
-        let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
+        let said = if self.is_linux() { self.in_linux(&dir, &commands, true) } else { self.here(&dir, &commands) };
         let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
         let _ = std::fs::remove_dir_all(&dir);
         out
@@ -370,6 +370,9 @@ impl Maker {
             // The compiler's driver comes first; what follows is the linker's.
             if self.id.starts_with("msvc") {
                 args.extend(["/DLL", "/NOENTRY", "/FORCE:UNRESOLVED"].map(String::from));
+            } else if self.id.contains("mingw") {
+                // A DLL says which library each thing it needs is in, so those are needed.
+                args.push("-shared".into());
             } else {
                 // What it needs of the system's is for whoever loads it to find.
                 args.extend(["-shared", "-nostdlib"].map(String::from));

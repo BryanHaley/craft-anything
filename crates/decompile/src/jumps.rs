@@ -230,7 +230,10 @@ pub fn instead(image: &Image, lifter: &Lifter, a: u32, at: u32, ops: &mut Vec<Op
     }
     let Ok((old, _)) = lifter.lift(image.from(a).unwrap_or_default(), u64::from(a)) else { return };
     let codes = |l: &[Op]| l.iter().map(|o| o.code).collect::<Vec<_>>();
-    let Some(k) = (0..=ops.len().saturating_sub(old.len())).find(|k| !old.is_empty() && ops.get(*k..k + old.len()).is_some_and(|o| codes(o) == codes(&old))) else { return };
+    let Some(k) = (0..=ops.len().saturating_sub(old.len())).find(|k| !old.is_empty() && ops.get(*k..k + old.len()).is_some_and(|o| codes(o) == codes(&old)))
+    else {
+        return;
+    };
     let new = new.iter().cloned().map(|mut o| {
         o.addr = u64::from(at);
         o

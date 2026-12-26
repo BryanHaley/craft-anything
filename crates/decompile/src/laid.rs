@@ -72,6 +72,9 @@ pub struct Laid {
     pub coff: bool,
     /// Which addresses hold Thumb code, where that changes.
     pub thumb: BTreeMap<u32, bool>,
+    /// Functions that were found never to come back by what's after calls of them, and single
+    /// calls that don't ([`crate::flow::site`]).
+    pub never: BTreeSet<u32>,
 }
 
 pub(crate) fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
