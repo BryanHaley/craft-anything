@@ -385,6 +385,15 @@ impl Snapshot {
 /// One lane: it takes the next function from the round's queue until none is left, answers it
 /// in a session of its own in its copy of the split, and keeps its best answer in the base split's
 /// swarm.json for the lead's merge.
+/// Keep a function's best so far as one whose cycle isn't over: merged when the run is next started,
+/// and carried on from there. Its lane's own answer takes its place at the end.
+fn keep_so_far(folder: &Path, job: &Job, lane: usize, best: (u64, u64), code: &str) -> Result<(), ToolError> {
+    let mut all = read_answered(folder);
+    let so_far = Answered { names: job.names.to_vec(), lane, answers: 1, code: Some(code.to_string()), best: Some(best), ..Answered::default() };
+    all.insert(format!("{:#x}", job.next.entry), so_far);
+    write_answered(folder, &all)
+}
+
 fn run_lane(cx: Lane<'_>) -> LaneOut {
     let Lane {
         lane,
@@ -470,6 +479,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 && best.borrow().as_ref().is_none_or(|((m, o), _)| smm::share(*matched, *out_of) > smm::share(*m, *o))
             {
                 *best.borrow_mut() = Some(((*matched, *out_of), code.to_string()));
+                // Kept at once, as a pause would: a restart of the computer took with it what five of
+                // FDNY's lanes had come to in an hour and a half.
+                let nearer = job.next.score.filter(|_| job.next.in_c).is_none_or(|(m, o)| smm::share(*matched, *out_of) > smm::share(m, o));
+                if nearer && job.again.is_none() {
+                    let _held = answered.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Err(e) = keep_so_far(&split.folder, job, lane, (*matched, *out_of), code) {
+                        log::warn!("a lane's best so far wasn't kept: {}", e.message);
+                    }
+                }
                 *left.borrow_mut() = difference.as_ref().and_then(smm::kind_left);
             }
             built
