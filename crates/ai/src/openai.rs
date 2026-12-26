@@ -448,6 +448,13 @@ impl OpenAi {
     }
 }
 
+fn unsigned_thinking(b: &Block) -> Option<&str> {
+    match b {
+        Block::Thinking { thinking, signature } if signature.is_empty() => Some(thinking),
+        _ => None,
+    }
+}
+
 /// Wire messages for one neutral message (a user message with several tool results becomes
 /// several `tool` messages).
 pub fn messages_json(m: &Msg, react: bool) -> Vec<Value> {
@@ -544,6 +551,13 @@ pub fn messages_json(m: &Msg, react: bool) -> Vec<Value> {
                 }
                 if !calls.is_empty() {
                     o.insert("tool_calls".into(), Value::Array(calls));
+                }
+                // What it thought before this, where the conversation keeps it (unsigned: a signed
+                // one is Claude's). DeepSeek's API asks for it back with every later request that
+                // offers tools, and works everything out afresh without it.
+                let thought: String = m.blocks.iter().filter_map(unsigned_thinking).collect();
+                if !thought.is_empty() {
+                    o.insert("reasoning_content".into(), Value::String(thought));
                 }
             }
             vec![v]

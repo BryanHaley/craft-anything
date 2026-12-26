@@ -78,6 +78,8 @@ const LOCAL_TOKENS: u32 = 12_000;
 /// And one told not to think: of 435 of FDNY's answers all but a few were a sixth of this, and one
 /// that ran on for 16 minutes had no function in it.
 const STRAIGHT_TOKENS: u32 = 6_000;
+/// The most of its own thinking a session's requests send back: about 95,000 tokens.
+const THINKING_KEPT: usize = 300 * 1024;
 /// The most of a cut-off answer's thinking it is given back: about a third of the longest.
 const THOUGHT_BYTES: usize = 40 * 1024;
 /// Answers cut off at a backend's limit before any C that don't count as one of the session's.
@@ -515,7 +517,10 @@ pub(super) fn session(
         }
         if let Some(call) = call.as_mut().filter(|_| !uses.is_empty()) {
             // The message goes back whole, as servers want what they sent with a call.
-            messages.push(r.message);
+            let mut message = r.message;
+            remember(&mut message, &thinking, model.keeps_thinking_level());
+            messages.push(message);
+            forget_oldest_thinking(&mut messages);
             let mut results = Vec::new();
             let mut turned_away = false;
             for (id, name, input) in uses {
@@ -595,7 +600,10 @@ pub(super) fn session(
         let looked = since + further > 0;
         (refused, since, further, read_on, held) = (0, 0, 0, None, None);
         noted = false;
-        messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
+        let mut message = Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] };
+        remember(&mut message, &thinking, model.keeps_thinking_level());
+        messages.push(message);
+        forget_oldest_thinking(&mut messages);
         if let Some(name) = lookup_of(&text)
             && lookups < LOOKUPS
         {
@@ -882,6 +890,31 @@ fn lookup_of(text: &str) -> Option<String> {
     let rest = t.lines().find_map(|l| l.trim().strip_prefix("LOOKUP:"))?;
     let name = rest.trim();
     (!name.is_empty() && name.len() < 200).then(|| name.to_string())
+}
+
+/// Keep what a model thought with its `message`, so the session's later requests send it back
+/// (`sends`: an OpenAI-compatible server takes it). Without it DeepSeek worked each function out
+/// again before every look in the compiler, which came to 44% of what FDNY's run cost.
+fn remember(message: &mut Msg, thinking: &str, sends: bool) {
+    let has = message.blocks.iter().any(|b| matches!(b, Block::Thinking { .. }));
+    if sends && !has && !thinking.trim().is_empty() {
+        message.blocks.insert(0, Block::Thinking { thinking: thinking.to_string(), signature: String::new() });
+    }
+}
+
+/// Drop the oldest thinking kept in `messages` past [`THINKING_KEPT`]: a local model's window has
+/// room for so much beside its next answer.
+fn forget_oldest_thinking(messages: &mut [Msg]) {
+    let mut kept = 0;
+    for m in messages.iter_mut().rev() {
+        m.blocks.retain(|b| match b {
+            Block::Thinking { thinking, signature } if signature.is_empty() => {
+                kept += thinking.len();
+                kept <= THINKING_KEPT
+            }
+            _ => true,
+        });
+    }
 }
 
 /// What a model whose answer was cut off is asked: to answer now, from where its thinking had got to.
@@ -2829,6 +2862,22 @@ mod tests {
     use super::*;
     use crate::model::{StopReason, TurnResult};
     use std::sync::Arc;
+
+    /// A session's later requests carry what the model thought, the newest that fits.
+    #[test]
+    fn a_session_sends_back_what_its_model_thought() {
+        let said = |thinking: &str, sends: bool| {
+            let mut m = Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "int f(void);".into() }] };
+            remember(&mut m, thinking, sends);
+            m
+        };
+        let sent = |m: &Msg| crate::openai::messages_json(m, false)[0].get("reasoning_content").cloned();
+        assert_eq!(sent(&said("the loop counts down", true)), Some(json!("the loop counts down")));
+        assert!(sent(&said("the loop counts down", false)).is_none() && sent(&said(" ", true)).is_none());
+        let mut messages = vec![said("old", true), said(&"x".repeat(THINKING_KEPT - 3), true), said("new", true)];
+        forget_oldest_thinking(&mut messages);
+        assert!(sent(&messages[0]).is_none() && sent(&messages[1]).is_some() && sent(&messages[2]) == Some(json!("new")));
+    }
 
     /// A cut-off answer is asked again with the end of its thinking, from the start of a line.
     #[test]
