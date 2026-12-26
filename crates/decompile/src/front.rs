@@ -539,6 +539,7 @@ impl Front {
                     }
                 }
                 out.gives = self.gives_back(&out, protos);
+                let spoilt = self.abi.vectors && out.gives == Gives::Nothing && spoilt(&out);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
                 // Its callers say it gives something, and what's there was worked out as a fraction.
                 if known == Gives::Int(4) && self.gives_fraction(&out.ssa) {
@@ -583,7 +584,7 @@ impl Front {
                     out.odd.get_or_insert(format!("a value of more than eight bytes at {a:x}"));
                 }
                 let missing = self.missing(&out.ssa);
-                out.unset = out.odd.is_none() && missing.is_some();
+                out.unset = out.odd.is_none() && (spoilt || missing.is_some());
                 out.odd = out.odd.or(missing);
                 return Some(out);
             }
@@ -1800,6 +1801,31 @@ fn halves(s: &Ssa) -> bool {
         let (Some((x, j)), Some((y, k))) = (from(eax), from(edx)) else { return false };
         x == y && j != k && s.node(x).size == 8
     }) && any
+}
+
+/// Whether what's put in the result's register on purpose is what a call before it spoilt.
+fn spoilt(b: &Built) -> bool {
+    let (s, mut seen) = (&b.ssa, BTreeSet::new());
+    let ends = s.blocks.iter().enumerate().filter_map(|(k, x)| if let End::Return { eax, .. } = x.end { Some((eax, k)) } else { None });
+    let mut todo: Vec<(Id, usize)> = ends.collect();
+    while let Some((v, k)) = todo.pop() {
+        let n = s.node(v);
+        match n.kind {
+            Kind::Undef if b.copied.contains(&k) => return true,
+            Kind::Phi if seen.insert(s.resolve(v)) => todo.extend(n.ins.iter().copied().zip(s.blocks[n.block as usize].preds.iter().copied())),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a value is what a comparison said.
+fn answers(s: &Ssa, v: Id) -> bool {
+    match s.node(v).kind {
+        Kind::Op(OpCode::Int(IntOp::Extension(_))) => answers(s, s.node(v).ins[0]),
+        Kind::Op(OpCode::Bool(_) | OpCode::Int(IntOp::Equal | IntOp::NotEqual | IntOp::LessThan(_) | IntOp::LessThanOrEqual(_))) => true,
+        _ => false,
+    }
 }
 
 /// Whether all that's done with a value is to compare it.
