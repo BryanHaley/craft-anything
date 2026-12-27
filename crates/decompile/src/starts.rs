@@ -336,6 +336,10 @@ impl<'a> Finder<'a> {
 
     /// Whether what's at an address reads as a whole function would.
     fn likely(&mut self, a: u32) -> bool {
+        // No function of ARM code starts with something it may not do.
+        if self.lifter.processor.name == "arm" && self.program.image.u32(a).is_some_and(|w| w >> 28 != 14) {
+            return false;
+        }
         if !a.is_multiple_of(self.word()) || self.fills(a, u32::MAX) > 0 {
             return false;
         }
@@ -598,7 +602,10 @@ impl<'a> Finder<'a> {
             let next = code.instructions.get(&at).map_or(0, |n| at + n);
             match o.code {
                 OpCode::Call if v.space == Space::Ram && to != next => body.calls.push(to),
-                OpCode::Branch | OpCode::BranchConditional if v.space == Space::Ram && (!own(to) || to != a && self.keeps_its_way(to)) => {
+                // One that isn't done is passed over: that goes nowhere.
+                OpCode::Branch | OpCode::BranchConditional
+                    if v.space == Space::Ram && (!own(to) || to != a && u64::from(to) != o.addr + 4 && self.keeps_its_way(to)) =>
+                {
                     body.away.push(to);
                     body.maybe.extend((o.code == OpCode::BranchConditional || skips.contains(&o.addr)).then_some(to));
                 }
