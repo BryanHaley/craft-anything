@@ -240,6 +240,23 @@ impl From<&CancelToken> for CheckStop {
     }
 }
 
+impl Worker {
+    /// What compares the rebuilt program's behaviour with the original's, run once on `program`: the
+    /// person's own check, or the original's kept runs. None when there is neither.
+    pub(super) fn stage_check(&self, ws: &Workspace, program: Option<&Path>) -> Result<Option<CheckResult>, ToolError> {
+        let round = crate::rebuild::self_check::SELF_CHECK_ROUND;
+        let mut cx = CheckCx { worker: self, ws, round, until: None, sabotage: false };
+        let own = project_check::ProjectCommandCheck;
+        if own.applies(&cx) {
+            return own.run(&mut cx).map(Some);
+        }
+        let Some(program) = program.filter(|_| !runs::captured(ws).is_empty()) else { return Ok(None) };
+        let mut r = CheckResult::new(matching::ID, round, true, String::new());
+        matching::behaviour_of(&cx, program, &mut r)?;
+        Ok(Some(r))
+    }
+}
+
 impl CheckCx<'_> {
     /// Open the project's original program as the active target, unless one is open already.
     pub fn open_original(&self) -> Result<(), ToolError> {

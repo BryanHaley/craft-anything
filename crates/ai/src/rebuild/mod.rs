@@ -62,7 +62,8 @@ mod small_model_bench;
 mod small_model_setup;
 mod small_model_shuffle;
 pub mod stacks;
-pub mod stand_in;
+pub mod stages;
+mod stand_in;
 mod study;
 mod swarm;
 #[cfg(test)]

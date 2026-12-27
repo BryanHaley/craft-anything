@@ -148,6 +148,16 @@ impl Split {
         Some(out)
     }
 
+    /// What [`Split::places`] and [`Split::copies`] are for a function whose code isn't the
+    /// original's, so that its bytes don't say what is where: the addresses its names carry. `None`
+    /// when the object doesn't have the function. A name without one is the linker's to find.
+    pub fn named(&self, entry: u32, o: &Object) -> Option<(Vec<(String, u32)>, BTreeMap<String, u32>)> {
+        let name = Self::own_name(entry, o)?;
+        let places = o.missing().filter_map(|n| Some((n.to_string(), address_in(n)?))).collect();
+        let copies = o.functions().filter(|n| *n != name).filter_map(|n| Some((n.to_string(), address_in(n)?)));
+        Some((places, copies.filter(|(_, a)| self.program.functions.contains_key(a)).collect()))
+    }
+
     /// The names of functions the object has a copy of beside `entry`'s and that `entry` uses (a
     /// callee put in front, a helper class's destructor), and where the original has each: its own
     /// is the one to call.

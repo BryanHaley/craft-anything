@@ -1,0 +1,329 @@
+//! How instruction matching starts, step by step, and how far a split has come: a whole program
+//! from first drafts, which passes the project's check, then does what the original does function
+//! by function, then reads as a person would write it, and only then is made to match exactly.
+//!
+//! The record (stages.json in the split's folder) is Craft Anything's: it moves on when a step's
+//! own gate holds, not when a model says so.
+
+use super::function_tests;
+use super::hybrid::{RECORD, load_manifest, load_record};
+use super::tidy;
+use super::{first_pass, write};
+use craft_anything_evidence::ToolError;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+pub const STAGES: &str = "stages.json";
+const VERSION: u32 = 1;
+
+/// A step, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    /// 1. Every draft that builds is in the program.
+    #[default]
+    Whole,
+    /// 2. The program passes the project's check.
+    Check,
+    /// 3 and 4. Every function that doesn't match passes its unit tests, and the check still does.
+    Same,
+    /// 5. Real names, and files by what they do.
+    Tidy,
+    /// 6. Each function to an exact match, to the project's goal.
+    Match,
+}
+
+impl Stage {
+    /// The step as a person reads it.
+    pub fn said(self) -> &'static str {
+        match self {
+            Stage::Whole => "Step 1 of 6: the whole program rebuilt from first drafts",
+            Stage::Check => "Step 2 of 6: the rebuilt program passes the check",
+            Stage::Same => "Steps 3 and 4 of 6: each function that doesn't match does what the original does",
+            Stage::Tidy => "Step 5 of 6: real names, and files by what they do",
+            Stage::Match => "Step 6 of 6: each function matches exactly, to the goal",
+        }
+    }
+}
+
+/// How far a split has come.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stages {
+    pub version: u32,
+    pub stage: Stage,
+    /// Functions built from the original's assembly for now, each with why: the check failed with
+    /// their source, or it didn't link.
+    #[serde(default)]
+    pub held: BTreeMap<String, String>,
+    /// How many drafts, in the program's order, the check is known to pass with.
+    #[serde(default)]
+    pub passed_with: usize,
+    /// Functions whose tests couldn't be written, each with why.
+    #[serde(default)]
+    pub untested: BTreeMap<String, String>,
+    /// Sessions each function has had in this step.
+    #[serde(default)]
+    pub sessions: BTreeMap<String, u32>,
+    /// How often each function was found to break the check: past [`BREAKS`] it stays the
+    /// original's assembly until step 6, so the steps come to an end.
+    #[serde(default)]
+    pub broke: BTreeMap<String, u32>,
+    /// Functions that keep their own copies of the shared declarations.
+    #[serde(default)]
+    pub own_copies: BTreeSet<String>,
+    /// Which part of the tidying is done: shared, named, grouped.
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default)]
+    pub named: bool,
+    /// What the check said when it last failed.
+    #[serde(default)]
+    pub check_said: String,
+}
+
+/// Times a function may break the check before it's left for step 6.
+pub const BREAKS: u32 = 3;
+
+impl Stages {
+    /// Build a function that breaks the check from the original's assembly, for `why`. Its tests
+    /// passed, or it had none: they miss what differs, so they are dropped for new ones.
+    pub fn breaks(&mut self, folder: &Path, entry: u64, why: &str) -> Result<(), ToolError> {
+        let k = key(entry);
+        *self.broke.entry(k.clone()).or_default() += 1;
+        self.sessions.remove(&k);
+        self.held.insert(k, why.to_string());
+        function_tests::forget(folder, entry)
+    }
+
+    /// Whether a function broke the check too often to go on with in these steps.
+    pub fn left(&self, entry: u64) -> bool {
+        self.broke.get(&key(entry)).is_some_and(|n| *n >= BREAKS)
+    }
+
+    pub fn next(&mut self, stage: Stage) {
+        self.stage = stage;
+        self.sessions.clear();
+    }
+}
+
+pub fn key(entry: u64) -> String {
+    format!("{entry:#x}")
+}
+
+pub fn read(folder: &Path) -> Option<Stages> {
+    serde_json::from_slice(&std::fs::read(folder.join(STAGES)).ok()?).ok()
+}
+
+pub fn keep(folder: &Path, s: &Stages) -> Result<(), ToolError> {
+    write(&folder.join(STAGES), &serde_json::to_vec_pretty(s).map_err(|e| ToolError::invalid(e.to_string()))?)
+}
+
+/// Where a split is in these steps: as recorded, or at the first when a first pass has just written
+/// its drafts. `worked_on`: its functions had sessions already, so it was begun before there were
+/// steps and goes on matching. So does a program no first pass is written for.
+pub fn of(folder: &Path, worked_on: bool) -> Stages {
+    if let Some(s) = read(folder) {
+        return s;
+    }
+    let stage = if worked_on || drafts(folder).is_empty() { Stage::Match } else { Stage::Whole };
+    Stages { version: VERSION, stage, ..Stages::default() }
+}
+
+/// A function built from source that doesn't match yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub entry: u64,
+    pub symbol: String,
+    pub source: PathBuf,
+    /// Its disassembly, under the split's folder.
+    pub asm_file: String,
+    /// Built from its source now, not from the original's assembly.
+    pub in_place: bool,
+    pub score: Option<(u64, u64)>,
+}
+
+/// The functions written that don't match, in the program's order.
+pub fn drafts(folder: &Path) -> Vec<Draft> {
+    let (Ok(Some(rec)), Ok(m)) = (load_record(folder), load_manifest(folder)) else { return Vec::new() };
+    let scores = super::roadmap::read_scores(folder);
+    let files: BTreeMap<u64, &str> = m.functions.iter().map(|f| (f.entry, f.file.as_str())).collect();
+    let mut out: Vec<Draft> = rec
+        .functions
+        .iter()
+        .filter_map(|f| {
+            let score = scores.get(&key(f.entry));
+            if score.is_some_and(super::roadmap::Score::matches) {
+                return None;
+            }
+            let p = PathBuf::from(&f.source);
+            Some(Draft {
+                entry: f.entry,
+                symbol: f.symbol.clone(),
+                source: if p.is_absolute() { p } else { folder.join(p) },
+                asm_file: (*files.get(&f.entry)?).to_string(),
+                in_place: f.from == "c",
+                score: score.map(|s| (s.matched, s.out_of)),
+            })
+        })
+        .collect();
+    out.sort_by_key(|d| d.entry);
+    out
+}
+
+/// Whether the split's functions still have a file each from the first pass.
+pub fn has_drafts_files(folder: &Path) -> bool {
+    load_record(folder).ok().flatten().is_some_and(|r| r.functions.iter().any(|f| f.from == "c" && first_pass::is_draft(folder, Path::new(&f.source))))
+}
+
+/// Build the functions in `assembly` from the original's assembly and the other written ones from
+/// source, from the next build on.
+pub fn build_from(folder: &Path, assembly: &BTreeSet<u64>) -> Result<(), ToolError> {
+    let Some(mut rec) = load_record(folder)? else { return Ok(()) };
+    for f in &mut rec.functions {
+        f.from = if assembly.contains(&f.entry) { "assembly" } else { "c" }.to_string();
+    }
+    write(&folder.join(RECORD), &serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::invalid(e.to_string()))?)
+}
+
+/// The functions step 3 still has to do: those that don't match and haven't passed their tests,
+/// but for the ones whose tests couldn't be written or whose sessions are had.
+pub fn untested(folder: &Path, s: &Stages, sessions: u32) -> Vec<Draft> {
+    let results = function_tests::results(folder);
+    drafts(folder)
+        .into_iter()
+        .filter(|d| {
+            let k = key(d.entry);
+            !results.get(&k).is_some_and(|r| r.passed) && !s.left(d.entry) && !s.untested.contains_key(&k) && s.sessions.get(&k).copied().unwrap_or(0) < sessions
+        })
+        .collect()
+}
+
+/// The scores that fell from `before` to `after`, or went: functions a step made worse.
+pub fn fell(before: &BTreeMap<String, u64>, after: &BTreeMap<String, u64>) -> Vec<u64> {
+    before
+        .iter()
+        .filter(|(e, m)| after.get(*e).copied().unwrap_or(0) < **m)
+        .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
+        .collect()
+}
+
+/// The drafts whose source makes a check fail. `passes(n)`: whether it passes with the first `n` of
+/// `count` from source, those already found left out; `from` of them are known to pass. The next
+/// one found is given as its place, or None when all `count` pass.
+pub fn next_breaker(from: usize, count: usize, passes: &mut dyn FnMut(usize) -> Result<bool, ToolError>) -> Result<Option<usize>, ToolError> {
+    if from >= count || passes(count)? {
+        return Ok(None);
+    }
+    let (mut good, mut bad) = (from, count);
+    while bad - good > 1 {
+        let mid = good + (bad - good) / 2;
+        if passes(mid)? {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    Ok(Some(bad - 1))
+}
+
+/// A function as the naming step shows it, and the names in it still made from addresses.
+pub struct Unnamed {
+    pub entry: u64,
+    pub symbol: String,
+    pub source: String,
+    pub left: Vec<String>,
+}
+
+/// The functions with names left to give, the most-used first left to the caller.
+pub fn unnamed(folder: &Path) -> Vec<Unnamed> {
+    let Ok(Some(rec)) = load_record(folder) else { return Vec::new() };
+    let cpp = super::hybrid::split_is_cpp(folder);
+    let mut out: Vec<Unnamed> = rec
+        .functions
+        .iter()
+        .filter_map(|f| {
+            let p = PathBuf::from(&f.source);
+            let p = if p.is_absolute() { p } else { folder.join(p) };
+            let language = super::lookup::language_of(&p.to_string_lossy(), cpp)?;
+            let source = std::fs::read_to_string(&p).ok()?;
+            let left = tidy::made_up(&source, language);
+            (!left.is_empty()).then(|| Unnamed { entry: f.entry, symbol: f.symbol.clone(), source, left })
+        })
+        .collect();
+    out.sort_by_key(|u| u.entry);
+    out
+}
+
+/// Each function for the grouping step: its address, name, the names it uses, and the file its
+/// place in the original is in.
+pub fn listed(folder: &Path) -> Vec<(u64, String, Vec<String>, String)> {
+    let (Ok(Some(rec)), Ok(m)) = (load_record(folder), load_manifest(folder)) else { return Vec::new() };
+    let cpp = super::hybrid::split_is_cpp(folder);
+    let symbols: BTreeMap<&str, u64> = rec.functions.iter().map(|f| (f.symbol.as_str(), f.entry)).collect();
+    let files: BTreeMap<u64, &str> = m.functions.iter().map(|f| (f.entry, f.file.as_str())).collect();
+    let places = super::roadmap::split_files(folder);
+    let mut out: Vec<_> = rec
+        .functions
+        .iter()
+        .filter(|f| f.from == "c")
+        .map(|f| {
+            let p = PathBuf::from(&f.source);
+            let p = if p.is_absolute() { p } else { folder.join(p) };
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            let calls: BTreeSet<String> = super::lookup::language_of(&p.to_string_lossy(), cpp)
+                .map(|l| tidy::words_of(&text, l))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| symbols.get(w.as_str()).is_some_and(|e| *e != f.entry))
+                .collect();
+            let place = files.get(&f.entry).and_then(|a| places.get(*a)).cloned().unwrap_or_default();
+            (f.entry, f.symbol.clone(), calls.into_iter().take(12).collect(), place)
+        })
+        .collect();
+    out.sort_by_key(|f| f.0);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_function_that_breaks_the_check_is_found() {
+        let breaks: BTreeSet<usize> = [3, 4, 700].into();
+        let (mut held, mut from, mut runs) = (BTreeSet::new(), 0, 0);
+        while let Some(at) = next_breaker(from, 1000, &mut |n| {
+            runs += 1;
+            Ok((0..n).all(|i| !breaks.contains(&i) || held.contains(&i)))
+        })
+        .unwrap()
+        {
+            assert!(held.insert(at), "found once");
+            from = at;
+        }
+        assert_eq!(held, breaks);
+        assert!(runs < 50, "halving, not trying each: {runs}");
+    }
+
+    /// A function whose tests pass and which breaks the check all the same can't keep the steps going.
+    #[test]
+    fn a_function_that_goes_on_breaking_the_check_is_left() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Stages::default();
+        for n in 1..=BREAKS {
+            s.breaks(d.path(), 0x1000, "the check fails").unwrap();
+            assert_eq!(s.left(0x1000), n == BREAKS);
+        }
+        assert!(s.held.contains_key("0x1000"));
+    }
+
+    #[test]
+    fn a_split_worked_on_before_there_were_steps_goes_on_matching() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(of(d.path(), false).stage, Stage::Match, "no drafts to start from");
+        let s = Stages { version: VERSION, stage: Stage::Same, ..Stages::default() };
+        keep(d.path(), &s).unwrap();
+        assert_eq!(of(d.path(), true), s, "what is recorded stands");
+    }
+}

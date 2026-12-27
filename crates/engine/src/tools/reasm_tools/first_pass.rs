@@ -181,7 +181,7 @@ pub const FIRST_SOURCE: &str = "/* Written by Craft Anything's matching decompil
 /// A first pass's source without what has its function compiled static: whoever goes on from it
 /// writes an ordinary function, and a build has it static by itself. A callee put in front stays
 /// static, or its caller passes it arguments another way.
-fn as_written(text: &str) -> String {
+pub(super) fn as_written(text: &str) -> String {
     const OWN: &str = "__declspec(noinline) ";
     const STATIC: &str = "static ";
     const CALLER: &str = "\nvoid craft_calls_";

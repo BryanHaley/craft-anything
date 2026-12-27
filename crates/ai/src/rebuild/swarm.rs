@@ -54,7 +54,7 @@ impl Drop for Working<'_> {
 /// between the two keeps them.
 const ANSWERED: &str = "swarm.json";
 /// Where the lanes' copies of the splits are, under the project's records.
-const LANES_DIR: &str = "swarm";
+pub(super) const LANES_DIR: &str = "swarm";
 /// The versions of a function a lane's permuter compiles at once.
 const PERMUTER_WORKERS: usize = 3;
 
@@ -284,7 +284,7 @@ fn pending(folder: &Path, entry: u64) -> Result<Option<sm::Next>, ToolError> {
 /// Bring `copy` up to `base`: each file that's missing or differs in length or time is copied
 /// (a copy keeps its time, so an unchanged file is skipped next round). The decompiler's C and
 /// the base's own hybrid build output stay out.
-fn mirror(base: &Path, copy: &Path) -> Result<(), ToolError> {
+pub(super) fn mirror(base: &Path, copy: &Path) -> Result<(), ToolError> {
     std::fs::create_dir_all(copy).map_err(|e| ToolError::io(copy.display(), e))?;
     let entries = std::fs::read_dir(base).map_err(|e| ToolError::io(base.display(), e))?;
     for entry in entries.flatten() {
@@ -309,7 +309,7 @@ fn mirror(base: &Path, copy: &Path) -> Result<(), ToolError> {
 
 /// Every path in hybrid.json under `base` made the same path under `copy`, so a lane's build
 /// compiles its own files.
-fn rebase_record(base: &Path, copy: &Path) -> Result<(), ToolError> {
+pub(super) fn rebase_record(base: &Path, copy: &Path) -> Result<(), ToolError> {
     let path = copy.join("hybrid.json");
     let Ok(bytes) = std::fs::read(&path) else { return Ok(()) };
     let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else { return Ok(()) };
@@ -885,7 +885,7 @@ impl Worker {
 
     /// An engine of the lane's own, with the run's settings and the project open, so its builds
     /// don't wait on the run's session.
-    fn lane_engine(&self, ws: &Workspace) -> Result<Engine, ToolError> {
+    pub(super) fn lane_engine(&self, ws: &Workspace) -> Result<Engine, ToolError> {
         let settings = self.engine.session().settings.clone();
         let mut session = craft_anything_engine::Session::new(settings);
         // Attached as the run's own session is: the project's investigation, and its inbox, by

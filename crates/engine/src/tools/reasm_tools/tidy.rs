@@ -510,6 +510,25 @@ fn words_in<'a>(text: &'a str, language: &Language) -> Vec<(usize, &'a str)> {
     out
 }
 
+/// The words of `text` in `language`, once each.
+pub fn words_of(text: &str, language: &Language) -> BTreeSet<String> {
+    words_in(text, language).into_iter().map(|w| w.1.to_string()).collect()
+}
+
+/// The names in `text` that were made up from an address, an offset or a number: a function's,
+/// data's, a type's, a member's or a variable's.
+pub fn made_up(text: &str, language: &Language) -> Vec<String> {
+    let hex = |s: &str, least: usize| s.len() >= least && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    let from_number = |w: &str| {
+        let after = |p: &str| w.strip_prefix(p);
+        ["sub_", "DAT_", "FUN_"].iter().any(|p| after(p).is_some_and(|r| hex(r, 4)))
+            || ["Class_", "Data_", "C_", "R_"].iter().any(|p| after(p).is_some_and(|r| hex(r.split('_').next().unwrap_or_default(), 8)))
+            || after("field_").is_some_and(|r| hex(r, 1))
+            || (w.len() >= 2 && w.starts_with(|c: char| "acdfiosuS".contains(c)) && w[1..].chars().all(|c| c.is_ascii_digit()))
+    };
+    words_of(text, language).into_iter().filter(|w| from_number(w)).collect()
+}
+
 /// `text` with the words at `at` replaced.
 fn replaced(text: &str, at: &BTreeMap<usize, (usize, &str)>) -> String {
     let (mut out, mut pos) = (String::with_capacity(text.len()), 0);
@@ -837,8 +856,14 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>) -> Result<Groupe
             if from == target {
                 continue;
             }
-            let source = read(&from)?;
             let draft = is_draft(folder, &from);
+            // The compiler saw its callees in front of it, and one file can't have those twice.
+            if draft && !rec.functions[k].copies.is_empty() {
+                done.left.push((entry, "it is compiled with copies of the functions it calls in front of it".into()));
+                continue;
+            }
+            let source = read(&from)?;
+            let source = if draft { super::first_pass::as_written(&source) } else { source };
             let symbol = rec.functions[k].symbol.clone();
             let parts = items(&source);
             let is_own = |i: &Item| i.kind == Kind::Definition && i.key.rsplit("::").next() == Some(symbol.as_str());
@@ -1103,6 +1128,13 @@ mod tests {
         assert_eq!(rec.functions[0].symbol, "Heat");
         assert_eq!(rec.symbols["?Heat@Fire@@QAEXPAVSmoke@@@Z"], 0x1000, "the compiler's name for it too");
         assert_eq!(rec.symbols["Heat"], 0x1000, "its address no longer in its name");
+    }
+
+    #[test]
+    fn names_made_up_from_numbers_are_told_from_real_ones() {
+        let cpp = lookup::language("C++").unwrap();
+        let text = "Data_00000000_585 *o2; void Fire::sub_0045fb90(int a1) { this->field_2f0 = DAT_00502b04; log2(a1, \"i9\"); Class_Room r; i++; }";
+        assert_eq!(made_up(text, cpp), ["DAT_00502b04", "Data_00000000_585", "a1", "field_2f0", "o2", "sub_0045fb90"]);
     }
 
     #[test]

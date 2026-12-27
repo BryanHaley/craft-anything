@@ -191,20 +191,29 @@ pub fn first_pass(
             error: if f.score.is_none() { f.error.clone() } else { String::new() },
         });
     }
-    // The exact ones' names, and where everything they name is.
-    let exact: Vec<usize> = functions.iter().enumerate().filter(|(_, f)| f.kind == Kind::Exact).map(|(k, _)| k).collect();
-    let units: Vec<Unit> = exact.iter().map(|k| Unit { text: found[*k].text.clone(), cpp: true }).collect();
+    // The name of each that can be built into the program, and where everything it names is.
+    let built: Vec<usize> = functions.iter().enumerate().filter(|(_, f)| matches!(f.kind, Kind::Exact | Kind::Near)).map(|(k, _)| k).collect();
+    let units: Vec<Unit> = built.iter().map(|k| Unit { text: found[*k].text.clone(), cpp: true }).collect();
     let named = s.compiler.compile_each(&units, &|k, r| {
-        let e = found[exact[k]].entry;
+        let e = found[built[k]].entry;
         let o = r.ok()?;
         let name = o.functions().find(|n| score::address_in(n) == Some(e)).or_else(|| o.functions().next())?;
-        Some((spelled(name).to_string(), s.places(e, &o)?, s.copies(e, &o)))
+        let (places, copies) = if functions[built[k]].kind == Kind::Exact { (s.places(e, &o)?, s.copies(e, &o)) } else { s.named(e, &o)? };
+        Some((spelled(name).to_string(), places, copies))
     });
     let mut symbols = BTreeMap::new();
-    for (k, n) in exact.into_iter().zip(named) {
+    for (k, n) in built.into_iter().zip(named) {
         if let Some((name, places, copies)) = n {
             functions[k].symbol = name;
-            symbols.extend(places.into_iter().filter(|p| !copies.contains_key(&p.0)));
+            // What an exact one's bytes say stands.
+            let exact = functions[k].kind == Kind::Exact;
+            for (name, at) in places.into_iter().filter(|p| !copies.contains_key(&p.0)) {
+                if exact {
+                    symbols.insert(name, at);
+                } else {
+                    symbols.entry(name).or_insert(at);
+                }
+            }
             functions[k].copies = copies;
         }
     }

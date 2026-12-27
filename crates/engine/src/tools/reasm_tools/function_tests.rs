@@ -441,7 +441,21 @@ impl Bench {
         let len = self.manifest.functions.iter().find(|f| f.entry == entry).map_or(1, |f| f.end.saturating_sub(f.entry).max(1));
         let from = self.original.places.get(&entry).map_or(0, |a| u64::from(*a));
         let covered = ran.range(from..from + len).count() as u64;
+        // Where in the original the first stretches that didn't run are.
+        let mut missed: Vec<String> = Vec::new();
+        let mut at = 0;
+        while at < len && missed.len() < 12 {
+            let start = at;
+            while at < len && !ran.contains(&(from + at)) {
+                at += 1;
+            }
+            if at > start {
+                missed.push(format!("{:#x}-{:#x}", entry + start, entry + at));
+            }
+            at += 1;
+        }
         let covers_percent = u32::try_from((100 * covered / len).min(100)).unwrap_or(100);
+        said.push(json!({"not_run": missed}));
         Ok((said, TestResult { passed: passed && !tests.cases.is_empty(), cases: tests.cases.len(), covers_percent }))
     }
 }
@@ -458,6 +472,16 @@ pub fn tests_of(folder: &Path, entry: u64) -> Option<Tests> {
 /// What every function's tests last came to, by address (0x…).
 pub fn results(folder: &Path) -> BTreeMap<String, TestResult> {
     std::fs::read(folder.join(FOLDER).join(RESULTS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Drop a function's tests and what they came to.
+pub fn forget(folder: &Path, entry: u64) -> Result<(), ToolError> {
+    let _ = std::fs::remove_file(file_of(folder, entry));
+    let mut all = results(folder);
+    if all.remove(&format!("{entry:#x}")).is_some() {
+        save(folder, &folder.join(FOLDER).join(RESULTS), &all)?;
+    }
+    Ok(())
 }
 
 fn save(folder: &Path, name: &Path, v: &impl Serialize) -> Result<(), ToolError> {
@@ -508,7 +532,8 @@ fn native_match_test(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         let returns = p.returns.ok_or_else(|| ToolError::invalid("Say what the function returns (returns), so the comparison knows what counts."))?;
         Tests { entry: format!("{entry:#x}"), returns, cases: p.cases }
     };
-    let (said, result) = bench.check(entry, &tests)?;
+    let (mut said, result) = bench.check(entry, &tests)?;
+    let not_run = said.pop().map(|v| v["not_run"].clone()).unwrap_or_default();
     save(&folder, &file_of(&folder, entry), &tests)?;
     all.insert(format!("{entry:#x}"), result.clone());
     save(&folder, &folder.join(FOLDER).join(RESULTS), &all)?;
@@ -521,6 +546,7 @@ fn native_match_test(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         },
         "passed": result.passed,
         "covers_percent": result.covers_percent,
+        "not_run": not_run,
         "cases": said,
         "answer_instead_of_running": bench.stubbed.len(),
     })))

@@ -1532,7 +1532,7 @@ pub(super) fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// Where a first pass's objects are kept between builds, and what [`Kept`] was made of.
 const FIRST_OBJECTS: &str = "build-first-pass";
 /// Raised when what's done to an object after compiling changes.
-const KEPT_VERSION: u32 = 3;
+const KEPT_VERSION: u32 = 4;
 
 /// Whether a function's source is as the first pass wrote it ([`super::first_pass`]).
 fn first_pass(folder: &Path, f: &Function) -> bool {
@@ -1543,19 +1543,82 @@ fn first_pass(folder: &Path, f: &Function) -> bool {
 /// builder's hybrid has over a thousand of them, and compiling each takes most of a second.
 struct Kept(String);
 
-/// `None` for any other source: what a builder writes can include files that change.
-fn kept_object(folder: &Path, m: &Manifest, rec: &Record, f: &Function, symbol: &str) -> Option<Kept> {
-    if !first_pass(folder, f) {
-        return None;
+/// What the split's shared headers declare, by the names each declares.
+struct Declared {
+    items: Vec<String>,
+    named: BTreeMap<String, Vec<usize>>,
+    /// Those that count whatever a function uses: directives, and enumerations, whose names are
+    /// inside them.
+    always: String,
+}
+
+fn words_of(text: &str) -> BTreeSet<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect()
+}
+
+impl Declared {
+    fn open(folder: &Path) -> Declared {
+        use super::small_model::{Kind, items};
+        let shared = super::shared::text(folder);
+        let mut out = Declared { items: Vec::new(), named: BTreeMap::new(), always: std::fs::read_to_string(folder.join("include/context.h")).unwrap_or_default() };
+        for i in items(&shared) {
+            let text = &shared[i.start..i.end];
+            if i.kind == Kind::Directive || words_of(text).contains("enum") {
+                out.always.push_str(text);
+                continue;
+            }
+            let name = i.key.rsplit([' ', ':']).next().unwrap_or(&i.key).to_string();
+            out.named.entry(name).or_default().push(out.items.len());
+            out.items.push(text.to_string());
+        }
+        out
     }
-    let text = std::fs::read_to_string(&f.source).ok().filter(|t| !t.contains("#include"))?;
+
+    /// Every declaration `text` uses, and what those use.
+    fn used_by(&self, text: &str) -> String {
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        let mut todo: Vec<&str> = words_of(text).into_iter().collect();
+        while let Some(w) = todo.pop() {
+            for k in self.named.get(w).into_iter().flatten() {
+                if seen.insert(*k) {
+                    todo.extend(words_of(&self.items[*k]));
+                }
+            }
+        }
+        seen.into_iter().map(|k| self.items[k].as_str()).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Where the object of `f` is kept, by everything it is made of. `None` for a source that includes
+/// a file of the person's or a builder's own, which can change unseen.
+fn kept_object(folder: &Path, m: &Manifest, rec: &Record, statics: &BTreeMap<u64, String>, declared: &Declared, f: &Function, symbol: &str) -> Option<Kept> {
+    let text = std::fs::read_to_string(&f.source).ok()?;
+    let mut shares = false;
+    for l in text.lines().filter_map(|l| l.trim().strip_prefix('#')).filter(|l| l.trim_start().starts_with("include")) {
+        if l.contains('<') {
+            continue;
+        }
+        if !l.contains("../include/matched.h\"") && !l.contains("../include/context.h\"") {
+            return None;
+        }
+        shares = true;
+    }
+    // As it's compiled: another function's code in its file is no part of one compiled alone.
+    let bare = symbol.trim_start_matches(['_', '@']).split('@').next().unwrap_or(symbol);
+    let given: Vec<&str> = statics.iter().filter(|(e, _)| **e != f.entry).map(|(_, n)| n.as_str()).collect();
+    let text = if first_pass(folder, f) {
+        text
+    } else {
+        super::small_model::as_compiled(&text, &[f.symbol.as_str(), symbol, bare], f.alone, statics.contains_key(&f.entry), &given).unwrap_or(text)
+    };
+    let uses = if shares { format!("{}{}", declared.always, declared.used_by(&text)) } else { String::new() };
     // Other functions of the hybrid it defines too are kept weak, so which they are matters.
-    let words: BTreeSet<&str> = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+    let words = words_of(&text);
     let others: BTreeSet<&str> =
         rec.functions.iter().filter(|g| g.entry != f.entry && g.from == "c" && words.contains(g.symbol.as_str())).map(|g| g.symbol.as_str()).collect();
     // A copy of the split (a small model's tries are built in one) has the same objects.
     let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).map(|s| super::small_model::in_copy(s, folder, Path::new("split"))).collect();
-    let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, f.copies, text]);
+    let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, f.copies, text, uses]);
     Some(Kept(format!("{FIRST_OBJECTS}/{:x}_{}", f.entry, craft_anything_evidence::sha256_hex(made_of.to_string().as_bytes()))))
 }
 
@@ -1601,6 +1664,7 @@ fn compile_all(
     let statics = static_ones(folder, rec);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, usize::from).min(from_c.len());
+    let declared = Declared::open(folder);
     let work = || {
         let mut done = Vec::new();
         while let Some((k, f)) = {
@@ -1608,7 +1672,7 @@ fn compile_all(
             from_c.get(k).map(|f| (k, f))
         } {
             let symbol = symbol_of(f);
-            let kept = kept_object(folder, m, rec, f, &symbol);
+            let kept = kept_object(folder, m, rec, &statics, &declared, f, &symbol);
             let c = match kept.as_ref().and_then(|k| k.take(folder, f)) {
                 Some(c) => Ok(c),
                 None => compile(folder, m, (rec, &statics), f, &symbol, deadline, cancel),
@@ -2295,6 +2359,25 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         }
     }
     files.retain(|_, e| from_c.iter().any(|f| f.entry == *e));
+    // One set aside is assembly again, and may use labels inside one from source: a first draft
+    // then goes the same way (FDNY's sub_409570 jumps into sub_40974a), until none does.
+    while !aside.is_empty() {
+        let used = used_labels(folder, &files)?;
+        let ends = |f: &Function| f.end.unwrap_or(u64::MAX);
+        let inside = |f: &Function| used.get(&f.entry).is_some_and(|l| l.iter().any(|l| address(l.trim_start_matches("L_")).is_none_or(|a| a < ends(f))));
+        let gone: Vec<usize> = (0..from_c.len()).filter(|k| first_pass(folder, from_c[*k]) && inside(from_c[*k])).collect();
+        if gone.is_empty() {
+            break;
+        }
+        for k in gone.into_iter().rev() {
+            let f = from_c.remove(k);
+            objects.remove(k);
+            symbols.remove(k);
+            files.retain(|_, e| *e != f.entry);
+            aside.push(f);
+            set_aside.push(json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "source": f.source, "why": "a function built from assembly jumps into it"}));
+        }
+    }
     rests.retain(|f, _| files.contains_key(f));
     // Assemble the rest, link once.
     let dropped: BTreeSet<&str> = files.keys().map(String::as_str).collect();

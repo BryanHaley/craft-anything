@@ -69,6 +69,7 @@ pub mod roadmap;
 pub mod shared;
 pub mod shuffle;
 pub mod small_model;
+pub mod stages;
 pub mod tidy;
 pub mod whole;
 pub use first_pass::{FIRST_PASS_TOOL, FIRST_SOURCE, FOLDER as FIRST_PASS_FOLDER, first_pass_done, first_source, is_draft};

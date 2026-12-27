@@ -2580,7 +2580,7 @@ impl Saved {
 }
 
 /// What of a split a hybrid build needs that an answer changes, and what it never does.
-const CHANGING: &[&str] = &["src", "include", "hybrid.json", "reasm.json", "scores.json", "names.json"];
+const CHANGING: &[&str] = &["src", "include", "hybrid.json", "reasm.json", "scores.json", "names.json", "first_pass", "tests"];
 const NOT_COPIED: &[&str] = &["build", "build-skeleton", "build-hybrid", "decompiled", "context"];
 
 /// Copy the split at `from` to `to` so that a hybrid build there touches nothing of `from`: its

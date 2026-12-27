@@ -653,6 +653,19 @@ pub(super) fn split_file_of(folder: &Path, asm: &str) -> Option<String> {
         .and_then(|p| p.file_name().map(|n| format!("src/{}", n.to_string_lossy())))
 }
 
+/// The file under src/ that has each function's line for its assembly, by the assembly's file.
+pub(super) fn split_files(folder: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let open = format!("{}(\"", super::hybrid::SPLIT_ASM_MACRO);
+    for p in std::fs::read_dir(folder.join("src")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()) {
+        let name = format!("src/{}", p.file_name().unwrap_or_default().to_string_lossy());
+        for asm in std::fs::read_to_string(&p).unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix(&open)?.split('"').next().map(str::to_string)) {
+            out.insert(asm, name.clone());
+        }
+    }
+    out
+}
+
 fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: NextParams = parse_params(params)?;
     let folder = PathBuf::from(&p.folder);

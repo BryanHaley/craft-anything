@@ -1128,6 +1128,30 @@ past their target after conversion to ELF, a C object's common storage (MSVC's p
 made local at address 8, the flags step telling IDO `-mips3`, which it refuses for 32-bit code, and
 IDO objects, which name no ABI in their header, read by lld as 64-bit (now marked o32).
 
+### Instruction matching: how a project starts
+
+A matching project first becomes a whole program that works and can be read, and only then is each
+function made to match. The steps, with what ends each (`reasm_tools/stages.rs` has the record,
+`stages.json` in the split's folder; `rebuild/stages.rs` runs them in small model and swarm mode,
+and a builder in one conversation is told the same steps with the same tools):
+
+| Step | What happens | It ends when |
+|---|---|---|
+| 1. Whole | The matching decompiler writes every function, and all that compile go in the build, matching or not | The program builds; what doesn't is the original's assembly for now |
+| 2. Check | The project's check runs on it. When it fails, the function at fault is found by halving and the lead corrects its source | The check passes |
+| 3, 4. The same | The models write unit tests (`native_match_test`: inputs only, run on the original and the rebuild in the emulator) for each function that doesn't match, and correct its source until it passes | Every such function passes, and the check still does |
+| 5. Readable | One of each shared declaration (`native_match_share`), real names everywhere (`native_match_rename`), files and headers by what they do (`native_match_group`) | No function's score fell |
+| 6. Match | Each function to an exact match, as before | The project's goal |
+
+Each round of a step is committed in the project's history. A function that can't be made to pass in
+steps 2 to 4 stays the original's assembly until step 6, and the run says so with why. A project with
+no check and no kept runs of the original has only the unit tests to hold it, and is told that. A
+project whose functions had sessions before there were steps goes on matching.
+
+What isn't there yet: step 1 writes for 32-bit x86 programs made by Visual C++ only, so others start
+at step 6 as before; unit tests run 32-bit x86 code; sharing and grouping move C and C++ source.
+Renaming works in every language the harness knows.
+
 ### Instruction matching: the brief and the check
 
 A matching build (Settings' Instruction matching, or `--matching`, with Deep and High accuracy)

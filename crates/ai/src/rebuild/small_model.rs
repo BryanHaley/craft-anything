@@ -71,10 +71,10 @@ pub(super) fn small_model_note(ws: &Workspace) -> Option<String> {
 /// The longest answer asked for, thinking included, as an OpenAI-compatible server's default; a
 /// backend's own limit (`reply_tokens` in Settings → AI) is below it where it counts. Qwen4 has
 /// thought a whole answer away and written nothing, so a cut-off answer is asked again ([`CUT_OFFS`]).
-const MAX_TOKENS: u32 = crate::openai::DEFAULT_REPLY_CAP;
+pub(super) const MAX_TOKENS: u32 = crate::openai::DEFAULT_REPLY_CAP;
 /// A self-hosted model's: Qwen4's long thinks end at the limit with nothing written, and at the
 /// speed it answers here this much is 24 minutes already.
-const LOCAL_TOKENS: u32 = 12_000;
+pub(super) const LOCAL_TOKENS: u32 = 12_000;
 /// And one told not to think: of 435 of FDNY's answers all but a few were a sixth of this, and one
 /// that ran on for 16 minutes had no function in it.
 const STRAIGHT_TOKENS: u32 = 6_000;
@@ -793,7 +793,7 @@ pub(super) fn share(matched: u64, out_of: u64) -> f64 {
 /// One request, tried again after a wait when it fails for any reason but a stop. `None` when a
 /// match was found meanwhile: the request is given up, as its answer isn't needed. With the
 /// answer comes what the model thought before it, where its server sends that.
-fn ask(
+pub(super) fn ask(
     model: &mut dyn ChatModel,
     req: &TurnRequest<'_>,
     stop: &Stop,
@@ -952,7 +952,7 @@ fn answer_in_thinking(thinking: &str) -> Option<String> {
 /// The source in an answer: its code block, marked as a language the lookup has or not marked;
 /// the longest when there are more. An answer that is C from its first line to its last brace
 /// needs no block round it: FDNY's Qwen4 left it out now and then.
-fn code_block(text: &str) -> Option<String> {
+pub(super) fn code_block(text: &str) -> Option<String> {
     if !text.contains("```") {
         let t = text.trim();
         let first = t.lines().next().unwrap_or_default().trim_end();
@@ -1371,7 +1371,7 @@ const UNLINKED: usize = 8;
 
 /// The functions a hybrid build that didn't link failed for: those using names nothing defines,
 /// of the ones never `scored`, so never in a build that did.
-fn unlinked(built: &Value, scored: &BTreeMap<String, u64>) -> Vec<String> {
+pub(super) fn unlinked(built: &Value, scored: &BTreeMap<String, u64>) -> Vec<String> {
     let undefined = built["undefined"].as_array().is_some_and(|u| !u.is_empty());
     let Some(why) = built["why"].as_str().filter(|_| built["built"] == false && undefined) else { return Vec::new() };
     // Each function's object is named by its address: `build-hybrid/c_100260e0.reached.o:(.text+0x1c)`.
@@ -2288,6 +2288,10 @@ impl Worker {
             for line in craft_anything_engine::tools::reasm_tools::roadmap::run_on_lines(&split.folder) {
                 self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode leaves a function of {} out: {line}.", split.module) }));
             }
+        }
+        // The whole program comes first: built, checked, tested and readable. Then each function's match.
+        if let Some(round) = self.stage_round(ws, small, &splits)? {
+            return Ok(round);
         }
         if !small.workers.is_empty() {
             return self.swarm_round(ws, small, &splits);
