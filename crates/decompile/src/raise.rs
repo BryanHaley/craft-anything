@@ -1956,7 +1956,7 @@ impl<'a> Raise<'a> {
             Kind::Gave(_) => (n.block, self.s.nodes[n.ins[0] as usize].at),
             _ => (n.block, n.at),
         };
-        let mut life = Life { def, last: HashMap::new(), into: HashSet::new() };
+        let mut life = Life { def, last: HashMap::new(), into: HashSet::new(), handed: false };
         let mut todo = Vec::new();
         for (b, at) in self.points.get(&id).cloned().unwrap_or_default() {
             let l = life.last.entry(b).or_insert(0);
@@ -1976,11 +1976,12 @@ impl<'a> Raise<'a> {
                 }
             }
         }
+        life.handed = matches!(n.kind, Kind::Entry(_)) && life.last.is_empty();
         life
     }
 
     fn cross(&self, a: &Life, b: &Life) -> bool {
-        a.holds(b.def) || b.holds(a.def) || a.def == b.def
+        !a.handed && !b.handed && (a.holds(b.def) || b.holds(a.def) || a.def == b.def)
     }
 
     // ---- writing expressions ----
@@ -2150,7 +2151,7 @@ impl<'a> Raise<'a> {
                 let (name, gives) = match t {
                     Text::Fill => ("memset", Ty::Void),
                     Text::Copy => ("memcpy", Ty::Void),
-                    Text::Length => ("strlen", INT),
+                    Text::Length => ("strlen", if n.size == 8 { Ty::Int(8, false) } else { INT }),
                     Text::Compare => ("memcmp", INT),
                     Text::Order => ("strcmp", INT),
                 };
@@ -2232,6 +2233,12 @@ impl<'a> Raise<'a> {
 
     /// A floating-point number that's worked on as the whole number its bits are.
     fn bits(&self, e: Expr) -> Expr {
+        let whole = Ty::Int(8, true);
+        match &e {
+            Expr::Var(v) if self.p.wide && e.ty(&self.vars) == Ty::Float(8) => return Expr::At(whole, Box::new(Expr::Local(*v, 0))),
+            Expr::At(Ty::Float(8), p) if self.p.wide => return Expr::At(whole, p.clone()),
+            _ => {}
+        }
         if e.ty(&self.vars) != Ty::Float(4) {
             return e;
         }
@@ -2412,7 +2419,22 @@ impl<'a> Raise<'a> {
                     let x = if s == IntSign::Unsigned { self.unsigned(x) } else { self.signed(x) };
                     if n.size <= 4 { x } else { Expr::cast(Ty::Int(n.size, s == IntSign::Signed), x) }
                 }
-                IntOp::Carry(_) => Expr::bin(Bin::Lt, self.unsigned(Expr::bin(Bin::Add, a(), b())), self.unsigned(a())),
+                IntOp::Carry(_) => {
+                    let mut sum = Expr::bin(Bin::Add, a(), b());
+                    let size = self.node(n.ins[0]).size;
+                    if self.p.wide && size < 4 {
+                        sum = Expr::cast(Ty::Int(size, false), sum);
+                    }
+                    Expr::bin(Bin::Lt, self.unsigned(sum), self.unsigned(a()))
+                }
+                // Left by itself, whether a difference is too much is that its sign is the wrong one.
+                IntOp::Borrow if self.p.wide => {
+                    // Without a sign, as a compiler takes a difference with one never to go over.
+                    let size = self.node(n.ins[0]).size;
+                    let gap = Expr::bin(Bin::Sub, self.unsigned(a()), self.unsigned(b()));
+                    let less = Expr::bin(Bin::Lt, Expr::cast(Ty::Int(size, true), gap), Expr::num(0));
+                    Expr::bin(Bin::Ne, two(Bin::Lt), less)
+                }
                 // Less, but for the sign of what's left: too much was taken.
                 IntOp::Borrow => {
                     let left = self.signed(Expr::bin(Bin::Sub, a(), b()));
@@ -2803,6 +2825,8 @@ impl<'a> Raise<'a> {
         let mut args: Vec<Expr> = ins
             .map(|i| match self.value(self.passed_small(i).unwrap_or(i)) {
                 e if widened(i) && small(&e) => Expr::Cast(INT, Box::new(e)),
+                // A number put in a register's low bytes only is one of that size.
+                e @ Expr::Num(..) if self.p.wide && self.node(i).size < 4 => Expr::Cast(Ty::Int(self.node(i).size, true), Box::new(e)),
                 e => e,
             })
             .collect();
@@ -3196,17 +3220,22 @@ impl<'a> Raise<'a> {
 
     /// The function's first block, when it's gone back to, takes values from no block before it: a
     /// variable that isn't the argument's own is set to it first.
-    fn at_first(&self) -> Vec<Stmt> {
+    fn at_first(&mut self) -> Vec<Stmt> {
         let start = &self.s.blocks[0];
-        let sets = start.phis.iter().filter(|p| self.live[**p as usize]).filter_map(|phi| {
-            let node = &self.s.nodes[*phi as usize];
-            let v = self.named[*phi as usize]?;
-            let i = *node.ins.first().filter(|_| node.ins.len() > start.preds.len())?;
-            let own = self.named[i as usize] == Some(v) || matches!(self.s.node(i).kind, Kind::Undef);
-            let e = if own { return None } else { self.value(i) };
-            (e != Expr::Var(v)).then_some((v, e))
-        });
-        one_at_a_time(sets.collect(), None).into_iter().map(|(v, e)| Stmt::Set(v, e)).collect()
+        let sets: Vec<_> = start
+            .phis
+            .iter()
+            .filter(|p| self.live[**p as usize])
+            .filter_map(|phi| {
+                let node = &self.s.nodes[*phi as usize];
+                let v = self.named[*phi as usize]?;
+                let i = *node.ins.first().filter(|_| node.ins.len() > start.preds.len())?;
+                let own = self.named[i as usize] == Some(v) || matches!(self.s.node(i).kind, Kind::Undef);
+                let e = if own { return None } else { self.value(i) };
+                (e != Expr::Var(v)).then_some((v, e))
+            })
+            .collect();
+        one_at_a_time(sets, self.s.code.is_empty().then_some(&mut self.vars)).into_iter().map(|(v, e)| Stmt::Set(v, e)).collect()
     }
 
     /// A byte that was made a word before it was asked whether it's nothing: `!x` does that, and
@@ -3339,7 +3368,9 @@ impl<'a> Raise<'a> {
         }
         for a in &proto.params {
             let home = self.homes.iter().find(|h| h.1 == a.slot).map(|h| h.2);
-            let object = home.or_else(|| self.objects.iter().find(|o| o.0 == a.slot).map(|o| o.2));
+            // With the register read by itself and never put there, what's in its place is a variable.
+            let other = self.p.wide && self.params.contains_key(&a.slot);
+            let object = home.or_else(|| self.objects.iter().find(|o| o.0 == a.slot && !other).map(|o| o.2));
             let ty = match home {
                 Some(v) => self.vars[v].ty,
                 None if a.fraction => Ty::Float(a.size),
@@ -3423,6 +3454,8 @@ struct Life {
     /// The last place it matters in each block.
     last: HashMap<u32, u32>,
     into: HashSet<u32>,
+    /// An argument that only a loop the function starts with takes over: it's gone once that has it.
+    handed: bool,
 }
 
 impl Life {
@@ -3437,15 +3470,14 @@ impl Life {
 }
 
 /// Put sets that happen together into an order in which none spoils another.
-///
 /// With `vars`, one value of several that go round is kept in a variable of its own.
 fn one_at_a_time(mut sets: Vec<(Var, Expr)>, mut vars: Option<&mut Vec<Slot>>) -> Vec<(Var, Expr)> {
+    let mut out = Vec::new();
     let uses = |v: Var, e: &Expr| {
         let mut found = false;
         e.each(&mut |x| found |= *x == Expr::Var(v));
         found
     };
-    let mut out = Vec::new();
     while !sets.is_empty() {
         let free = (0..sets.len()).find(|k| sets.iter().enumerate().all(|(j, (_, e))| j == *k || !uses(sets[*k].0, e)));
         if let (None, Some(vars)) = (free, vars.as_deref_mut()) {

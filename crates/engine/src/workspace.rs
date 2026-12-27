@@ -731,6 +731,9 @@ pub struct SwarmMode {
     /// How hard the workers' model thinks; unset, the backend's own setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// More workers beside those, one for each AI backend named here (its name in Settings → AI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
     /// The permuter's passes over a function's best C when its first session doesn't match: each
     /// a mechanical rewrite, built and kept when it matches more. Unset,
     /// [`DEFAULT_PERMUTER_PASSES`]; 0, none.
@@ -747,7 +750,7 @@ pub struct SwarmMode {
 impl SwarmMode {
     /// A swarm of `workers` with every other choice its default.
     pub fn of(workers: u32) -> SwarmMode {
-        SwarmMode { workers, model: None, effort: None, permuter_passes: None, second_model: None, second_effort: None }
+        SwarmMode { workers, model: None, effort: None, also: Vec::new(), permuter_passes: None, second_model: None, second_effort: None }
     }
 
     /// The permuter's passes as set, or the default.
@@ -758,6 +761,8 @@ impl SwarmMode {
 
 /// The most workers a swarm may have beside its lead.
 pub const MAX_SWARM_WORKERS: u32 = 8;
+/// The most workers on other backends beside those.
+pub const MAX_SWARM_ALSO: usize = 4;
 /// The permuter's passes per function unless the person sets another number: a few minutes for
 /// FDNY Firefighter's exe, where a version compiled by itself takes under a second.
 pub const DEFAULT_PERMUTER_PASSES: u32 = 1000;

@@ -21,8 +21,34 @@ use craft_anything_engine::tools::reasm_tools::shuffle;
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
+
+/// The lanes at work, each with how many functions it had done before the one it is on.
+#[derive(Default)]
+struct AtWork(Mutex<BTreeMap<usize, usize>>);
+
+impl AtWork {
+    fn on(&self, lane: usize, done: usize) -> Working<'_> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(lane, done);
+        Working(self, lane)
+    }
+
+    /// Whether a lane that has done fewer than `done` is still at work: one that has would wait
+    /// for it. A slow one isn't kept so by those that wait for it, which have done more.
+    fn slower_than(&self, done: usize) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).values().any(|d| *d < done)
+    }
+}
+
+/// A lane at work until this goes.
+struct Working<'a>(&'a AtWork, usize);
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.1);
+    }
+}
 
 /// The answers the lanes finished that the lead hasn't merged yet, in each split's folder: a pause
 /// between the two keeps them.
@@ -196,6 +222,12 @@ struct Lane<'a> {
     splits: &'a [Split],
     jobs: &'a [Job],
     queue: &'a AtomicUsize,
+    /// The jobs that are the round's own; those after them are only for a lane that would wait for
+    /// a slower one.
+    own_jobs: usize,
+    at_work: &'a AtWork,
+    /// Another lane's model failed, so there may be no one to finish the queue.
+    fewer: &'a AtomicBool,
     attempts: u32,
     records: &'a Path,
     answered: &'a Mutex<()>,
@@ -233,6 +265,15 @@ fn record(folder: &Path, next: &sm::Next, attempts: u32, outcome: &str, best: Op
     all.insert(key, tried);
     let bytes = serde_json::to_vec_pretty(&all).map_err(|e| ToolError::internal(e.to_string()))?;
     craft_anything_platform::fs::write_atomic(&folder.join(smm::RECORD), &bytes)
+}
+
+/// The function's `names` with the one it has in `code` too, when that is another: written as a
+/// constructor it goes by its class's, and the permuter found no such function to rewrite in
+/// FDNY's sub_465b90 and made none of its 1000 rewrites.
+fn names_in(code: &str, names: &[String]) -> Vec<String> {
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let own = sm::parse_answer(code, &wanted).ok().map(|a| a.symbol).filter(|s| !names.contains(s));
+    names.iter().cloned().chain(own).collect()
 }
 
 /// The function at `entry` as the split has it now, while it still has turns to come.
@@ -344,6 +385,15 @@ impl Snapshot {
 /// One lane: it takes the next function from the round's queue until none is left, answers it
 /// in a session of its own in its copy of the split, and keeps its best answer in the base split's
 /// swarm.json for the lead's merge.
+/// Keep a function's best so far as one whose cycle isn't over: merged when the run is next started,
+/// and carried on from there. Its lane's own answer takes its place at the end.
+fn keep_so_far(folder: &Path, job: &Job, lane: usize, best: (u64, u64), code: &str) -> Result<(), ToolError> {
+    let mut all = read_answered(folder);
+    let so_far = Answered { names: job.names.to_vec(), lane, answers: 1, code: Some(code.to_string()), best: Some(best), ..Answered::default() };
+    all.insert(format!("{:#x}", job.next.entry), so_far);
+    write_answered(folder, &all)
+}
+
 fn run_lane(cx: Lane<'_>) -> LaneOut {
     let Lane {
         lane,
@@ -357,6 +407,9 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         splits,
         jobs,
         queue,
+        own_jobs,
+        at_work,
+        fewer,
         attempts,
         records,
         answered,
@@ -373,12 +426,22 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
     let stop = Stop::for_tool(cancel.clone());
     let tools = compiler_tools(engine);
     let looks_first = if tools.is_empty() { String::new() } else { smm::look_first(attempts) };
-    loop {
+    for taken in 0.. {
         // A pause asked from outside lands between functions.
         if quiet.load(Ordering::SeqCst) || cancel.is_cancelled() {
             break;
         }
-        let Some(job) = jobs.get(queue.fetch_add(1, Ordering::SeqCst)) else { break };
+        // The queue was made for every lane: fewer do a round's share each, and the rest is the
+        // next round's.
+        if fewer.load(Ordering::SeqCst) && taken >= smm::FUNCTIONS_PER_ROUND {
+            break;
+        }
+        let at = queue.fetch_add(1, Ordering::SeqCst);
+        if at >= own_jobs && !at_work.slower_than(taken) {
+            break;
+        }
+        let _working = at_work.on(lane, taken);
+        let Some(job) = jobs.get(at) else { break };
         let split = &splits[job.split];
         let folder = &folders[job.split];
         let Some(base_source) = job.next.source.clone() else { continue };
@@ -388,6 +451,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         say(format!("Swarm mode: {} takes {} in {}.", who(lane), label(&next), split.module));
         let at_start = sm::Saved::take(folder, &source);
         let scores_at_start = std::fs::read(folder.join(SCORES)).ok();
+        let files = smm::keep_files(records, folder, &source);
         let best: RefCell<Option<((u64, u64), String)>> = RefCell::new(None);
         // The kind of difference the best has left.
         let left: RefCell<Option<String>> = RefCell::new(None);
@@ -415,6 +479,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 && best.borrow().as_ref().is_none_or(|((m, o), _)| smm::share(*matched, *out_of) > smm::share(*m, *o))
             {
                 *best.borrow_mut() = Some(((*matched, *out_of), code.to_string()));
+                // Kept at once, as a pause would: a restart of the computer took with it what five of
+                // FDNY's lanes had come to in an hour and a half.
+                let nearer = job.next.score.filter(|_| job.next.in_c).is_none_or(|(m, o)| smm::share(*matched, *out_of) > smm::share(m, o));
+                if nearer && job.again.is_none() {
+                    let _held = answered.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Err(e) = keep_so_far(&split.folder, job, lane, (*matched, *out_of), code) {
+                        log::warn!("a lane's best so far wasn't kept: {}", e.message);
+                    }
+                }
                 *left.borrow_mut() = difference.as_ref().and_then(smm::kind_left);
             }
             built
@@ -434,33 +507,53 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let header = || std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
         // A session of the cycle: `which` names it in the log, `text` is its first message, and
         // one that starts over is told `brief` again, then `more`.
+        // The answers a session had before a pause cut it short: it goes on from there.
+        let had = smm::answers_had(records, &split.module, next.entry, "second session").min(attempts);
+        // One that had them all, or is done again, has another whole.
+        let had_first =
+            Some(smm::answers_had(records, &split.module, next.entry, "first session")).filter(|n| *n < attempts && job.again.is_none()).unwrap_or(0);
         let sitting = |which: &str, model: &mut ModelSlot, level: Option<Effort>, text: &str, brief: &sm::Brief, more: &str| -> Result<smm::Ended, ToolError> {
+            let had = if which.is_empty() { had_first } else { had };
+            let all = attempts;
+            let attempts = attempts - had;
             // The decompiler's source is the first session's alone: it would come to the same again.
             let decompiled = job.decompiled.as_deref().filter(|_| which.is_empty());
             let effort = model.effort.unwrap_or_default();
             let stall = model.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let name = model.name.clone();
             let local = model.local;
+            let step = if which.is_empty() { "first session" } else { which.trim_end_matches(", ") };
+            let about_line = json!({"lane": who(lane), "step": step, "backend": name, "effort": level.unwrap_or(effort).as_str(), "files": files});
             let mut build = |of: smm::Which, code: &str| -> Built {
                 let which = match of {
                     smm::Which::Decompiled => "the decompiler's version".to_string(),
-                    smm::Which::Answer(n) => format!("{which}answer {n} of {attempts}"),
+                    smm::Which::Answer(n) => format!("{which}answer {} of {all}", n + had),
                     smm::Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
-                let lent = shown.borrow().as_ref().map(|shown| {
+                // The first session's brief shows the best so far, the decompiler's at first, with
+                // its declarations: told to give those "that aren't above", FDNY's model left out
+                // the types of the source it changed, and matched.h didn't compile.
+                let above = shown
+                    .borrow()
+                    .clone()
+                    .or_else(|| best.borrow().as_ref().map(|(_, c)| sm::as_first_shown(c, code, next.entry)))
+                    .or_else(|| job.pseudo.clone());
+                let lent = above.map(|above| {
                     let _ = at_start.put_back();
-                    sm::with_shown(shown, &header(), code)
+                    sm::with_shown(&above, &header(), code)
                 });
                 let code = lent.as_deref().unwrap_or(code);
                 let built = attempt(code);
                 smm::keep_tried(records, &split.module, next.entry, &job.names, code, &built);
+                smm::keep_built(records, &split.module, next.entry, &which, code, &built, &about_line);
                 say(format!("Swarm mode: {}, {}, {which}: {}.", who(lane), label(&next), said_of(&built)));
                 built
             };
-            let mut heard = |u: &Usage, model: &str| {
+            let mut heard = |u: &Usage, h: &smm::Heard<'_>| {
                 pause();
-                spent(u, model, local);
-                usage.borrow_mut().push((*u, model.to_string()));
+                smm::keep_reply(records, &split.module, next.entry, u, h, &about_line);
+                spent(u, h.model, local);
+                usage.borrow_mut().push((*u, h.model.to_string()));
             };
             let wait = Wait { name: &name, stall, say };
             // From the second try on it can look inside the compiler. What it learns there is kept
@@ -541,10 +634,18 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let mut impossible = None;
         let mut failed = None;
         // 1 and 2: the first session, from the decompiler's C, unless an earlier round gave it one.
-        if job.first {
+        if let (false, Some(code), Some(score)) = (job.first, &job.current, job.next.score) {
+            *best.borrow_mut() = Some((score, code.clone()));
+            *left.borrow_mut() = smm::left_over(folder, next.entry);
+        }
+        // Or a pause cut it short: FDNY's sub_407650 had three of its eight answers, and went on
+        // to the permuter.
+        let cut_short = !job.first && had_first > 0 && had == 0 && best.borrow().is_some() && !exact(&best);
+        if job.first || cut_short {
             let more = job.again.as_ref().and_then(Answered::told).map(|t| t + &looks_first).unwrap_or_default();
             let tried = smm::tried_text(records, &split.module, next.entry, job.brief.current.as_deref());
-            match sitting("", slot, level, &(job.text.clone() + &tried + &more), &job.brief, &more) {
+            let text = if had_first > 0 { smm::brief_text(&job.brief, &split.module, &job.more(None), attempts - had_first) } else { job.text.clone() };
+            match sitting("", slot, level, &(text + &tried + &more), &job.brief, &more) {
                 Ok(ended) => {
                     answers += ended.answers;
                     impossible.clone_from(&ended.impossible);
@@ -553,16 +654,16 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 }
                 Err(e) => failed = Some(e),
             }
-        } else if let (Some(code), Some(score)) = (&job.current, job.next.score) {
-            *best.borrow_mut() = Some((score, code.clone()));
-            *left.borrow_mut() = smm::left_over(folder, next.entry);
         }
         // The permuter over the best C so far, once there is some and it doesn't match.
         let permute = |again: bool| -> Option<permuter::Run> {
             let (from, code) = best.borrow().clone().filter(|_| !exact(&best) && passes > 0)?;
+            if !again && smm::permuted_already(records, &split.module, next.entry, from, passes) {
+                return None;
+            }
             say(format!("Swarm mode: {}, {}: the permuter takes {passes} passes from {} of {}.", who(lane), label(&next), from.0, from.1));
             let mut rng = permuter::Rng::new(next.entry ^ u64::from(again));
-            let names: Vec<String> = job.names.to_vec();
+            let names = names_in(&code, &job.names);
             let stopping = || quiet.load(Ordering::SeqCst) || cancel.is_cancelled();
             let mut kept = |t: &permuter::Tried| {
                 if let Some((m, o)) = t.score {
@@ -622,7 +723,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         // A function done again has had its second session, unless a pause came before it.
         let due = failed.is_none() && impossible.is_none() && !exact(&best) && !job.again.as_ref().is_some_and(|a| a.cycle);
         let paused = due && quiet.load(Ordering::SeqCst);
-        if due && !paused {
+        if due && !paused && had < attempts {
             let now = best.borrow().clone();
             if let Some((_, code)) = &now {
                 // The best in place, so the brief reads it and its differences.
@@ -631,11 +732,14 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 let _ = at_start.put_back();
             }
             *shown.borrow_mut() = Some(header());
-            let told = match sm::brief(folder, &next) {
+            // It has C now, though it had none when the round began: without this FDNY's
+            // sub_459350 was told its best was 169 of 201 and not shown it, and went back to 118.
+            let in_place = sm::Next { in_c: next.in_c || now.is_some(), ..next.clone() };
+            let told = match sm::brief(folder, &in_place) {
                 Ok(mut b) => {
                     b.first_difference = sm::every_difference(folder, next.entry);
                     b.next.score = now.as_ref().map(|(s, _)| *s);
-                    let t = smm::brief_text(&b, &split.module, &job.more(learned.as_deref()), attempts);
+                    let t = smm::brief_text(&b, &split.module, &job.more(learned.as_deref()), attempts - had);
                     let more =
                         smm::second_pass_text(from_first.as_ref().map(|(s, _)| *s), job.first, permuted.as_ref(), &job.brief.declarations, &b.declarations);
                     let tried = smm::tried_text(records, &split.module, next.entry, b.current.as_deref());
@@ -678,10 +782,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         }
         let best = best.into_inner();
         if let Some(e) = failed {
+            let failed = e.code != ErrorCode::Cancelled;
+            if failed {
+                fewer.store(true, Ordering::SeqCst);
+            }
             out.error = Some(e);
-            // A pause in the middle of a session keeps the best it had come to.
+            // A pause in the middle of a session keeps the best it had come to, and so does a
+            // model that gives out: a later round carries on from there.
             let new = best.as_ref().is_some_and(|(_, code)| job.first || job.current.as_ref() != Some(code));
-            if !(quiet.load(Ordering::SeqCst) && new) {
+            if !((failed || quiet.load(Ordering::SeqCst)) && new) {
                 break;
             }
         }
@@ -710,6 +819,19 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
     out
 }
 
+/// How many functions a round is made for: a share for each lane whose model still answers.
+fn own_jobs(small: &SmallModel) -> usize {
+    (1 + small.workers.len() - small.out.len()) * smm::FUNCTIONS_PER_ROUND
+}
+
+/// What ends the run after a round of `worked` lanes: a stop, or that every one of them failed.
+/// With any still at work the run goes on without the others: FDNY's had one service's eight
+/// workers beside two local models, and its credit was about to run out.
+fn stops_the_run(errors: Vec<ToolError>, worked: usize) -> Option<ToolError> {
+    let all = errors.len() >= worked;
+    errors.into_iter().find(|e| all || e.code == ErrorCode::Cancelled)
+}
+
 impl Worker {
     /// A round of swarm mode: what an earlier round's lanes left is merged, the lead and its
     /// workers answer the next functions at the same time, and the lead merges their answers.
@@ -720,7 +842,11 @@ impl Worker {
         }
         self.stop.check()?;
         let lanes = 1 + small.workers.len();
-        let jobs = self.swarm_jobs(ws, small, splits, lanes * smm::FUNCTIONS_PER_ROUND, &mut lines)?;
+        let working = lanes - small.out.len();
+        let own_jobs = own_jobs(small);
+        // As many again for lanes that would wait for a slower one: a local model takes hours over
+        // a function.
+        let jobs = self.swarm_jobs(ws, small, splits, 2 * own_jobs, &mut lines)?;
         if jobs.is_empty() {
             if lines.is_empty() {
                 return Err(self.small_model_over(splits, small.attempts));
@@ -732,7 +858,7 @@ impl Worker {
             ws,
             Step::Build,
             Status::Building,
-            &format!("Swarm mode: {} functions between the lead and {} workers, each in a session of its own…", jobs.len(), small.workers.len()),
+            &format!("Swarm mode: {} functions between {working} models, each in a session of its own…", jobs.len().min(own_jobs)),
         )?;
         let mut folders = Vec::new();
         let mut engines = Vec::new();
@@ -749,7 +875,7 @@ impl Worker {
         }
         let error = self.swarm_work(ws, small, splits, &jobs, &folders, &engines);
         let worked = started.elapsed().as_secs();
-        lines.push(format!("{} functions answered by {lanes} models at once in {} min {} s", jobs.len(), worked / 60, worked % 60));
+        lines.push(format!("{working} models answered at once for {} min {} s", worked / 60, worked % 60));
         lines.extend(self.swarm_merge(ws, small, splits)?);
         if let Some(e) = error {
             return Err(e);
@@ -852,6 +978,9 @@ impl Worker {
         engines: &[Engine],
     ) -> Option<ToolError> {
         let queue = AtomicUsize::new(0);
+        let own_jobs = own_jobs(small);
+        let at_work = AtWork::default();
+        let fewer = AtomicBool::new(false);
         let answered = Mutex::new(());
         let records = ws.records_dir();
         let attempts = small.attempts;
@@ -873,11 +1002,14 @@ impl Worker {
         slots.extend(small.workers.iter_mut().map(|w| (w, workers_level)));
         let mut seconds: Vec<Option<&mut ModelSlot>> = small.second.iter_mut().map(Some).collect();
         seconds.resize_with(slots.len(), || None);
-        let outs: Vec<LaneOut> = std::thread::scope(|scope| {
+        let names: Vec<String> = slots.iter().map(|(s, _)| s.name.clone()).collect();
+        let resting = small.out.clone();
+        let outs: Vec<(usize, LaneOut)> = std::thread::scope(|scope| {
             let handles: Vec<_> = slots
                 .into_iter()
                 .zip(seconds)
                 .enumerate()
+                .filter(|(lane, _)| !resting.contains(lane))
                 .map(|(lane, ((slot, level), second))| {
                     let cx = Lane {
                         lane,
@@ -891,6 +1023,9 @@ impl Worker {
                         splits,
                         jobs,
                         queue: &queue,
+                        own_jobs,
+                        at_work: &at_work,
+                        fewer: &fewer,
                         attempts,
                         records: &records,
                         answered: &answered,
@@ -899,22 +1034,37 @@ impl Worker {
                         say: &say,
                         spent: &spent,
                     };
-                    scope.spawn(move || run_lane(cx))
+                    (lane, scope.spawn(move || run_lane(cx)))
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| LaneOut { usage: Vec::new(), error: Some(ToolError::internal("A swarm lane stopped with a crash.")) }))
+                .map(|(lane, h)| {
+                    let crashed = |_| LaneOut { usage: Vec::new(), error: Some(ToolError::internal("A swarm lane stopped with a crash.")) };
+                    (lane, h.join().unwrap_or_else(crashed))
+                })
                 .collect()
         });
         // The time worked; the tokens are in already.
         self.record_usage(None);
-        outs.into_iter().fold(None, |error, out| error.or(out.error))
+        let worked = outs.len();
+        let errors: Vec<(usize, ToolError)> = outs.into_iter().filter_map(|(lane, out)| Some((lane, out.error?))).collect();
+        for (lane, e) in errors.iter().filter(|(_, e)| e.code != ErrorCode::Cancelled) {
+            let for_good = smm::no_use_asking(e);
+            if for_good {
+                small.out.insert(*lane);
+            }
+            let then = if for_good { "it's left out until the run is started again" } else { "it's tried again next round" };
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: format!("Swarm mode: {} stopped, as {} failed ({}); {then}.", who(*lane), names[*lane], smm::cut(&e.message, 200)),
+            }));
+        }
+        stops_the_run(errors.into_iter().map(|(_, e)| e).collect(), worked)
     }
 
-    /// The lead merges each split's waiting answers into the build in the program's order: all
-    /// together in one build when each scores there as it did alone, else one at a time; one that
-    /// still doesn't hold up gets a session of the lead's own, shown the lane's answer.
+    /// The lead merges each split's waiting answers into the build in the program's order: as many
+    /// as score together as they did alone in one build, the others one at a time after it; one
+    /// that still doesn't hold up is done again next round, shown the lane's answer.
     fn swarm_merge(&mut self, ws: &mut Workspace, small: &mut SmallModel, splits: &[Split]) -> Result<Vec<String>, ToolError> {
         let mut lines = Vec::new();
         let records = ws.records_dir();
@@ -966,15 +1116,21 @@ impl Worker {
                 }
             }
             placed.sort_by_key(|(next, _)| next.entry);
-            let together = self.swarm_merge_together(base, &placed)?;
+            let merged = merge_together(&|tool, params| self.call(tool, params), base, &placed)?;
+            if placed.len() > 1 {
+                self.emit(RunEvent::Agent(AgentEvent::Status {
+                    text: format!("Swarm mode: {} of the round's {} answers merged in one build.", merged.len(), placed.len()),
+                }));
+            }
             let mut put_back_any = false;
             for (found, a) in &placed {
                 let at = &found.entry;
+                let together = merged.contains_key(at);
                 let next = if together { found.clone() } else { pending(base, *at)?.unwrap_or_else(|| found.clone()) };
                 let (Some(code), Some(source)) = (a.code.as_deref(), next.source.clone()) else { continue };
                 let names: [String; 3] = std::array::from_fn(|i| a.names.get(i).cloned().unwrap_or_default());
                 let lane_best = a.best.unwrap_or((0, 1));
-                let mut own = None;
+                let mut own = merged.get(at).cloned();
                 let held = if together {
                     Some(lane_best)
                 } else {
@@ -1039,65 +1195,178 @@ impl Worker {
         }
         Ok(lines)
     }
+}
 
-    /// Put every answer in `placed` into the split and build once: `true` when it built and each
-    /// scores at least what it did alone with no other function matching less; else the split is put
-    /// back as it was and `false`. One answer alone goes the one-at-a-time way, which also gives a
-    /// failed link's names their addresses.
-    fn swarm_merge_together(&self, base: &Path, placed: &[(sm::Next, Answered)]) -> Result<bool, ToolError> {
-        if placed.len() < 2 {
-            return Ok(false);
+/// The builds [`merge_together`] tries before the rest go one at a time.
+const TOGETHER_TRIES: usize = 4;
+
+/// Merge as many of `placed` into the split at `base` as hold up in one build: each scores at
+/// least what it did alone, and no other function matches less. Those that don't are left out and
+/// the others tried again; where the build doesn't say which one is at fault, half are. Returns
+/// the entries merged; the split has nothing of the others. One answer alone goes the
+/// one-at-a-time way.
+///
+/// It was all or nothing, and put answers in place without what [`smm::place`] adds: none of
+/// FDNY's 77 were merged so, at two minutes each with every lane waiting.
+fn merge_together(
+    call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
+    base: &Path,
+    placed: &[(sm::Next, Answered)],
+) -> Result<BTreeMap<u64, String>, ToolError> {
+    let scored_before = smm::scored_now(base);
+    let build = || call("native_reasm_hybrid", json!({"folder": base.display().to_string()})).map_or(Value::Null, |o| o.to_json()["result"].clone());
+    let mut trying: Vec<&(sm::Next, Answered)> = placed.iter().collect();
+    // The addresses of names a link missed, for the tries after it.
+    let mut found_for: BTreeMap<u64, BTreeMap<String, u64>> = BTreeMap::new();
+    // Each with its own copies of the shared declarations it changes, once those hurt another.
+    let mut own = false;
+    for _ in 0..TOGETHER_TRIES {
+        if trying.len() < 2 {
+            break;
         }
         let snapshot = Snapshot::take(base)?;
-        let scored_before = smm::scored_now(base);
-        let mut held = true;
-        for (found, a) in placed {
-            let next = pending(base, found.entry)?.unwrap_or_else(|| found.clone());
-            let (Some(code), Some(source)) = (a.code.as_deref(), next.source.clone()) else {
-                held = false;
-                break;
-            };
-            let names: Vec<&str> = a.names.iter().map(String::as_str).collect();
-            let Ok(answer) = sm::parse_answer(code, &names) else {
-                held = false;
-                break;
-            };
-            if sm::splice(base, &next, &answer).is_err() {
-                held = false;
-                break;
+        let mut in_place: Vec<InPlace> = Vec::new();
+        for (index, (found, a)) in trying.iter().copied().enumerate() {
+            let next = found.clone();
+            let names: [String; 3] = std::array::from_fn(|i| a.names.get(i).cloned().unwrap_or_default());
+            let (Some(code), Some(source)) = (a.code.as_deref(), next.source.clone()) else { continue };
+            let code = sm::with_settled(base, &next, code).unwrap_or_else(|| code.to_string());
+            let Ok((mut p, code)) = place_beside(base, &next, &source, code, &names, own) else { continue };
+            p.symbols.extend(found_for.get(&next.entry).cloned().unwrap_or_default());
+            if !sm::register(base, &next, &source, &p.symbol, &p.symbols)? {
+                snapshot.put_back()?;
+                return Ok(BTreeMap::new());
             }
-            let mut symbols = answer.addresses.clone();
-            let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
-            for (n, addr) in sm::addresses_for(base, next.entry, &used) {
-                symbols.entry(n).or_insert(addr);
+            in_place.push(InPlace { index, best: a.best.unwrap_or((0, 1)), next, source, symbol: p.symbol, code });
+        }
+        let mut v = build();
+        // The names their objects use as compiled, after a link that missed them.
+        let undefined: Vec<String> = v["undefined"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        if v["built"] == false && !undefined.is_empty() {
+            let mut named = false;
+            for p in &in_place {
+                let found = sm::addresses_for(base, p.next.entry, &undefined);
+                named |= !found.is_empty() && sm::register(base, &p.next, &p.source, &p.symbol, &found)?;
+                found_for.entry(p.next.entry).or_default().extend(found);
             }
-            if !sm::register(base, &next, &source, &answer.symbol, &symbols)? {
-                held = false;
-                break;
+            if named {
+                v = build();
             }
         }
-        if held {
-            let v =
-                self.call("native_reasm_hybrid", json!({"folder": base.display().to_string()})).map(|o| o.to_json()["result"].clone()).unwrap_or(Value::Null);
-            held = v["built"] != false
-                && !v.is_null()
-                && placed.iter().all(|(next, a)| {
-                    let at = next.entry;
-                    let (m0, o0) = a.best.unwrap_or((0, 1));
-                    matches!(smm::built_from(&v, &format!("{at:#x}"), &scored_before),
-                        Built::Scored { matched, out_of, broke, .. } if broke.is_empty() && smm::share(matched, out_of) >= smm::share(m0, o0))
-                });
+        let (mut held, others_hurt) = judge(&v, &in_place, &scored_before);
+        let all_hold = |held: &BTreeSet<u64>, others_hurt: bool| !others_hurt && held.len() == in_place.len();
+        let kept = |in_place: &[InPlace]| in_place.iter().map(|p| (p.next.entry, p.code.clone())).collect();
+        if all_hold(&held, others_hurt) {
+            return Ok(kept(&in_place));
         }
-        if !held {
-            snapshot.put_back()?;
+        // One that comes nearer compiled the other way was, on its lane's copy. Not one that
+        // didn't compile: turned too, two of FDNY's failed the link for ten that held up.
+        let compiled = |p: &&InPlace| matches!(smm::built_from(&v, &format!("{:#x}", p.next.entry), &scored_before), Built::Scored { .. });
+        let mut turned = false;
+        for p in in_place.iter().filter(|p| !others_hurt && !held.contains(&p.next.entry)).filter(compiled) {
+            turned |= sm::other_way(base, &p.next, &p.code).is_some_and(|alone| sm::set_alone(base, &[p.next.entry], alone));
         }
-        Ok(held)
+        if turned {
+            let (now, others_hurt) = judge(&build(), &in_place, &scored_before);
+            if all_hold(&now, others_hurt) {
+                return Ok(kept(&in_place));
+            }
+            // Those that held up before it are known to.
+            if !others_hurt && now.len() > held.len() {
+                held = now;
+            }
+        }
+        snapshot.put_back()?;
+        if others_hurt && !own {
+            own = true;
+            continue;
+        }
+        // None is shown to be at fault: the first half may do without whichever is.
+        trying = if held.is_empty() || held.len() == in_place.len() {
+            trying[..trying.len() / 2].to_vec()
+        } else {
+            in_place.iter().filter(|p| held.contains(&p.next.entry)).map(|p| trying[p.index]).collect()
+        };
     }
+    Ok(BTreeMap::new())
+}
+
+/// Put `code` in place among the answers merged with it: with `own`, going by its own copies of
+/// the shared declarations it changes. Returns it as placed.
+fn place_beside(folder: &Path, next: &sm::Next, source: &Path, code: String, names: &[String; 3], own: bool) -> Result<(smm::Placed, String), String> {
+    let before = sm::Saved::take(folder, source);
+    let placed = smm::place(folder, next, &code, names)?;
+    if !own || placed.spliced.changed.is_empty() {
+        return Ok((placed, code));
+    }
+    before.put_back().map_err(|e| e.message)?;
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let answer = sm::parse_answer(&code, &wanted)?;
+    let code = sm::own_copies(folder, next, &answer, &placed.spliced.changed, &code, false).unwrap_or(code);
+    Ok((smm::place(folder, next, &code, names)?, code))
+}
+
+/// An answer [`merge_together`] put in place.
+struct InPlace {
+    /// Its place among those tried.
+    index: usize,
+    best: (u64, u64),
+    next: sm::Next,
+    source: PathBuf,
+    symbol: String,
+    code: String,
+}
+
+/// Which of the answers in place score in the build `v` at least what they did alone, and whether
+/// it failed or another function matches less in it than `before`.
+fn judge(v: &Value, in_place: &[InPlace], before: &BTreeMap<String, u64>) -> (BTreeSet<u64>, bool) {
+    let scores = |p: &InPlace| {
+        matches!(smm::built_from(v, &format!("{:#x}", p.next.entry), before),
+            Built::Scored { matched, out_of, .. } if smm::share(matched, out_of) >= smm::share(p.best.0, p.best.1))
+    };
+    let held = in_place.iter().filter(|p| scores(p)).map(|p| p.next.entry).collect();
+    let ours: BTreeSet<String> = in_place.iter().map(|p| format!("{:#x}", p.next.entry)).collect();
+    let now: BTreeMap<&str, u64> =
+        v["functions"].as_array().into_iter().flatten().filter_map(|f| Some((f["entry"].as_str()?, f["matched"].as_u64()?))).collect();
+    let hurt = before.iter().any(|(e, m)| !ours.contains(e) && now.get(e.as_str()).copied().unwrap_or(0) < *m);
+    (held, hurt || v["built"] == false || now.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a function had before a pause is counted from its records: its second session's
+    /// answers, not its first's, and the permuter's whole run at the score it has.
+    #[test]
+    fn a_paused_functions_turns_are_counted() {
+        let d = tempfile::tempdir().unwrap();
+        smm::keep_built(d.path(), "a.exe", 0x1000, "the decompiler's version", "int f;", &Built::Failed(String::new()), &json!({"step": "first session"}));
+        for step in ["first session", "second session", "second session"] {
+            smm::keep_built(d.path(), "a.exe", 0x1000, "answer 1 of 8", "int f;", &Built::Failed(String::new()), &json!({"step": step}));
+        }
+        let had = |entry, step| smm::answers_had(d.path(), "a.exe", entry, step);
+        assert_eq!((had(0x1000, "first session"), had(0x1000, "second session"), had(0x2000, "second session")), (1, 2, 0));
+        let dir = d.path().join("small-model").join("permuter");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, passes, to) in [("a.exe_1000.json", 1000, [5, 9]), ("a.exe_1000_2.json", 12, [6, 9])] {
+            std::fs::write(dir.join(name), json!({"run": {"passes": passes, "to": to}}).to_string()).unwrap();
+        }
+        let done = |score| smm::permuted_already(d.path(), "a.exe", 0x1000, score, 1000);
+        assert!(done((5, 9)) && !done((6, 9)) && !done((7, 9)), "one cut short is made again");
+    }
+
+    /// A function written as its class's constructor still has rewrites to try.
+    #[test]
+    fn a_function_written_as_a_constructor_is_rewritten() {
+        let code =
+            "struct Box { int a; int b; Box(int n); };\nBox::Box(int n) : a(n)\n{\n    int i;\n    int j;\n    i = n;\n    j = n + 1;\n    b = n + 2;\n}\n";
+        let names = ["sub_1000".to_string(), String::new(), "sub_1000".to_string()];
+        let moves = craft_anything_decompile::rewrite::moves;
+        assert!(moves(code, &names).is_empty() && !moves(code, &names_in(code, &names)).is_empty());
+        let plain = "int sub_1000(int n) { return n; }";
+        assert_eq!(names_in(plain, &names), names, "its own name is there already");
+    }
 
     /// A lane's copy builds its own files: hybrid.json's paths into the split point into the copy,
     /// a later round brings the copy up to the split again, and the decompiler's C stays out.
@@ -1191,5 +1460,104 @@ mod tests {
         assert_eq!(std::fs::read_to_string(base.join("include").join("matched.h")).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(base.join("hybrid.json")).unwrap(), "{}");
         assert!(!base.join("include").join("added.h").exists());
+    }
+
+    /// One answer that doesn't hold up beside the others is left out, and they are merged.
+    #[test]
+    fn answers_that_hold_up_together_are_merged_without_the_one_that_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path();
+        for dir in ["src", "include"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let source = base.join("src/a.cpp");
+        let entries = [0x30u64, 0x40, 0x50];
+        let asm = |e: u64| format!("asm/0_text/{e:08x}_sub_{e:x}.s");
+        std::fs::write(&source, entries.map(|e| format!("INCLUDE_ASM(\"{}\");\n", asm(e))).concat()).unwrap();
+        std::fs::write(base.join("include/matched.h"), "").unwrap();
+        std::fs::write(
+            base.join("hybrid.json"),
+            r#"{"version": 1, "compiler": {"family": "msvc", "program": "cl", "runs_in": "host"}, "flags": [], "flags_from": "", "functions": []}"#,
+        )
+        .unwrap();
+        let placed: Vec<(sm::Next, Answered)> = entries
+            .iter()
+            .map(|e| {
+                let name = format!("sub_{e:x}");
+                let next = sm::Next {
+                    entry: *e,
+                    name: name.clone(),
+                    split_name: name.clone(),
+                    insns: 9,
+                    asm_file: asm(*e),
+                    source: Some(source.clone()),
+                    in_c: false,
+                    score: None,
+                    persons_source: None,
+                    earlier: Vec::new(),
+                };
+                let code = Some(format!("int {name}(void) {{ return {e}; }}\n"));
+                (next, Answered { names: vec![name; 3], code, best: Some((5, 9)), ..Answered::default() })
+            })
+            .collect();
+        // Which of them have their C in the source; 0x40 comes out worse beside another's.
+        let build = |fails: bool| {
+            let source = source.clone();
+            move |_: &str, _: Value| -> Result<ToolOutput, ToolError> {
+                let text = std::fs::read_to_string(&source).unwrap();
+                let there: Vec<u64> = entries.into_iter().filter(|e| text.contains(&format!("int sub_{e:x}("))).collect();
+                if fails && there.contains(&0x50) {
+                    return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(9) : error C2039: 'n'"})));
+                }
+                let score = |e: &u64| if *e == 0x40 && !fails && there.len() > 1 { 2 } else { 5 };
+                let functions: Vec<Value> = there.iter().map(|e| json!({"entry": format!("{e:#x}"), "matched": score(e), "out_of": 9})).collect();
+                Ok(ToolOutput::Value(json!({"built": true, "functions": functions})))
+            }
+        };
+        let untouched = Snapshot::take(base).unwrap();
+        assert_eq!(merge_together(&build(false), base, &placed).unwrap().into_keys().collect::<Vec<_>>(), [0x30, 0x50]);
+        let text = std::fs::read_to_string(&source).unwrap();
+        assert!(text.contains(&asm(0x40)) && !text.contains(&asm(0x30)) && !text.contains(&asm(0x50)), "{text}");
+        // A build that doesn't say whose fault it is leaves the split as it was in the end.
+        untouched.put_back().unwrap();
+        assert!(merge_together(&build(true), base, &placed).unwrap().is_empty());
+        // One that gives a type another function uses another shape has a copy of its own.
+        std::fs::write(base.join("include/matched.h"), "class Str { int n; };\n").unwrap();
+        std::fs::write(base.join("scores.json"), r#"{"0x10": {"matched": 4, "out_of": 4}}"#).unwrap();
+        let mut two = placed[..2].to_vec();
+        two[1].1.code = Some("class Str { char *p; };\nint sub_40(Str *s) { return s != 0; }\n".into());
+        let shared = |_: &str, _: Value| -> Result<ToolOutput, ToolError> {
+            let kept = std::fs::read_to_string(base.join("include/matched.h")).unwrap().contains("class Str { int n; };");
+            let f = |e: &str, matched: u64| json!({"entry": e, "matched": matched, "out_of": 9});
+            Ok(ToolOutput::Value(json!({"built": true, "functions": [f("0x10", if kept { 4 } else { 1 }), f("0x30", 5), f("0x40", 5)]})))
+        };
+        let merged = merge_together(&shared, base, &two).unwrap();
+        assert!(merged.len() == 2 && merged[&0x40].contains("Str_in_sub_40"), "{merged:?}");
+        untouched.put_back().unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), entries.map(|e| format!("INCLUDE_ASM(\"{}\");\n", asm(e))).concat());
+    }
+
+    /// A lane with nothing left of the round takes more only while a slower one is at work, and
+    /// the slower one doesn't in turn.
+    #[test]
+    fn a_fast_lane_works_on_while_a_slower_one_does() {
+        let at_work = AtWork::default();
+        let slow = at_work.on(0, 1);
+        assert!(at_work.slower_than(5));
+        let fast = at_work.on(1, 5);
+        drop(slow);
+        assert!(!at_work.slower_than(2) && !at_work.slower_than(5));
+        drop(fast);
+        assert!(!at_work.slower_than(9));
+    }
+
+    /// The run goes on while any lane's model still answers; a stop, or none left, ends it.
+    #[test]
+    fn a_run_goes_on_without_a_model_that_gave_out() {
+        let credit = || ToolError::new(ErrorCode::BadInput, "no credit").with_details(json!({"status": 402}));
+        assert!(smm::no_use_asking(&credit()) && !smm::no_use_asking(&ToolError::new(ErrorCode::TimedOut, "slow")));
+        assert!(stops_the_run(vec![credit(), credit()], 3).is_none());
+        assert!(stops_the_run(vec![credit(), credit()], 2).is_some());
+        assert!(stops_the_run(vec![credit(), ToolError::cancelled()], 3).is_some_and(|e| e.code == ErrorCode::Cancelled));
     }
 }

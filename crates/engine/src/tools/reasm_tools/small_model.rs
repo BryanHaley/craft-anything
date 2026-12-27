@@ -209,8 +209,9 @@ fn without_bodies(s: &str) -> String {
     out
 }
 
-/// The name a pointer declarator in parentheses gives (`(__cdecl *Handler)` gives `Handler`), when
-/// `s` has one right after `open`.
+/// The name a pointer declarator in parentheses gives (`(__cdecl *Handler)` gives `Handler`, and
+/// so does `(Target::*Handler)`, a pointer to a class's function), when `s` has one right after
+/// `open`.
 fn pointer_name(s: &str, open: usize) -> Option<String> {
     let inner = &s[open + 1..];
     let star = inner.find('*')?;
@@ -219,7 +220,7 @@ fn pointer_name(s: &str, open: usize) -> Option<String> {
     let follows = inner[close + 1..].trim_start();
     if star > close
         || !(follows.starts_with('(') || follows.starts_with('['))
-        || !inner[..star].trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c.is_whitespace())
+        || !inner[..star].trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c.is_whitespace())
     {
         return None;
     }
@@ -248,8 +249,7 @@ fn strip_comments(s: &str) -> String {
 /// The identifier (with any `::` qualification) that ends just before byte `at` of `s`.
 fn name_before(s: &str, at: usize) -> String {
     let t = s[..at].trim_end();
-    let start = t.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '~')).map_or(0, |i| i + 1);
-    t[start..].to_string()
+    t.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '~')).next().unwrap_or_default().to_string()
 }
 
 /// The last identifier in `s`, after brackets and bodies are taken out.
@@ -295,9 +295,33 @@ fn pragma_pack(directive: &str) -> Option<Pack> {
     }
 }
 
+/// `text` without its `__declspec(…)` and `__attribute__((…))`, whose brackets aren't a function's.
+fn without_attributes(text: &str) -> String {
+    let mut out = text.to_string();
+    for word in ["__declspec", "__attribute__"] {
+        while let Some(at) = out.find(word) {
+            let after = at + word.len();
+            let rest = &out[after..];
+            let open = rest.len() - rest.trim_start().len();
+            let mut depth = 0;
+            let close = rest[open..].char_indices().find(|(_, c)| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth <= 0
+            });
+            let end = close.filter(|(_, c)| *c == ')').map_or(after, |(i, _)| after + open + i + 1);
+            out.replace_range(at..end, "");
+        }
+    }
+    out
+}
+
 /// What a piece is and its name.
 fn key_of(piece: &str, braced: bool) -> (Kind, String) {
-    let text = strip_comments(piece);
+    let text = without_attributes(&strip_comments(piece));
     let t = text.trim().trim_end_matches(';').trim();
     let t = t.strip_prefix("extern \"C\"").map_or(t, str::trim_start);
     if let Some(d) = t.strip_prefix('#') {
@@ -347,7 +371,7 @@ fn key_of(piece: &str, braced: bool) -> (Kind, String) {
             return (Kind::Declaration, format!("decl {name}"));
         }
         let name = name_before(before_init, open);
-        if !name.is_empty() && !["__declspec", "__attribute__"].contains(&name.as_str()) {
+        if !name.is_empty() {
             return (Kind::Declaration, format!("decl {}", name.rsplit("::").next().unwrap_or(&name)));
         }
     }
@@ -552,19 +576,56 @@ pub fn without_given(header: &str, code: &str) -> String {
     out
 }
 
+/// Whether `code` uses `name` as only an array or a pointer can be: cast as it is (`(int *)name`) or
+/// indexed, and nowhere by a member of it or set as a whole.
+fn used_as_array(code: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut array = false;
+    for (at, _) in code.match_indices(name) {
+        let (before, after) = (code[..at].trim_end(), code[at + name.len()..].trim_start());
+        if code[..at].ends_with(part) || code[at + name.len()..].starts_with(part) {
+            continue;
+        }
+        if after.starts_with('.') || (after.starts_with('=') && !after.starts_with("==") && !before.ends_with(')')) {
+            return false;
+        }
+        array |= before.ends_with(')') || after.starts_with('[');
+    }
+    array
+}
+
 /// `code` with what it uses of matched.h as its brief showed it (`shown`) and neither it nor the
 /// file it is put into (`given`) declares that way: a brief shows a function's best C in place, and
 /// says its declarations are too, but an answer is built from the files without that C. FDNY's
 /// model called the permuter's `CopyOver` and was told it was undeclared.
 pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
     let pieces = |text: &str| -> Vec<(String, String)> {
-        items(text).iter().filter(|i| i.kind != Kind::Directive).map(|i| (kept_as(i), text[i.start..i.end].trim().to_string())).collect()
+        items(text).iter().filter(|i| i.kind != Kind::Directive).map(|i| (kept_as(i, text), text[i.start..i.end].trim().to_string())).collect()
     };
     let word = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default().to_string();
     let (was, own) = (pieces(given), pieces(code));
-    // A type by either of its words, and a name whatever it was declared as, is the answer's own.
-    let named: BTreeSet<String> = own.iter().map(|(k, _)| word(k)).collect();
-    let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !named.contains(&word(&p.0))).collect();
+    // A type by either of its words, and a name whatever it was declared as, is the answer's own. A
+    // class's function isn't its class: a constructor goes by the class's name, and two answers of
+    // FDNY's sub_430f00 that left the class out as shown had none.
+    let named: BTreeSet<String> = own.iter().filter(|(k, _)| !k.contains("::")).map(|(k, _)| word(k)).collect();
+    // One it writes, whatever it takes now, is its own: lent the version it was shown beside the new
+    // one, 18 of 80 answers for FDNY's member functions were refused for defining it twice.
+    let of_class = |key: &str| key.rsplit(' ').next().filter(|n| n.contains("::")).map(str::to_string);
+    let written: BTreeSet<String> = own.iter().filter_map(|(k, _)| of_class(k)).collect();
+    // By the address its name carries too, whatever class either was guessed to be of, or none.
+    let at: BTreeSet<u64> = own.iter().filter_map(|(k, _)| address_in_name(&word(k))).collect();
+    let is_own = |key: &str| {
+        let word = word(key);
+        named.contains(&word) || of_class(key).is_some_and(|n| written.contains(&n)) || address_in_name(&word).is_some_and(|a| at.contains(&a))
+    };
+    // An array of bytes in the decompiler's version is often a structure in matched.h, and the brief
+    // shows both: which of them the answer means, its own use of it says. Lent the array whatever
+    // it wrote, five answers of FDNY's that said `DAT_00501908.m_nLength = 0` didn't compile.
+    let the_others = |(key, text): &(String, String)| {
+        let array = key.starts_with("decl ") && text.contains('[') && !text.contains('(');
+        array && was.iter().any(|(k, t)| k == key && !t.contains('[')) && !used_as_array(code, &word(key))
+    };
+    let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !is_own(&p.0) && !the_others(p)).collect();
     let mut used = vec![false; new.len()];
     let mut look = vec![code.to_string()];
     while let Some(text) = look.pop() {
@@ -582,13 +643,52 @@ pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
 }
 
 /// A piece of matched.h's or an answer's declarations by the name it is kept under: a helper goes
-/// by its own, as its prototype would (`decl CopyVec`), so there is one of each.
-fn kept_as(i: &Item) -> String {
+/// by its own, as its prototype would (`decl CopyVec`), so there is one of each. `text` is what
+/// `i` is of. A class's functions of one name are told apart by the types they take: with one kept
+/// of the three constructors FDNY's sub_470150 wrote, the build had no `CRefStr(const char *)`.
+fn kept_as(i: &Item, text: &str) -> String {
     match i.kind {
-        Kind::Definition if i.key.contains("::") => format!("inline {}", i.key),
+        Kind::Definition if i.key.contains("::") => format!("inline {} {}", taken_types(&text[i.start..i.end]), i.key),
         Kind::Definition => format!("decl {}", i.key),
         _ => i.key.clone(),
     }
+}
+
+/// The types a definition's parameters have, without blanks or the parameters' names: `(constchar*,int)`.
+fn taken_types(definition: &str) -> String {
+    const TYPE_WORDS: &[&str] =
+        &["const", "volatile", "struct", "class", "union", "enum", "unsigned", "signed", "void", "bool", "char", "short", "int", "long", "float", "double"];
+    let text = strip_comments(definition);
+    let Some(open) = text.find('(') else { return "()".into() };
+    let mut depth = 0;
+    let mut params = vec![String::new()];
+    for c in text[open..].chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+        if c == ',' && depth == 1 {
+            params.push(String::new());
+        } else if let Some(p) = params.last_mut()
+            && !(c == '(' && depth == 1)
+        {
+            p.push(c);
+        }
+    }
+    let types = params.iter().map(|p| {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        // The last word is its name, unless it is the type itself.
+        let end = p.rfind(word).map_or(0, |e| e + 1);
+        let start = end - p[..end].rsplit(|c| !word(c)).next().map_or(0, str::len);
+        let named = !TYPE_WORDS.contains(&&p[start..end]) && p[..start].contains(word);
+        let kept = if named { format!("{}{}", &p[..start], &p[end..]) } else { p.clone() };
+        kept.split_whitespace().collect::<String>()
+    });
+    format!("({})", types.collect::<Vec<_>>().join(","))
 }
 
 /// An answer taken apart: the function's definition and the declarations it brought.
@@ -650,7 +750,24 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
         let ty = types.iter().find(|(n, _)| *n == name && !typed.contains(name)).map(|(_, t)| *t);
         match ty.filter(|t| msvc && known.is_none() && t.ends_with("long long")) {
             Some(t) => out.push_str(&t.replace("long long", "__int64")),
+            // The program's own `new` is called by its operator's name: FDNY's sub_430f00 began with
+            // `(Class_00435810*)new(916)`, which isn't C++.
+            None if language.name == "C++" && known.is_some_and(|n| ["new", "delete"].contains(&n.name.as_str())) && rest.trim_start().starts_with('(') => {
+                out.push_str("operator ");
+                out.push_str(known.map_or(name, |n| n.name.as_str()));
+            }
             None => out.push_str(known.map_or(ty.unwrap_or(name), |n| n.name.as_str())),
+        }
+        // The decompiler holds a pointer as a number, which C++ gives no `free`: three of FDNY's
+        // first versions stopped on it. A call, not its declaration, which has a type before it.
+        if language.name == "C++"
+            && let Some(before) = out.strip_suffix("free")
+            && before.trim_end().ends_with([';', '{', '}', ')', ':'])
+            && rest.starts_with('(')
+            && !rest.starts_with("((void")
+        {
+            out.push_str("((void *)");
+            rest = &rest[1..];
         }
         let unnamed = ["DAT_", "UNK_", "PTR_"].iter().any(|p| name.starts_with(p)) || name.contains("Ram");
         let data = (unnamed || known.is_some_and(|n| n.kind == NameKind::Data)) && address_in_name(name).is_some();
@@ -670,6 +787,12 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
     let headers = (language.name == "C").then(|| super::headers::headers_of(folder, load_record(folder).ok().flatten().as_ref(), std::iter::empty()));
     if let Some(h) = headers {
         out = tagged(&out, |name| h.members_of(name).is_some());
+    }
+    // The compiler declares those operators itself, and the decompiler's guess at one doesn't compile.
+    if let Ok(guess) = regex::Regex::new(r"(?m)^[ \t]*[A-Za-z_][\w \t*]*[ \t*]operator (?:new|delete)\([^()]*\);[ \t]*$") {
+        out = guess
+            .replace_all(&out, |c: &regex::Captures<'_>| if c[0].trim_start().starts_with("return") { c[0].to_string() } else { String::new() })
+            .into_owned();
     }
     format!("{externs}{out}")
 }
@@ -780,8 +903,10 @@ pub fn variable_arguments(asm: &str) -> BTreeMap<u64, usize> {
 fn with_variable_arguments(prototype: &str, fixed: usize) -> Option<String> {
     let (head, rest) = prototype.split_once('(')?;
     let (inside, after) = rest.rsplit_once(')')?;
-    // One that takes or gives a pointer to a function is left alone.
-    if inside.contains(['(', ')', '.']) || head.contains('(') {
+    // One that takes or gives a pointer to a function is left alone, and so is an operator: with
+    // `operator new(unsigned int, ...)` beside the compiler's own, every `new` was ambiguous, and
+    // nothing FDNY's sub_44b270 had for an answer compiled.
+    if inside.contains(['(', ')', '.']) || head.contains('(') || identifiers(head).contains("operator") {
         return None;
     }
     let given: Vec<&str> = inside.split(',').map(str::trim).filter(|p| !p.is_empty() && *p != "void").collect();
@@ -885,7 +1010,35 @@ fn declare_functions(folder: &Path, answer: &mut Answer) {
 /// guess at it, which FDNY's answers were failed for twice in one session, having been told only
 /// that `lpVtbl` isn't a member of that. Part of the answer, so where another function needs the
 /// guess, this one has a copy of its own. None when there is nothing to add.
+///
+/// And one, as bytes, of what it casts where it stands (`(int *)DAT_00501908`), as the decompiler's
+/// version does, and matched.h has as a structure, which has no such cast: nine of FDNY's answers.
 pub fn with_settled(folder: &Path, next: &Next, code: &str) -> Option<String> {
+    let objects = with_objects(folder, next, code);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    with_bytes(&header, objects.as_deref().unwrap_or(code)).or(objects)
+}
+
+fn with_bytes(header: &str, code: &str) -> Option<String> {
+    let own: BTreeSet<String> = items(code).into_iter().map(|i| i.key).collect();
+    let added: String = items(header)
+        .iter()
+        .filter_map(|i| Some((i.key.strip_prefix("decl ").filter(|_| !own.contains(&i.key))?, strip_comments(&header[i.start..i.end]))))
+        .filter(|(name, text)| name.starts_with("DAT_") && is_structure_variable(text) && used_as_array(code, name))
+        .map(|(name, _)| format!("extern char {name}[];\n"))
+        .collect();
+    (!added.is_empty()).then(|| added + code)
+}
+
+/// Whether `declaration` is of a variable that is a structure itself (`extern CStr DAT_00501908;`),
+/// not a number, a pointer or an array.
+fn is_structure_variable(declaration: &str) -> bool {
+    const PLAIN: &[&str] = &["char", "short", "int", "long", "float", "double", "bool", "unsigned", "signed", "void", "__int64"];
+    let d = declaration.trim();
+    d.starts_with("extern ") && !d.contains(['*', '[', '(', '&', '=']) && !identifiers(d).iter().any(|w| PLAIN.contains(w))
+}
+
+fn with_objects(folder: &Path, next: &Next, code: &str) -> Option<String> {
     if !code.contains("->lpVtbl") {
         return None;
     }
@@ -1273,7 +1426,16 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     let bare = |k: &str| k.rsplit("::").next().unwrap_or(k).to_string();
     // Left out without a word, FDNY's helpers came back as "undeclared identifier", and the models
     // gave up on what the author's own inline functions had made.
-    let helper = |i: &Item| i.kind == Kind::Definition && !wanted.iter().any(|w| bare(&i.key) == *w) && is_helper(&c[i.start..i.end]);
+    // One its class says is inline is, though its body doesn't: the decompiler writes a returned
+    // object's constructor so, and without it the first versions of FDNY's sub_483f20 and
+    // sub_45d250 had an undefined `R_0045d250::R_0045d250`.
+    let inline_in_class = |i: &Item| {
+        let Some((class, name)) = i.key.rsplit_once("::") else { return false };
+        let is_it = |k: &str| ["class ", "struct "].iter().any(|w| k.strip_prefix(w) == Some(class));
+        let text = all.iter().find(|d| is_it(&d.key) && c[d.start..d.end].contains('{')).map(|d| &c[d.start..d.end]);
+        text.is_some_and(|t| member_functions(t).iter().any(|m| m.name == name && is_helper(&m.text)))
+    };
+    let helper = |i: &Item| i.kind == Kind::Definition && !wanted.iter().any(|w| bare(&i.key) == *w) && (is_helper(&c[i.start..i.end]) || inline_in_class(i));
     let defined = || all.iter().filter(|i| i.kind == Kind::Definition);
     // A statement outside every function: told that it defined ten functions called `if`, FDNY's
     // builder gave the same answer again.
@@ -1299,11 +1461,21 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     if defs.is_empty() {
         defs = defined().collect();
     }
+    // The program's other functions, by the addresses their names carry: it has them, so written
+    // out beside the one asked for they are left out, and what is left is that one, under any name
+    // of its own (a constructor's). FDNY's model gave sub_435510 with four it calls, again and
+    // again, and was only told to declare them.
+    let ours: BTreeSet<u64> = wanted.iter().filter_map(|w| address_in_name(w)).collect();
+    let at = |i: &Item| address_in_name(&bare(&i.key));
+    let others: BTreeSet<usize> = defs.iter().filter(|i| at(i).is_some_and(|a| !ours.is_empty() && !ours.contains(&a))).map(|i| i.start).collect();
+    if defs.len() > others.len() {
+        defs.retain(|i| !others.contains(&i.start));
+    }
     let def = match defs.as_slice() {
         [] => return Err("It holds no function definition (a body in braces). Answer with the whole function: its declarations, then its definition.".into()),
         [one] => *one,
         many => {
-            let named: Vec<&&Item> = many.iter().filter(|d| wanted.iter().any(|w| bare(&d.key) == *w)).collect();
+            let named: Vec<&&Item> = many.iter().filter(|d| wanted.iter().any(|w| bare(&d.key) == *w) || at(d).is_some_and(|a| ours.contains(&a))).collect();
             let [one] = named.as_slice() else {
                 let names: Vec<String> = many.iter().map(|d| d.key.clone()).collect();
                 return Err(format!(
@@ -1317,7 +1489,7 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
         }
     };
     let symbol = bare(&def.key);
-    if symbol.is_empty() || !super::hybrid::symbol_ok(&symbol) {
+    if symbol.is_empty() || !super::hybrid::function_name_ok(&symbol) {
         return Err(format!("Its definition's name ({:?}) can't be read: write the function as `type name(parameters) {{ … }}`.", def.key));
     }
     let mut declarations = Vec::new();
@@ -1327,13 +1499,21 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     // and a pragma line of its own would lose its place.
     let mut packs: Vec<Option<u32>> = Vec::new();
     let mut pack: Option<u32> = None;
-    for i in all.iter().filter(|i| i.kind != Kind::Definition || (helper(i) && i.start != def.start)) {
+    // One left out is declared, unless its class does.
+    let left_out = |i: &Item| others.contains(&i.start) && i.start != def.start;
+    for i in all.iter().filter(|i| i.kind != Kind::Definition || (helper(i) && i.start != def.start) || left_out(i)) {
         let text = &c[i.start..i.end];
+        if left_out(i) {
+            if !i.key.contains("::") {
+                declarations.push((format!("decl {}", i.key), prototype_of(text)));
+            }
+            continue;
+        }
         if i.kind == Kind::Definition {
             if let Some((_, word)) = super::hybrid::assembly_in(text).into_iter().next() {
                 return Err(format!("Its helper {} has {word}: answer with C only.", i.key));
             }
-            declarations.push((kept_as(i), text.trim().to_string()));
+            declarations.push((kept_as(i, c), text.trim().to_string()));
             continue;
         }
         match i.kind {
@@ -1346,6 +1526,9 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
                     }
                     Some(Pack::Set(n)) => pack = n,
                     Some(Pack::Pop) => pack = packs.pop().flatten(),
+                    // Whether `memset` is written in place is the fixed flags' to say, so the line is
+                    // left out: refused, it cost FDNY's models four answers.
+                    None if text.trim_start_matches("#pragma").trim_start().starts_with("intrinsic") => {}
                     None => {
                         return Err(format!(
                             "It has `{}`: of the #pragma lines only #pragma pack is taken (a struct's layout); the compiler's flags are fixed.",
@@ -1377,6 +1560,14 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
         {
             renames.insert(name.to_string(), (at, text.clone()));
         }
+        // A function said to be `static` with no body here can't be compiled: a brief says so of one
+        // given its arguments in registers, and FDNY's models declared it so (sub_437710, thrice).
+        let bodiless = i.key.starts_with("decl ") && text.contains('(') && !text.contains(['{', '=']);
+        let own = all.iter().any(|d| d.kind == Kind::Definition && helper(d) && format!("decl {}", d.key) == i.key);
+        let text = match text.strip_prefix("static ") {
+            Some(plain) if bodiless && !own => plain.trim_start().to_string(),
+            _ => text,
+        };
         declarations.push((i.key.clone(), text));
     }
     let mut addresses: BTreeMap<String, u64> = identifiers(c).into_iter().filter_map(|w| address_in_name(w).map(|a| (w.to_string(), a))).collect();
@@ -1436,7 +1627,7 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
     let mut kept: Vec<(String, String)> = items(old)
         .into_iter()
         .filter(|i| !(i.kind == Kind::Directive && (i.key.contains(GUARD) || i.key == "#endif")))
-        .map(|i| (kept_as(&i), old[i.start..i.end].trim().to_string()))
+        .map(|i| (kept_as(&i, old), old[i.start..i.end].trim().to_string()))
         .collect();
     // C++ has one type of a name, whether it is written `class` or `struct`: kept as two, FDNY's
     // CDebugStream was redefined and nothing that included matched.h compiled.
@@ -1474,10 +1665,26 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
 /// `items` (matched.h's declarations, by key) in their order, except that one comes after the
 /// others whose names it uses: an answer that changes a struct to use a type it adds keeps the
 /// struct where it was, before that type (FDNY's geRDriver_THandle came to use
-/// geRDriver_PixelFormat, added after it, and nothing built). Names that use each other keep
-/// their order.
-fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
-    let named = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()).unwrap_or("").to_string();
+/// geRDriver_PixelFormat, added after it, and nothing built). A type and a function that use each
+/// other are parted by a line that names the type first (`struct SmartOwner;`, which FDNY's
+/// sub_483f20 left out); others that do keep their order.
+fn used_first(mut items: Vec<(String, String)>) -> Vec<(String, String)> {
+    while let Err(first) = in_order_of_use(&items) {
+        items.push(first);
+    }
+    in_order_of_use(&items).unwrap_or_default().into_iter().filter_map(|i| items.get(i).cloned()).collect()
+}
+
+/// The order [`used_first`] puts `items` in, or the line to add that breaks a circle in it.
+fn in_order_of_use(items: &[(String, String)]) -> Result<Vec<usize>, (String, String)> {
+    let named = |key: &str| {
+        let word = key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()).unwrap_or("");
+        // A constructor or destructor written outside its class isn't the class, which it needs:
+        // by one name, FDNY's `ScriptStr::~ScriptStr()` was put 500 lines above ScriptStr.
+        let full = key.rsplit(' ').next().unwrap_or(key);
+        let class = full.rsplit_once("::").map(|(c, _)| c.rsplit("::").next().unwrap_or(c));
+        if class == Some(word) { full.to_string() } else { word.to_string() }
+    };
     let names: Vec<String> = items.iter().map(|(k, _)| named(k)).collect();
     // The names each one uses that others declare. A name counts as declared once any of its
     // declarations is in place: a forward `typedef struct X X;` is enough for a pointer to it, so
@@ -1495,6 +1702,22 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
                 .filter(|(j, n)| *j != i && !n.is_empty() && n != &&names[i] && words.contains(n.as_str()) && needs_declared(text, n))
                 .map(|(_, n)| (n.as_str(), holds_whole(text, n)))
                 .collect()
+        })
+        .collect();
+    // What one with a function's body uses it may look inside, and inside what a variable it uses
+    // is: whole types, where the order allows. FDNY's `GetEmptyStr`, which sets `g_EmptyStr.ref`,
+    // came after `struct CStrData;` and before what is in it, and no answer of sub_437890 built.
+    let wants: Vec<BTreeSet<(&str, bool)>> = items
+        .iter()
+        .zip(&uses)
+        .map(|((key, text), used)| {
+            let body = text.contains('{') && (["decl ", "inline "].iter().any(|k| key.starts_with(k)) || has_inline_bodies(text));
+            if !body {
+                return used.clone();
+            }
+            let variable = |j: usize, n: &str| names[j] == n && items[j].0.starts_with("decl ") && !items[j].1.contains('(');
+            let theirs = used.iter().flat_map(|(n, _)| (0..items.len()).filter(|&j| variable(j, n)).flat_map(|j| &uses[j]));
+            used.iter().chain(theirs).map(|(n, _)| (*n, true)).collect()
         })
         .collect();
     // The definitions with a body, which a whole value needs where there is one.
@@ -1516,7 +1739,18 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
         of().any(|((_, p), w)| *p && (*w || !whole_only))
     };
     while order.len() < items.len() {
-        let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|n| declared(&placed, *n)));
+        let first = |need: &[BTreeSet<(&str, bool)>]| (0..items.len()).find(|&i| !placed[i] && need[i].iter().all(|n| declared(&placed, *n)));
+        let ready = first(&wants).or_else(|| first(&uses));
+        if ready.is_none()
+            && let Some(i) = (0..items.len()).find(|&i| {
+                let by_name = |j: usize| j != i && !placed[j] && uses[j].contains(&(names[i].as_str(), false));
+                let named_first = names.iter().zip(&whole).any(|(n, w)| *n == names[i] && !w);
+                !placed[i] && whole[i] && !items[i].0.starts_with("typedef ") && !named_first && (0..items.len()).any(by_name)
+            })
+        {
+            let kind = items[i].0.split(' ').next().unwrap_or("struct");
+            return Err((format!("fwd {kind} {}", names[i]), format!("{kind} {};", names[i])));
+        }
         // Names that use each other with nothing to break the circle: the one with the fewest
         // names still to come goes next (the first of those).
         let next =
@@ -1524,8 +1758,7 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
         placed[next] = true;
         order.push(next);
     }
-    let mut items: Vec<Option<(String, String)>> = items.into_iter().map(Some).collect();
-    order.into_iter().filter_map(|i| items[i].take()).collect()
+    Ok(order)
 }
 
 /// Whether the type `text` has a member or a base that is a whole `name` (`Vec3 at;`,
@@ -2616,7 +2849,7 @@ pub(super) fn splice_text(text: &str, header: &str, names: &[String], asm_file: 
             None => format!("{INCLUDE_LINE}\n{out}"),
         };
     }
-    let (header, changed) = merge_header(header, &with_own_prototype(answer));
+    let (header, changed) = merge_header(&with_own_return(header, answer), &with_own_prototype(answer));
     Some((out, header, changed))
 }
 
@@ -2634,6 +2867,83 @@ fn with_own_prototype(answer: &Answer) -> Vec<(String, String)> {
     decls
 }
 
+/// Declare a class's function in its class as the answer defines it, where the class (the answer's
+/// or matched.h's) doesn't have it so. Only one named by its address: there is one of those, so what
+/// it is declared to take is a guess the definition settles. One in twenty of FDNY's failed answers
+/// was refused for this alone, and seven of its local models' first 23.
+pub fn declare_in_class(folder: &Path, answer: &mut Answer) {
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    declared_in_class(&header, answer);
+}
+
+fn declared_in_class(header: &str, answer: &mut Answer) -> Option<()> {
+    let head = strip_comments(answer.definition.split('{').next().unwrap_or_default()).split_whitespace().collect::<Vec<_>>().join(" ");
+    // What a constructor starts its members with isn't its declaration; it has no address in its name.
+    let (before, rest) = head.split_once('(')?;
+    let (typed, name) = before.trim_end().rsplit_once("::")?;
+    address_in_name(name)?;
+    let class = typed.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?;
+    let returns = typed[..typed.len() - class.len()].trim().trim_end_matches("__thiscall").trim();
+    if returns.is_empty() {
+        return None;
+    }
+    let is_it = |k: &str, text: &str| text.contains('{') && ["class ", "struct "].iter().any(|w| k.strip_prefix(w) == Some(class));
+    let given = answer.declarations.iter().position(|(k, text)| is_it(k, text));
+    let (key, text) = match given {
+        Some(n) => answer.declarations[n].clone(),
+        None => items(header).into_iter().map(|i| (i.key.clone(), header[i.start..i.end].to_string())).find(|(k, text)| is_it(k, text))?,
+    };
+    let members = member_functions(&text);
+    let said = format!("{returns} {name}({rest}");
+    if members.iter().any(|m| m.name == name && parameter_types(&m.text) == parameter_types(&said)) {
+        return None;
+    }
+    let new = match members.iter().find(|m| m.name == name && text.matches(&m.text).count() == 1) {
+        Some(m) => text.replacen(&m.text, &format!("{}{said}", if m.text.starts_with("virtual ") { "virtual " } else { "" }), 1),
+        // Its body may be in the class.
+        None if identifiers(&text).contains(name) => return None,
+        None => {
+            let end = text.rfind('}')?;
+            format!("{}public: {said}; {}", &text[..end], &text[end..])
+        }
+    };
+    match given {
+        Some(n) => answer.declarations[n].1 = new,
+        None => answer.declarations.push((key, new)),
+    }
+    Some(())
+}
+
+/// `header` with what the answer's function returns, when that is a class's, as its definition says:
+/// the class came from an earlier answer's guess, and one that corrected it didn't compile (FDNY's
+/// CRocRender::sub_494ad0, an `int` that two answers made a `char` and a `bool`). Where the answer
+/// gives the class itself, that says it.
+fn with_own_return(header: &str, answer: &Answer) -> String {
+    let head = strip_comments(answer.definition.split('{').next().unwrap_or_default()).split_whitespace().collect::<Vec<_>>().join(" ");
+    let own = || {
+        let (before, _) = head.split_once('(')?;
+        let (typed, name) = before.trim_end().rsplit_once("::")?;
+        let class = typed.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?;
+        let returns = typed[..typed.len() - class.len()].trim().trim_end_matches("__thiscall").trim();
+        let is_it = |k: &str| ["class ", "struct "].iter().any(|w| k.strip_prefix(w) == Some(class));
+        if returns.is_empty() || answer.declarations.iter().any(|(k, _)| is_it(k)) {
+            return None;
+        }
+        let i = items(header).into_iter().find(|i| is_it(&i.key) && header[i.start..i.end].contains('{'))?;
+        let text = &header[i.start..i.end];
+        let m = member_functions(text).into_iter().find(|m| m.name == name && parameter_types(&m.text) == parameter_types(&head))?;
+        let at = m.text.find(&format!("{name}("))?;
+        let said = m.text[..at].trim();
+        let kept = if said.starts_with("virtual ") { "virtual " } else { "" };
+        if said.trim_start_matches("virtual ") == returns || !text.contains(&m.text) {
+            return None;
+        }
+        let class = text.replacen(&m.text, &format!("{kept}{returns} {}", &m.text[at..]), 1);
+        Some(format!("{}{class}{}", &header[..i.start], &header[i.end..]))
+    };
+    own().unwrap_or_else(|| header.to_string())
+}
+
 /// Whether `name` is a function's own copy of a shared one.
 fn own_copy(name: &str) -> bool {
     super::hybrid::shared_name(name) != name
@@ -2645,7 +2955,11 @@ fn own_copy(name: &str) -> bool {
 /// is the same function, and the others keep the declarations they were written with. For an answer
 /// that doesn't hold up beside them: the shared ones are earlier answers' guesses, and FDNY's
 /// functions each needed another CString. None when it changed nothing that can have a copy.
-pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String], code: &str) -> Option<String> {
+///
+/// `itself`: the function goes by a name of its own too, where what it takes or returns is what
+/// changed: FDNY's sub_450a70 calls sub_483f20 as an earlier answer guessed it, and every answer
+/// that said what sub_483f20 really takes was undone for breaking it.
+pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String], code: &str, itself: bool) -> Option<String> {
     const COPIED: &[&str] = &["class", "struct", "union", "enum", "typedef", "decl", "#define", "fwd"];
     let named = |key: &str| -> Option<String> {
         let (kind, _) = key.split_once(' ')?;
@@ -2655,7 +2969,7 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
         (COPIED.contains(&kind) && its_own && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| name.to_string())
     };
     let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
-    let shared: BTreeSet<String> = items(&header).iter().filter_map(|i| named(&kept_as(i))).collect();
+    let shared: BTreeSet<String> = items(&header).iter().filter_map(|i| named(&kept_as(i, &header))).collect();
     // The function itself has one name.
     let mut its = names_of(folder, next);
     its.push(answer.symbol.clone());
@@ -2665,16 +2979,31 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
     let mut own: BTreeSet<String> = changed.iter().filter_map(|k| named(k)).filter(|n| given.contains(n) && !its.contains(n)).collect();
     // What it uses and doesn't repeat: a class based on a changed one, or a function that takes
     // one, is no use to it unless it goes by the copy too.
-    let unsaid: Vec<(String, &str)> = reached(&header, code).into_iter().filter_map(|(i, text)| Some((named(&kept_as(&i))?, text))).collect();
+    let unsaid: Vec<(String, &str)> = reached(&header, code).into_iter().filter_map(|(i, text)| Some((named(&kept_as(&i, &header))?, text))).collect();
+    // A variable the answer gives another type: matched.h's own code is written for the one it has,
+    // and stays with it. A draft's `char DAT_00501908[]` was put into FDNY's string class, which
+    // no longer compiled. Unless its type has a copy: that code has one too, and takes the variable's.
+    let variables: BTreeMap<String, &str> = answer
+        .declarations
+        .iter()
+        .filter(|(k, text)| k.starts_with("decl ") && !text.contains('('))
+        .filter_map(|(k, text)| Some((named(k)?, text.as_str())))
+        .collect();
+    let types_of = |own: &BTreeSet<String>| -> BTreeSet<String> {
+        let stays = |n: &String| variables.get(n).is_some_and(|text| !identifiers(text).iter().any(|w| w != n && own.contains(*w)));
+        own.iter().filter(|n| !stays(n)).cloned().collect()
+    };
     loop {
+        let types = types_of(&own);
         let uses = |text: &str| identifiers(text).iter().any(|w| own.contains(*w));
+        let uses_type = |text: &str| identifiers(text).iter().any(|w| types.contains(*w));
         let more: Vec<String> = answer
             .declarations
             .iter()
             .filter_map(|(k, text)| named(k).map(|n| (n, text.as_str())))
-            .filter(|(n, _)| shared.contains(n))
-            .chain(unsaid.iter().map(|(n, text)| (n.clone(), *text)))
-            .filter(|(n, text)| !own.contains(n) && !its.contains(n) && uses(text))
+            .filter(|(n, text)| shared.contains(n) && uses(text))
+            .chain(unsaid.iter().map(|(n, text)| (n.clone(), *text)).filter(|(_, text)| uses_type(text)))
+            .filter(|(n, _)| !own.contains(n) && !its.contains(n))
             .map(|(n, _)| n)
             .collect();
         if more.is_empty() {
@@ -2682,12 +3011,21 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
         }
         own.extend(more);
     }
+    let own_key = format!("decl {}", answer.symbol);
+    if itself {
+        // A class's function is called through its class, and one renamed already gains nothing.
+        let plain = !answer.definition.split('(').next().unwrap_or_default().contains("::");
+        if !plain || own_copy(&answer.symbol) || !changed.contains(&own_key) {
+            return None;
+        }
+        own.insert(answer.symbol.clone());
+    }
     if own.is_empty() {
         return None;
     }
-    let mut whole: String = unsaid.iter().filter(|(n, _)| own.contains(n)).map(|(_, text)| format!("{text}\n\n")).collect();
-    whole.push_str(code);
-    Some(renamed(&whole, &own, &format!("{}{:x}", super::hybrid::OWN_COPY, next.entry)))
+    let suffix = format!("{}{:x}", super::hybrid::OWN_COPY, next.entry);
+    let copied: String = unsaid.iter().filter(|(n, _)| own.contains(n)).map(|(_, text)| format!("{text}\n\n")).collect();
+    Some(renamed(&copied, &types_of(&own), &suffix) + &renamed(code, &own, &suffix))
 }
 
 /// `code` with `suffix` after each of `names` in it, except in comments, strings and #includes.
@@ -2724,6 +3062,14 @@ fn renamed(code: &str, names: &BTreeSet<String>, suffix: &str) -> String {
 /// A build's words for the model that wrote `code`, which knows its declarations by their own names.
 pub fn without_own_copies(text: &str, entry: u64) -> String {
     text.replace(&format!("{}{entry:x}", super::hybrid::OWN_COPY), "")
+}
+
+/// The function's best C (`best`) by the names an answer written as `code` knows it by: its first
+/// session was shown it before its declarations had copies of their own. By those, an answer that
+/// left out `extern char DAT_00501908[]` as shown had matched.h's structure of that name instead,
+/// and one for FDNY's sub_4758f0 didn't compile.
+pub fn as_first_shown(best: &str, code: &str, entry: u64) -> String {
+    if code.contains(&format!("{}{entry:x}", super::hybrid::OWN_COPY)) { best.to_string() } else { without_own_copies(best, entry) }
 }
 
 /// Record `next`'s C in hybrid.json: built from `source` under `symbol`, with `symbols` added.
@@ -2808,14 +3154,16 @@ fn address_of(table: &BTreeMap<u64, Named>, bare: &str) -> Option<u64> {
 /// (`~CString(); /* 0x4011c0 */`), by qualified name (`CString::~CString`), where the program has a
 /// function: a constructor or destructor can't carry its address in its name, and without this
 /// FDNY's models had no way to call one, so their C failed to link answer after answer. Overloads
-/// given different addresses keep them all.
-fn member_addresses(header: &str, table: &BTreeMap<u64, Named>) -> BTreeMap<String, BTreeSet<u64>> {
-    let mut found: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+/// given different addresses keep them all, each with how its parameters end a decorated name.
+fn member_addresses(header: &str, table: &BTreeMap<u64, Named>) -> BTreeMap<String, Vec<(u64, Option<String>)>> {
+    let mut found: BTreeMap<String, Vec<(u64, Option<String>)>> = BTreeMap::new();
     for i in items(header) {
         let Some(class) = ["class ", "struct ", "union "].iter().find_map(|k| i.key.strip_prefix(k)) else { continue };
         for m in member_functions(&header[i.start..i.end]) {
             if let Some(a) = m.address.filter(|a| table.contains_key(a)) {
-                found.entry(format!("{class}::{}", m.name)).or_default().insert(a);
+                // The call operator's own brackets aren't its parameters'.
+                let takes = parameter_types(&m.text.replacen("operator()", "operator", 1));
+                found.entry(format!("{class}::{}", m.name)).or_default().push((a, decorated_end(class, &takes)));
             }
         }
     }
@@ -2869,7 +3217,7 @@ fn member_functions(text: &str) -> Vec<Member> {
                 let own = member[own..].split_whitespace().collect::<Vec<_>>().join(" ");
                 let name =
                     own.split_once('(').and_then(|(head, _)| head.trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '~')).next());
-                if let Some(name) = name.filter(|n| !n.is_empty()).map(str::to_string) {
+                if let Some(name) = operator_in(&own).or_else(|| name.filter(|n| !n.is_empty()).map(str::to_string)) {
                     found.push(Member { name, address: address_after(&text[at + 1..]), text: own });
                 }
                 member.clear();
@@ -2880,6 +3228,99 @@ fn member_functions(text: &str) -> Vec<Member> {
         at += 1;
     }
     found
+}
+
+/// The operators a class has as functions, by their code in a Microsoft C++ name (`??6X@@…` is
+/// `X::operator<<`).
+const OPERATORS: &[(char, &str)] = &[
+    ('4', "="),
+    ('5', ">>"),
+    ('6', "<<"),
+    ('7', "!"),
+    ('8', "=="),
+    ('9', "!="),
+    ('A', "[]"),
+    ('C', "->"),
+    ('D', "*"),
+    ('E', "++"),
+    ('F', "--"),
+    ('G', "-"),
+    ('H', "+"),
+    ('I', "&"),
+    ('K', "/"),
+    ('L', "%"),
+    ('M', "<"),
+    ('N', "<="),
+    ('O', ">"),
+    ('P', ">="),
+    ('R', "()"),
+    ('X', "*="),
+    ('Y', "+="),
+    ('Z', "-="),
+];
+
+/// The operator a member's declaration declares (`operator<<`), if it is one of [`OPERATORS`].
+fn operator_in(declaration: &str) -> Option<String> {
+    let (_, after) = declaration.split_once("operator")?;
+    let after = after.trim_start();
+    let sign = if after.starts_with("()") { "()" } else { after.split_once('(')?.0.trim_end() };
+    OPERATORS.iter().any(|(_, o)| *o == sign).then(|| format!("operator{sign}"))
+}
+
+/// A decorated name's function with its class (`X::~X`, `X::operator<<`).
+fn member_name(decorated: &str) -> Option<String> {
+    if let Some(rest) = decorated.strip_prefix("??")
+        && let Some((_, sign)) = OPERATORS.iter().find(|(c, _)| rest.starts_with(*c))
+    {
+        let class = super::hybrid::msvc_qualified(&format!("?{}", &rest[1..]))?;
+        return Some(format!("{class}::operator{sign}"));
+    }
+    super::hybrid::msvc_qualified(decorated)
+}
+
+/// Where a decorated name has `U` for a struct and `V` for a class, which a parameter's text
+/// doesn't tell.
+const CLASS_OR_STRUCT: char = '\u{1}';
+
+/// How the decorated name of a function of `class` ends when it takes `types` ([`parameter_types`]),
+/// `constchar*,int` is `PBDH@Z`. None for a type it can't say.
+fn decorated_end(class: &str, types: &str) -> Option<String> {
+    fn one(class: &str, t: &str) -> Option<String> {
+        const PLAIN: &[(&str, &str)] = &[
+            ("bool", "_N"),
+            ("char", "D"),
+            ("signedchar", "C"),
+            ("unsignedchar", "E"),
+            ("short", "F"),
+            ("unsignedshort", "G"),
+            ("int", "H"),
+            ("unsignedint", "I"),
+            ("unsigned", "I"),
+            ("long", "J"),
+            ("unsignedlong", "K"),
+            ("float", "M"),
+            ("double", "N"),
+            ("void", "X"),
+        ];
+        for (sign, code) in [('*', 'P'), ('&', 'A')] {
+            if let Some(to) = t.strip_suffix(sign) {
+                let bare = to.strip_prefix("const").filter(|b| !b.ends_with(['*', '&']));
+                return Some(format!("{code}{}{}", if bare.is_some() { 'B' } else { 'A' }, one(class, bare.unwrap_or(to))?));
+            }
+        }
+        let t = ["const", "struct", "class"].iter().fold(t, |t, k| t.strip_prefix(k).unwrap_or(t));
+        if let Some((_, code)) = PLAIN.iter().find(|(p, _)| *p == t) {
+            return Some((*code).to_string());
+        }
+        // The class's own name is already in the decorated one, which then says only which it was.
+        let plain = !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        plain.then(|| if t == class { format!("{CLASS_OR_STRUCT}0@") } else { format!("{CLASS_OR_STRUCT}{t}@@") })
+    }
+    if types.is_empty() {
+        return Some("XZ".into());
+    }
+    let codes: Option<String> = types.split(',').map(|t| one(class, t)).collect();
+    codes.map(|c| c + "@Z")
 }
 
 /// A member function's parameters' types, as far as their text says them: names and defaults left
@@ -2923,9 +3364,22 @@ fn with_members_of(class: &str, old: &str, new: &str) -> String {
     text + &new[close..]
 }
 
-/// The addresses matched.h's classes give the member function `decorated` names, if any.
-fn member_address<'a>(members: &'a BTreeMap<String, BTreeSet<u64>>, decorated: &str) -> Option<&'a BTreeSet<u64>> {
-    members.get(&super::hybrid::msvc_qualified(decorated)?)
+/// The addresses matched.h's classes give the member function `decorated` names, if any: of
+/// overloads, the one that takes what `decorated` says, where that tells them apart (FDNY's
+/// ErrorReporter has two `operator<<` the program calls).
+fn member_address(members: &BTreeMap<String, Vec<(u64, Option<String>)>>, decorated: &str) -> Option<BTreeSet<u64>> {
+    let given = members.get(&member_name(decorated)?)?;
+    let all: BTreeSet<u64> = given.iter().map(|(a, _)| *a).collect();
+    if all.len() < 2 {
+        return Some(all);
+    }
+    let fits = |end: &str| {
+        let mut name = decorated.chars().rev();
+        end.chars().rev().all(|e| name.next().is_some_and(|d| d == e || (e == CLASS_OR_STRUCT && matches!(d, 'U' | 'V'))))
+    };
+    let longest = given.iter().filter_map(|(_, e)| e.as_deref().filter(|e| fits(e))).map(str::len).max();
+    let one: BTreeSet<u64> = given.iter().filter(|(_, e)| e.as_deref().is_some_and(|e| fits(e) && Some(e.len()) == longest)).map(|(a, _)| *a).collect();
+    Some(if one.len() == 1 { one } else { all })
 }
 
 /// Linking by the names the C really uses, done by small model mode: each name a failed link
@@ -2968,7 +3422,7 @@ pub fn unplaced(folder: &Path, undefined: &[String]) -> Vec<String> {
                 );
             }
             // A class's own function: names near it are no help, and how to say where it is.
-            if let Some((class, name)) = super::hybrid::msvc_qualified(u).as_deref().and_then(|q| q.rsplit_once("::")) {
+            if let Some((class, name)) = member_name(u).as_deref().and_then(|q| q.rsplit_once("::")) {
                 return if member_address(&members, u).is_some() {
                     format!("`{class}::{name}` has more than one address in its class, and overloads aren't told apart: give only the one this function calls.")
                 } else {
@@ -3309,6 +3763,163 @@ mod tests {
         );
     }
 
+    /// A function that sets what is inside a variable comes after what the variable is, not only
+    /// after its type is named.
+    #[test]
+    fn a_function_comes_after_the_types_it_looks_inside() {
+        let old = "struct S;\nextern S g; /* 0x3000 */\nstatic __inline S *Get() { g.ref = 2; return &g; }\nstruct S { int ref; };\n";
+        let (h, _) = merge_header(old, &[]);
+        assert!(h.find("struct S {") < h.find("*Get()"), "{h}");
+        assert_eq!(merge_header(&h, &[]).0, h);
+    }
+
+    /// A class whose destructor calls a function that takes the class: it is named before both.
+    #[test]
+    fn a_class_and_a_function_that_use_each_other_are_told_of_first() {
+        let c = "struct Own { int *p; ~Own() { sub_2000(this); } };\nvoid __fastcall sub_2000(Own *self); /* 0x2000 */\nint sub_1000() { Own o; return 1; }\n";
+        let (h, _) = merge_header("", &parse_answer(c, &["sub_1000"]).unwrap().declarations);
+        let at = |t: &str| h.find(t).unwrap_or_else(|| panic!("no {t} in {h}"));
+        assert!(at("struct Own;") < at("void __fastcall sub_2000") && at("void __fastcall sub_2000") < at("struct Own {"), "{h}");
+        assert_eq!(merge_header(&h, &[]).0, h, "once is enough");
+    }
+
+    /// A class's function named by its address is declared in its class as it is defined, whoever
+    /// gave the class; one of a name of its own may have another that takes something else.
+    #[test]
+    fn a_classs_function_is_declared_as_its_definition_says() {
+        let header = "class R {\n    int n;\npublic:\n    virtual int sub_1000(int a); /* 0x1000 */\n    int Get(int a);\n};\n";
+        let class = |code: &str, name: &str| {
+            let mut a = parse_answer(code, &[name]).unwrap();
+            declared_in_class(header, &mut a);
+            a.declarations.into_iter().find(|(k, _)| k == "class R").map(|(_, text)| text).unwrap_or_default()
+        };
+        let got = class("bool R::sub_1000(const char *text, int n)\n{\n    return text != 0;\n}\n", "sub_1000");
+        assert!(got.contains("virtual bool sub_1000(const char *text, int n); /* 0x1000 */") && got.contains("int Get(int a);"), "{got}");
+        let got = class("int R::sub_2000(R *other) { return other->n; }\n", "sub_2000");
+        assert!(got.contains("public: int sub_2000(R *other); }"), "{got}");
+        let got = class("class R { int n; };\nint R::sub_2000(R *other) { return other->n; }\n", "sub_2000");
+        assert!(got.contains("public: int sub_2000(R *other); }") && !got.contains("Get"), "{got}");
+        assert_eq!(class("int R::sub_1000(int b) { return b; }\n", "sub_1000"), "");
+        assert_eq!(class("int R::Get(char *a) { return a != 0; }\n", "Get"), "");
+    }
+
+    /// A class's function that an answer gives another return type has it in the class too, unless
+    /// the answer gives the class; one that takes something else is another function.
+    #[test]
+    fn a_classs_function_returns_what_its_definition_says() {
+        let header = "class R {\npublic:\n    virtual int sub_1000(const char *a); /* 0x1000 */\n    int sub_2000(int n);\n};\n";
+        let with = |c: &str| with_own_return(header, &parse_answer(c, &["sub_1000", "sub_2000"]).unwrap());
+        let got = with("bool R::sub_1000(const char *text)\n{\n    return text != 0;\n}\n");
+        assert!(got.contains("virtual bool sub_1000(const char *a); /* 0x1000 */") && got.contains("int sub_2000(int n);"), "{got}");
+        assert_eq!(with("char R::sub_2000(char n) { return n; }\n"), header);
+        assert_eq!(with("class R { public: bool sub_1000(const char *a); };\nbool R::sub_1000(const char *a) { return a != 0; }\n"), header);
+    }
+
+    /// A function imported from a library goes by its own name, not by its first parameter's type:
+    /// four of FDNY's engine calls were each `decl int`, so one was kept, and `int` had a copy.
+    #[test]
+    fn an_imported_function_goes_by_its_name() {
+        let c = "extern \"C\" __declspec(dllimport) void Add(int, ...);\nextern \"C\" __declspec(dllimport) int __fastcall Make(int);\n__declspec( dllimport ) int count;\n__declspec(noinline) static int Help(int a) { return a; }\nint odd __attribute__((aligned(4)));\n__declspec\n";
+        let keys: Vec<String> = items(c).into_iter().map(|i| i.key).collect();
+        assert_eq!(keys[..5], ["decl Add", "decl Make", "decl count", "Help", "decl odd"], "{keys:?}");
+        let c = "typedef void (Target::*Method)(int, int);\nextern void (Target::*DAT_004dc038)(int);\n";
+        let keys: Vec<String> = items(c).into_iter().map(|i| i.key).collect();
+        assert_eq!(keys, ["typedef Method", "decl DAT_004dc038"]);
+    }
+
+    /// A list of declarations cut short ends in words that aren't C, and with a character of more
+    /// than one byte before a bracket: reading a brief's stopped an FDNY run.
+    #[test]
+    fn a_list_cut_short_is_read_without_a_panic() {
+        for tail in ["… (483 more bytes not shown)", "…(", "é::é(…é) { }", "S::S(…) { }"] {
+            let text = format!("struct T {{ int a; }};\n{tail}\n");
+            assert!(items(&text).iter().any(|i| i.key == "struct T"), "{tail}");
+            let _ = merge_header(&text, &[]);
+        }
+    }
+
+    /// A class's constructors written after it are each kept, and one written again, whatever its
+    /// parameter is called, takes the place of the one before.
+    #[test]
+    fn a_classes_functions_of_one_name_are_each_kept() {
+        let class = "class S { public: S(); S(const char *s); S(const S &s); char *p; };";
+        let rest = "inline S::S() { p = 0; }\ninline S::S(const S &s) { p = s.p; }";
+        let answer = |from: &str| format!("{class}\n{rest}\ninline S::S(const char *{from}) {{ p = (char *){from}; }}\nvoid sub_1000() {{ S s(\"a\"); }}\n");
+        let one = parse_answer(&answer("s"), &["sub_1000"]).unwrap();
+        let (h, _) = merge_header("", &one.declarations);
+        assert_eq!(h.matches("inline S::S(").count(), 3, "{h}");
+        let (again, _) = merge_header(&h, &parse_answer(&answer("text"), &["sub_1000"]).unwrap().declarations);
+        assert!(again.matches("inline S::S(").count() == 3 && again.contains("(char *)text"), "{again}");
+    }
+
+    /// A destructor is a function like any other: FDNY's sub_42b9e0 is one, and each answer that
+    /// wrote it so was refused for its name. Its object has it decorated.
+    #[test]
+    fn a_destructor_can_be_the_function() {
+        let a = parse_answer("class Box { public: int *p; ~Box(); };\nBox::~Box()\n{\n    *p = 0;\n}\n", &["sub_1000"]).unwrap();
+        assert_eq!(a.symbol, "~Box");
+        let defined = ["??0Box@@QAE@XZ", "??1Box@@QAE@XZ", "??1Other@@QAE@XZ"].map(String::from);
+        assert_eq!(super::super::hybrid::object_name("_~Box", "~Box", &defined), "??1Box@@QAE@XZ");
+        assert!(definition_in("Box::Box() { }\nBox::~Box() { p = 0; }\n", &["~Box".to_string()]).is_some_and(|t| t.contains("p = 0")));
+    }
+
+    /// A function its class declares inline is a helper, though its body doesn't say so.
+    #[test]
+    fn a_function_inline_in_its_class_is_a_helper() {
+        let c = "struct R { int w; __forceinline R(int a); };\nR::R(int a)\n{\n    w = a;\n}\nR sub_1000(int a)\n{\n    return R(a);\n}\n";
+        let a = parse_answer(c, &["sub_1000"]).unwrap();
+        assert_eq!(a.symbol, "sub_1000");
+        assert!(a.declarations.iter().any(|(_, t)| t.starts_with("R::R(int a)") && t.contains("w = a;")), "{:?}", a.declarations);
+    }
+
+    /// A constructor that leaves out its class, which was shown, is lent it; one that gives it isn't.
+    #[test]
+    fn a_constructor_is_lent_the_class_it_leaves_out() {
+        let shown = "class Box { public: int n; Box(int a); };\n";
+        let lent = with_shown(shown, "", "Box::Box(int a)\n{\n    n = a;\n}\n");
+        assert!(lent.contains("class Box {") && lent.contains("n = a;"), "{lent}");
+        let whole = "class Box { public: int m; Box(int a); };\nBox::Box(int a) { m = a; }\n";
+        assert_eq!(with_shown(shown, "", whole), whole);
+        // The function itself, shown as it was, isn't lent beside the answer's, whatever it takes.
+        let shown = "class Box { public: int n; int sub_1000(int a); };\nint Box::sub_1000(int a) { return n; }\n";
+        let lent = with_shown(shown, "", "int Box::sub_1000(char a)\n{\n    return n + a;\n}\n");
+        assert!(lent.contains("class Box {") && lent.matches("Box::sub_1000").count() == 1 && lent.contains("n + a"), "{lent}");
+        assert!(parse_answer(&lent, &["sub_1000"]).is_ok(), "{lent}");
+        let lent = with_shown(shown, "", "class Crate { public: int n; int sub_00001000(int a); };\nint Crate::sub_00001000(int a) { return a; }\n");
+        assert!(!lent.contains("Box::sub_1000"), "{lent}");
+        // Nor one that was of no class, or is of none now.
+        let plain = "int sub_1000(int a) { return 7; }\n";
+        let member = "class Crate { public: int sub_00001000(int a); };\nint Crate::sub_00001000(int a) { return a; }\n";
+        for (shown, code) in [(plain, member), (member, plain)] {
+            assert!(parse_answer(&with_shown(shown, "", code), &["sub_1000"]).is_ok_and(|a| code.contains(a.definition.trim())), "{code}");
+        }
+    }
+
+    /// A function declared `static` without its body is declared plainly; one with a body in the
+    /// answer, and a variable, stay as they are.
+    #[test]
+    fn a_static_declaration_without_a_body_is_a_plain_one() {
+        let c = "static int sub_2000(int a, char *b);\nstatic int help(int a);\nstatic int count;\nstatic int help(int a) { return a; }\nint sub_1000(int a) { return sub_2000(help(a), 0) + count; }\n";
+        let a = parse_answer(c, &["sub_1000"]).unwrap();
+        let kept: Vec<&str> = a.declarations.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(kept[..3], ["int sub_2000(int a, char *b);", "static int help(int a);", "static int count;"], "{kept:?}");
+    }
+
+    /// The program's other functions written out beside the one asked for are left out, a plain one
+    /// declared; without an address in its name another function is still refused.
+    #[test]
+    fn the_programs_other_functions_in_an_answer_are_left_out() {
+        let class = "class R { public: void sub_2000(int a); R(int n); int n; };\n";
+        let c = format!("{class}void R::sub_2000(int a) {{ n = a; }}\nint sub_00003000(int a) {{ return a; }}\nR::R(int a) {{ sub_2000(sub_00003000(a)); }}\n");
+        let a = parse_answer(&c, &["sub_1000"]).unwrap();
+        assert_eq!((a.symbol.as_str(), a.definition.contains("sub_2000(sub_00003000(a))")), ("R", true));
+        let kept: Vec<&str> = a.declarations.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(kept.contains(&"int sub_00003000(int a);") && !kept.iter().any(|t| t.contains("n = a")), "{kept:?}");
+        assert!(parse_answer("int help(int a) { return a; }\nint sub_1000(int a) { return help(a); }\n", &["f"]).is_err());
+        // Its own address spelled in full is its own.
+        assert_eq!(parse_answer("int f(void) { return 1; }\nint sub_00001000(void) { return 0; }", &["sub_1000"]).unwrap().symbol, "sub_00001000");
+    }
+
     /// An answer is its function's definition and the declarations it needs; another function
     /// defined, an INCLUDE_ASM line, a #pragma or no body at all is refused with why.
     #[test]
@@ -3344,6 +3955,8 @@ mod tests {
         assert!(parse_answer(&with.replace("*d = *s;", "__asm { nop }"), &["f"]).unwrap_err().contains("__asm"));
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));
         assert!(parse_answer("#pragma optimize(\"\", off)\nint f(void) { return 0; }", &["f"]).unwrap_err().contains("#pragma"));
+        let plain = parse_answer("int g;\n#pragma intrinsic(memset)\nint f(void) { return g; }", &["f"]).unwrap();
+        assert_eq!(plain.declarations.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["int g;"]);
         // A struct declared under #pragma pack keeps its packing, wrapped round its own
         // declaration; one after the pop doesn't, and the pragma lines aren't declarations.
         let packed = parse_answer(
@@ -3392,6 +4005,7 @@ mod tests {
         assert_eq!(with_variable_arguments("void Log(const char *, char *);", 1).as_deref(), Some("void Log(const char *, ...);"));
         assert_eq!(with_variable_arguments("void Log(const char *, ...);", 1), None);
         assert_eq!(with_variable_arguments("void Log(void);", 1), None);
+        assert_eq!(with_variable_arguments("void *operator new(unsigned int);", 1), None);
     }
 
     /// An answer's own copies are named after its function wherever it uses them, with what it
@@ -3406,11 +4020,27 @@ mod tests {
         let code = "#include <Str.h>\nclass Str { char *p; ~Str(); /* 0x43d400 */ };\nvoid sub_43d300(Str *s);\nstruct Other { int o; };\nint sub_43d330(Str *s) { sub_43d300(s); return \"Str\"[0]; /* Str */ }\n";
         let n = next(d.path());
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
-        let own = own_copies(d.path(), &n, &a, &["class Str".into(), "decl sub_43d330".into()], code).unwrap();
+        let own = own_copies(d.path(), &n, &a, &["class Str".into(), "decl sub_43d330".into()], code, false).unwrap();
         assert!(own.contains("class Str_in_sub_43d330 {") && own.contains("~Str_in_sub_43d330();") && own.contains("#include <Str.h>"), "{own}");
         assert!(own.contains("void sub_43d300_in_sub_43d330(Str_in_sub_43d330 *s);") && own.contains("{ sub_43d300_in_sub_43d330(s);"), "{own}");
         assert!(own.contains("struct Other {") && own.contains("int sub_43d330(") && own.contains("\"Str\"[0]; /* Str */"), "{own}");
         assert_eq!(without_own_copies(&own, 0x43d330), code);
+        // An answer to that which leaves the type out has it as it was shown, not matched.h's.
+        let header = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
+        let bare = "int sub_43d330(Str *s) { return s == 0; }\n";
+        let class = "class Str { char *p; ~Str();";
+        let lent = with_shown(&as_first_shown(&own, bare, 0x43d330), &header, bare);
+        assert!(lent.contains(class), "{lent}");
+        // Data shown as bytes that matched.h has as a structure is whichever the answer uses it as.
+        let (given, shown) = ("struct Data { int n; };\nextern Data DAT_00501908;\n", "extern char DAT_00501908[];\n");
+        let lends = |c: &str| with_shown(shown, given, c).contains("char DAT_00501908[]");
+        // Shown only the structure, an answer that means the bytes has them too.
+        let bytes = |c: &str| with_bytes(given, c).is_some_and(|c| c.starts_with("extern char DAT_00501908[];\n"));
+        assert!(bytes("void f(void) { *(int *)DAT_00501908 = 2; }") && !bytes("void f(void) { DAT_00501908.n = 2; }"));
+        assert!(!bytes("extern char DAT_00501908[];\nvoid f(void) { *(int *)DAT_00501908 = 2; }"));
+        assert!(with_bytes("extern Data *DAT_00501908;\n", "void f(void) { *(int *)DAT_00501908 = 2; }").is_none());
+        assert!(lends("void f(void) { *(int *)DAT_00501908 = 2; g((Data *)DAT_00501908); }"));
+        assert!(!lends("void f(void) { DAT_00501908.n = 2; g((Data *)&DAT_00501908); }") && !lends("void f(void) { g(&DAT_00501908); }"));
         let a = parse_answer(&own, &["sub_43d330"]).unwrap();
         splice(d.path(), &n, &a).unwrap();
         let header = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
@@ -3419,16 +4049,29 @@ mod tests {
         assert_eq!(link.values().copied().collect::<Vec<_>>(), [0x43d400, 0x43d300]);
         scrape(d.path(), &n, &a).unwrap();
         assert!(name_table(d.path()).values().all(|n| !own_copy(&n.name)));
-        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code).is_none());
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code, false).is_none());
         let code = "class Str { char *p; };\nvoid *operator new(unsigned int n);\nint sub_43d330(void) { return new Str != 0; }\n";
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
         let changed: Vec<String> = a.declarations.iter().map(|(k, _)| k.clone()).collect();
-        let own = own_copies(d.path(), &n, &a, &changed, code).unwrap();
+        let own = own_copies(d.path(), &n, &a, &changed, code, false).unwrap();
         assert!(own.contains("operator new(") && own.contains("return new Str_in_sub_43d330"), "{own}");
         // One the harness declared for it has no copy: nothing in its C would declare that.
         let code = "int sub_43d330(void) { sub_43d300(0); return 1; }\n";
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
-        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code).is_none());
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code, false).is_none());
+        // What the function itself takes is another's guess: it goes by its own name, and the guess
+        // stays for the one that calls it so.
+        std::fs::write(d.path().join(HEADER), "int sub_43d330(char *s);\n").unwrap();
+        let code = "int sub_43d330(int a, int b) { return a ? b : sub_43d330(b, a); }\n";
+        let a = parse_answer(code, &["sub_43d330"]).unwrap();
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code, false).is_none());
+        let own = own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code, true).unwrap();
+        assert_eq!(own.matches("sub_43d330_in_sub_43d330(").count(), 2, "{own}");
+        let a = parse_answer(&own, &["sub_43d330"]).unwrap();
+        splice(d.path(), &n, &a).unwrap();
+        let header = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
+        assert!(header.contains("int sub_43d330(char *s);") && header.contains("int sub_43d330_in_sub_43d330(int a, int b);"), "{header}");
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330_in_sub_43d330".into()], &own, true).is_none(), "once");
     }
 
     #[test]
@@ -3635,9 +4278,37 @@ mod tests {
         std::fs::create_dir_all(d.path().join("include")).unwrap();
         std::fs::write(d.path().join(HEADER), header).unwrap();
         let a = parse_answer(&changed, &["sub_43d330"]).unwrap();
-        let own = own_copies(d.path(), &next(d.path()), &a, &["class Base".into()], &changed).unwrap();
+        let own = own_copies(d.path(), &next(d.path()), &a, &["class Base".into()], &changed, false).unwrap();
         assert!(own.contains("class Str_in_sub_43d330 : public Base_in_sub_43d330") && own.contains("    Str_in_sub_43d330 s;"), "{own}");
         assert!(own.contains("sub_43d300_in_sub_43d330(Str_in_sub_43d330 *s);") && !own.contains("Plain_in"), "{own}");
+        // A variable of another type leaves the class whose code uses it alone; one whose type has
+        // a copy takes the class along.
+        let header = "struct Data { int n; };\nextern Data g_none;\nclass Str { Data *p; public: Str() { p = &g_none; } };\n";
+        std::fs::write(d.path().join(HEADER), header).unwrap();
+        let copies = |code: &str, changed: &[String]| {
+            let a = parse_answer(code, &["sub_43d330"]).unwrap();
+            own_copies(d.path(), &next(d.path()), &a, changed, code, false).unwrap()
+        };
+        let own = copies("extern char g_none[];\nint sub_43d330(void)\n{\n    Str s;\n    return g_none[0];\n}\n", &["decl g_none".into()]);
+        assert!(own.contains("char g_none_in_sub_43d330[]") && !own.contains("Str_in"), "{own}");
+        let code = "struct Data { int n; int m; };\nextern Data g_none;\nint sub_43d330(void)\n{\n    Str s;\n    return g_none.m;\n}\n";
+        let own = copies(code, &["struct Data".into()]);
+        assert!(own.contains("p = &g_none_in_sub_43d330;") && own.contains("    Str_in_sub_43d330 s;"), "{own}");
+    }
+
+    /// A destructor written outside its class comes after it, wherever an answer put the class.
+    #[test]
+    fn a_destructor_outside_its_class_comes_after_it() {
+        let d = |k: &str, t: &str| (k.to_string(), t.to_string());
+        let items = vec![
+            d("inline () Str::~Str", "inline Str::~Str()\n{\n    if (p != 0) Free(p);\n}"),
+            d("struct Str", "struct Str { Data *p; ~Str(); };"),
+            d("struct Data", "struct Data { int n; };"),
+            d("decl Free", "void Free(Data *d);"),
+        ];
+        let order: Vec<String> = used_first(items).into_iter().map(|(k, _)| k).collect();
+        let at = |k: &str| order.iter().position(|o| o == k).unwrap();
+        assert!(at("struct Str") < at("inline () Str::~Str") && at("struct Data") < at("inline () Str::~Str"), "{order:?}");
     }
 
     /// What holds a whole value of a type, or is based on it, comes after its definition, not only
@@ -4014,12 +4685,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         three_function_split(d.path());
         std::fs::create_dir_all(d.path().join("include")).unwrap();
-        let header = "class Text {\npublic:\n\tvoid *p; /* 0x43d300 */\n\tText(const char *s); /* 0x43d300 */\n\tvirtual ~Text(); // 0x43d400\n\tint Size() { return (1); } /* 0x43d300 */\n\tvirtual int At(int i); /* 0x0010 */\n\tvoid Set(int a); /* 0x43d300 */\n\tvoid Set(char a); /* 0x43d400 */\n};\n";
+        let header = "class Text {\npublic:\n\tvoid *p; /* 0x43d300 */\n\tText(const char *s); /* 0x43d300 */\n\tvirtual ~Text(); // 0x43d400\n\tint Size() { return (1); } /* 0x43d300 */\n\tvirtual int At(int i); /* 0x0010 */\n\tvoid Set(int a); /* 0x43d300 */\n\tvoid Set(char a); /* 0x43d400 */\n\tText &operator<<(const char *s); /* 0x43d300 */\n\tvoid operator<<(Other o); /* 0x43d400 */\n\tvoid Pair(Text *a, Text *b); /* 0x43d300 */\n\tvoid Pair(Text &a, Text &b); /* 0x43d400 */\n};\n";
         std::fs::write(d.path().join(HEADER), header).unwrap();
-        let (ctor, dtor, at, set) = ("??0Text@@QAE@PBD@Z", "??1Text@@UAE@XZ", "?At@Text@@UAEHH@Z", "?Set@Text@@QAEXH@Z");
-        let undefined: Vec<String> = [ctor, dtor, at, set].iter().map(|s| s.to_string()).collect();
+        let (ctor, dtor, at, pair) = ("??0Text@@QAE@PBD@Z", "??1Text@@UAE@XZ", "?At@Text@@UAEHH@Z", "?Pair@Text@@QAEXPAV1@0@Z");
+        // Overloads by what they take, where the name says it plainly: Pair's second repeats its first.
+        let (set, words, other) = ("?Set@Text@@QAEXD@Z", "??6Text@@QAEAAV0@PBD@Z", "??6Text@@QAEXUOther@@@Z");
+        let undefined: Vec<String> = [ctor, dtor, at, pair, set, words, other].iter().map(|s| s.to_string()).collect();
         let got = addresses_for(d.path(), 0x43d330, &undefined);
-        assert_eq!((got.get(ctor), got.get(dtor), got.len()), (Some(&0x43d300), Some(&0x43d400), 2), "{got:?}");
+        assert_eq!((got.get(ctor), got.get(dtor), got.len()), (Some(&0x43d300), Some(&0x43d400), 5), "{got:?}");
+        assert_eq!((got.get(set), got.get(words), got.get(other)), (Some(&0x43d400), Some(&0x43d300), Some(&0x43d400)), "{got:?}");
         let told = unplaced(d.path(), &undefined);
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[0].contains("`Text::At` has no address") && told[1].contains("more than one address"), "{told:?}");
@@ -4031,6 +4705,18 @@ mod tests {
         assert_eq!(a.addresses.get("delete"), Some(&0x43d300));
         scrape(d.path(), &n, &a).unwrap();
         assert_eq!(addresses_for(d.path(), 0x43d330, std::slice::from_ref(&delete)).get(&delete), Some(&0x43d300));
+        // The decompiler's source calls it as the operator it is, and doesn't declare it.
+        let cpp = super::super::lookup::language("C++").unwrap();
+        let named = in_split_names(d.path(), "void FUN_0043d300(int);\nvoid f(char *p)\n{\n    FUN_0043d300(p);\n}\n", cpp);
+        assert!(named.contains("    operator delete(p);") && named.matches("delete").count() == 1, "{named}");
+        let freed = in_split_names(d.path(), "void free(int);\nvoid f(int p)\n{\n    if (p) free(p);\n    free((void *)p);\n    my_free(p);\n}\n", cpp);
+        assert!(
+            freed.contains("void free(int);")
+                && freed.contains("if (p) free((void *)p);")
+                && freed.contains("    free((void *)p);")
+                && freed.contains("my_free(p)"),
+            "{freed}"
+        );
     }
 
     /// An undefined name a link reports, decorated or not, is given the address its name carries

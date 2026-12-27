@@ -78,6 +78,10 @@ const LOCAL_TOKENS: u32 = 12_000;
 /// And one told not to think: of 435 of FDNY's answers all but a few were a sixth of this, and one
 /// that ran on for 16 minutes had no function in it.
 const STRAIGHT_TOKENS: u32 = 6_000;
+/// The most of its own thinking a session's requests send back: about 95,000 tokens.
+const THINKING_KEPT: usize = 300 * 1024;
+/// The most of a cut-off answer's thinking it is given back: about a third of the longest.
+const THOUGHT_BYTES: usize = 40 * 1024;
 /// Answers cut off at a backend's limit before any C that don't count as one of the session's.
 const CUT_OFFS: u32 = 2;
 /// Versions the permuter compiles at once, beside the model's server.
@@ -129,6 +133,9 @@ pub(super) struct SmallModel {
     pub attempts: u32,
     /// Swarm mode's workers, beside the lead (`slot`): empty when it's off.
     pub workers: Vec<ModelSlot>,
+    /// Lanes (0 is the lead) whose model has no credit left or won't take its key: out until the
+    /// run is started again.
+    pub out: BTreeSet<usize>,
     /// The thinking level chosen for the workers.
     pub workers_level: Option<crate::model::Effort>,
     /// The permuter's passes per function in swarm mode's cycle.
@@ -167,6 +174,9 @@ pub(super) fn start(
         for _ in 0..swarm.workers {
             workers.push(build(&entry)?);
         }
+        for name in &swarm.also {
+            workers.push(build(&named(&Some(name.clone()), &lead)?)?);
+        }
         if let Some(e) = swarm.effort.as_deref().and_then(crate::model::Effort::parse) {
             workers_level = Some(e);
         }
@@ -174,7 +184,7 @@ pub(super) fn start(
         second_level = swarm.second_effort.as_deref().and_then(crate::model::Effort::parse);
         if swarm.second_model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
             let entry = named(&swarm.second_model, &lead)?;
-            for _ in 0..=swarm.workers {
+            for _ in 0..=workers.len() {
                 second.push(build(&entry)?);
             }
         }
@@ -185,6 +195,7 @@ pub(super) fn start(
         prices: cfg.prices.clone(),
         attempts: mode.attempts,
         workers,
+        out: BTreeSet::new(),
         workers_level,
         permuter_passes,
         second,
@@ -252,7 +263,7 @@ pub(super) struct Ended {
 pub(super) struct Hands<'a> {
     pub build: &'a mut dyn FnMut(Which, &str) -> Built,
     pub look_up: &'a dyn Fn(&str) -> String,
-    pub heard: &'a mut dyn FnMut(&Usage, &str),
+    pub heard: &'a mut dyn FnMut(&Usage, &Heard<'_>),
     /// The language the answers are in, when the lookup has it.
     pub language: Option<&'static Language>,
     /// The decompiler's source for the function, when it is in the answers' language: built
@@ -270,6 +281,22 @@ pub(super) struct Hands<'a> {
     /// How a request is waited on: the model's name, how long it may say nothing before it's
     /// asked again, and where the waiting notes go.
     pub wait: Wait<'a>,
+}
+
+/// One reply as it came, for the record that is kept of it ([`keep_reply`]).
+pub(super) struct Heard<'a> {
+    /// The model that answered.
+    pub model: &'a str,
+    /// What it was told since its last reply (the brief, at the start of a conversation).
+    pub asked: &'a [Msg],
+    pub reply: &'a Msg,
+    /// What it thought before the reply, which the conversation itself leaves out.
+    pub thinking: &'a str,
+    pub stop: &'a crate::model::StopReason,
+    /// Which of the session's conversations this is, from 0 (it starts over: [`FLAT_ANSWERS`]).
+    pub conversation: u32,
+    /// What it was sent with: the instructions, the tools and the limits.
+    pub request: &'a TurnRequest<'a>,
 }
 
 /// Tools for a session: the ones that look inside the original's compiler.
@@ -388,6 +415,8 @@ pub(super) fn session(
     // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
     let mut past: Vec<Msg> = Vec::new();
+    // How much of the conversation in hand came before the model's last reply, and that reply.
+    let mut told = 0usize;
     let mut given: Vec<Given> = Vec::new();
     let (mut answers, mut lookups, mut cut_offs, mut repeats, mut stalls) = (0u32, 0u32, 0u32, 0u32, 0u32);
     // Answers in a row that didn't raise the best.
@@ -444,14 +473,20 @@ pub(super) fn session(
     }
     // Set once it has thought through the limit more often than is let go: it thinks no more.
     let mut spent = false;
+    // It has kept a note since its last answer: one is enough.
+    let mut noted = false;
     while answers < attempts {
         // The level chosen for small model mode is sent as this request's own, so an OpenAI-style
         // backend is asked for it too (it otherwise sends only the backend's setting).
         let reasoning = once.take().or(spent.then_some(crate::model::Effort::None)).or(level);
+        // One that goes on calling when told to answer isn't offered the tools until it has: FDNY's
+        // Qwen kept one note twelve times over, then asked its other five answers away. Only where
+        // the server takes a conversation with calls in it and no tools.
+        let offered: &[crate::model::ToolDef] = if refused >= REFUSED && model.keeps_thinking_level() { &[] } else { &tools };
         let req = TurnRequest {
             system: SYSTEM,
             messages: &messages,
-            tools: &tools,
+            tools: offered,
             effort: level.unwrap_or(effort),
             max_tokens: match (model.keeps_thinking_level(), reasoning) {
                 (true, Some(crate::model::Effort::None)) => STRAIGHT_TOKENS,
@@ -460,7 +495,7 @@ pub(super) fn session(
             },
             reasoning,
         };
-        let Some(r) = ask(model, &req, stop, &wait, found.as_ref())? else {
+        let Some((r, thinking)) = ask(model, &req, stop, &wait, found.as_ref())? else {
             // The best answer matches with its locals in another order: built here like any
             // other, that is the session's end. If it doesn't match here, the model is asked again.
             if let Some(code) = found.as_ref().and_then(Found::take) {
@@ -468,18 +503,34 @@ pub(super) fn session(
             }
             continue;
         };
-        heard(&r.usage, &r.model);
-        let text = r.message.text();
+        let asked = messages.get(told..).unwrap_or_default();
+        heard(&r.usage, &Heard { model: &r.model, asked, reply: &r.message, thinking: &thinking, stop: &r.stop, conversation: stalls, request: &req });
+        told = messages.len() + 1;
+        let mut text = r.message.text();
         let uses = r.message.tool_uses();
+        if text.trim().is_empty()
+            && uses.is_empty()
+            && r.stop == crate::model::StopReason::EndTurn
+            && let Some(answer) = answer_in_thinking(&thinking)
+        {
+            text = answer;
+        }
         if let Some(call) = call.as_mut().filter(|_| !uses.is_empty()) {
             // The message goes back whole, as servers want what they sent with a call.
-            messages.push(r.message);
+            let mut message = r.message;
+            remember(&mut message, &thinking, model.keeps_thinking_level());
+            messages.push(message);
+            forget_oldest_thinking(&mut messages);
             let mut results = Vec::new();
             let mut turned_away = false;
             for (id, name, input) in uses {
-                let (said, left) = if name == keeps && notes < LOOKS {
+                let (said, left) = if name == keeps && notes < LOOKS && !noted {
                     notes += 1;
+                    noted = true;
                     (call(&name, input), String::new())
+                } else if name == keeps {
+                    turned_away = true;
+                    (Err(format!("A note is kept already. Answer now with the function's source ({} answers left).", attempts - answers)), String::new())
                 } else if follows.contains(&name.as_str()) && further < FOLLOWS_AT_ONCE {
                     further += 1;
                     read_on = None;
@@ -548,7 +599,11 @@ pub(super) fn session(
         }
         let looked = since + further > 0;
         (refused, since, further, read_on, held) = (0, 0, 0, None, None);
-        messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
+        noted = false;
+        let mut message = Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] };
+        remember(&mut message, &thinking, model.keeps_thinking_level());
+        messages.push(message);
+        forget_oldest_thinking(&mut messages);
         if let Some(name) = lookup_of(&text)
             && lookups < LOOKUPS
         {
@@ -556,7 +611,10 @@ pub(super) fn session(
             messages.push(Msg::user_text(format!("{}\n\nNow answer with the function's source.", look_up(&name))));
             continue;
         }
-        let code = code_block(&text);
+        // Source cut off at the limit is no source: half of FDNY's sub_465b90 was built, and its
+        // model told that it "holds no function definition".
+        let open = r.stop == crate::model::StopReason::MaxTokens && text.matches("```").count() % 2 == 1;
+        let code = code_block(&text).filter(|_| !open);
         if code.is_some() {
             lookups = 0;
         }
@@ -573,10 +631,11 @@ pub(super) fn session(
                 1 if !model.keeps_thinking_level() => crate::agent::less_thinking(Some(level.unwrap_or(effort))).or(Some(crate::model::Effort::None)),
                 _ => Some(crate::model::Effort::None),
             };
-            (wait.say)(format!("Small model mode: {}'s answer ran out of room before any source, so it was asked again, to answer straight away.", wait.name));
-            messages.push(Msg::user_text(format!(
-                "That answer ran out of room before it had any source. Think less this time: answer straight away with the function's source in one ```{fence} block, the declarations it needs, then its definition."
-            )));
+            (wait.say)(format!(
+                "Small model mode: {}'s answer ran out of room before its source was whole, so it was asked again, to answer straight away.",
+                wait.name
+            ));
+            messages.push(Msg::user_text(cut_off_text(&thinking, fence)));
             continue;
         }
         let same = code.as_ref().map(|c| lookup::same_code(language, c)).unwrap_or_default();
@@ -670,7 +729,7 @@ pub(super) fn session(
                 // Told there was no block in it, FDNY's Qwen4 wasn't told why its lookup went unanswered.
                 format!("{}\n\nThat was the last lookup before your next answer.", look_up(&name))
             } else if cut_off {
-                "That answer ran out of room before it had any source again.".to_string()
+                "That answer ran out of room before its source was whole again.".to_string()
             } else {
                 format!("There's no ```{fence} block in that answer.")
             };
@@ -709,6 +768,7 @@ pub(super) fn session(
             brief.push_str(&unmoved_text(unmoved + 1));
         }
         messages = vec![Msg::user_text(brief)];
+        told = 0;
     }
     if let Some(code) = found.as_ref().and_then(Found::take) {
         shuffled!(code);
@@ -731,14 +791,15 @@ pub(super) fn share(matched: u64, out_of: u64) -> f64 {
 }
 
 /// One request, tried again after a wait when it fails for any reason but a stop. `None` when a
-/// match was found meanwhile: the request is given up, as its answer isn't needed.
+/// match was found meanwhile: the request is given up, as its answer isn't needed. With the
+/// answer comes what the model thought before it, where its server sends that.
 fn ask(
     model: &mut dyn ChatModel,
     req: &TurnRequest<'_>,
     stop: &Stop,
     wait: &Wait<'_>,
     found: Option<&Found>,
-) -> Result<Option<crate::model::TurnResult>, ToolError> {
+) -> Result<Option<(crate::model::TurnResult, String)>, ToolError> {
     let matched = || found.is_some_and(Found::ready);
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let mut waits = REQUEST_WAITS.iter();
@@ -757,6 +818,7 @@ fn ask(
         let heard = AtomicU64::new(0);
         let done = AtomicBool::new(false);
         let started = std::time::Instant::now();
+        let mut thinking = String::new();
         let r = std::thread::scope(|s| {
             s.spawn(|| {
                 let mut told = 0u64;
@@ -773,7 +835,13 @@ fn ask(
                     }
                 }
             });
-            let r = model.turn(req, &mut |_| heard.store(started.elapsed().as_secs(), Ordering::Relaxed), &request_stop);
+            let mut on_delta = |d: crate::model::Delta| {
+                heard.store(started.elapsed().as_secs(), Ordering::Relaxed);
+                if let crate::model::Delta::Thinking(t) = d {
+                    thinking.push_str(&t);
+                }
+            };
+            let r = model.turn(req, &mut on_delta, &request_stop);
             done.store(true, Ordering::Relaxed);
             r
         });
@@ -792,8 +860,8 @@ fn ask(
             continue;
         }
         match r {
-            Ok(r) => return Ok(Some(r)),
-            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Ok(r) => return Ok(Some((r, thinking))),
+            Err(e) if e.code == ErrorCode::Cancelled || no_use_asking(&e) => return Err(e),
             Err(e) => {
                 let Some(&wait) = waits.next() else { return Err(e) };
                 log::info!("small model mode: a request failed ({}), trying again in {wait} s", e.message);
@@ -806,6 +874,13 @@ fn ask(
     }
 }
 
+/// Whether a model's error comes again however often it is asked: no credit left, or a key it
+/// won't take.
+pub(super) fn no_use_asking(e: &ToolError) -> bool {
+    use crate::failure::{FailureKind, TurnFailure};
+    matches!(TurnFailure::from_api(e).kind, FailureKind::Billing | FailureKind::Authentication)
+}
+
 /// The name in an answer that's only `LOOKUP: name`.
 fn lookup_of(text: &str) -> Option<String> {
     let t = text.trim();
@@ -815,6 +890,63 @@ fn lookup_of(text: &str) -> Option<String> {
     let rest = t.lines().find_map(|l| l.trim().strip_prefix("LOOKUP:"))?;
     let name = rest.trim();
     (!name.is_empty() && name.len() < 200).then(|| name.to_string())
+}
+
+/// Keep what a model thought with its `message`, so the session's later requests send it back
+/// (`sends`: an OpenAI-compatible server takes it). Without it DeepSeek worked each function out
+/// again before every look in the compiler, which came to 44% of what FDNY's run cost.
+fn remember(message: &mut Msg, thinking: &str, sends: bool) {
+    let has = message.blocks.iter().any(|b| matches!(b, Block::Thinking { .. }));
+    if sends && !has && !thinking.trim().is_empty() {
+        message.blocks.insert(0, Block::Thinking { thinking: thinking.to_string(), signature: String::new() });
+    }
+}
+
+/// Drop the oldest thinking kept in `messages` past [`THINKING_KEPT`]: a local model's window has
+/// room for so much beside its next answer.
+fn forget_oldest_thinking(messages: &mut [Msg]) {
+    let mut kept = 0;
+    for m in messages.iter_mut().rev() {
+        m.blocks.retain(|b| match b {
+            Block::Thinking { thinking, signature } if signature.is_empty() => {
+                kept += thinking.len();
+                kept <= THINKING_KEPT
+            }
+            _ => true,
+        });
+    }
+}
+
+/// What a model whose answer was cut off is asked: to answer now, from where its thinking had got to.
+/// It isn't sent its own thinking otherwise, and FDNY's local models began again with nothing of the
+/// 15 minutes each first answer had thought for.
+fn cut_off_text(thinking: &str, fence: &str) -> String {
+    let answer = format!("answer straight away with the function's source in one ```{fence} block, the declarations it needs, then its definition.");
+    let thinking = thinking.trim();
+    if thinking.is_empty() {
+        return format!("That answer ran out of room before its source was whole. Think less this time: {answer}");
+    }
+    // Its end is where it had got to.
+    let mut from = thinking.len().saturating_sub(THOUGHT_BYTES);
+    while !thinking.is_char_boundary(from) {
+        from += 1;
+    }
+    let from = if from == 0 { 0 } else { thinking[from..].find('\n').map_or(from, |n| from + n + 1) };
+    format!(
+        "That answer ran out of room before its source was whole. Your thinking had got this far:\n\n<thinking>\n{}\n</thinking>\n\nDon't go over it again: take what it found and {answer}",
+        &thinking[from..]
+    )
+}
+
+/// The fenced block a reply's thinking ends with, for a reply that is otherwise empty: DeepSeek
+/// sometimes ends its turn without leaving its thinking, so the server hands over the finished
+/// function as thinking and nothing as the answer (3 of the first 21 replies of an FDNY run).
+fn answer_in_thinking(thinking: &str) -> Option<String> {
+    const FENCE: &str = "```";
+    let inside = thinking.trim_end().strip_suffix(FENCE)?;
+    let block = &inside[inside.rfind(FENCE)?..];
+    let answer = format!("{block}{FENCE}");
+    code_block(&answer).map(|_| answer)
 }
 
 /// The source in an answer: its code block, marked as a language the lookup has or not marked;
@@ -1447,17 +1579,31 @@ pub(super) fn build_answer(
         return (built, None);
     }
     let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-    let Some(own) = sm::parse_answer(code, &wanted).ok().and_then(|a| sm::own_copies(folder, &as_given, &a, &changed, code)) else { return (built, None) };
-    let mut again = as_given;
-    let (with_own, _) = build_as_written(call, folder, &mut again, source, &own, names);
-    if matches!(&with_own, Built::Scored { broke, .. } if broke.is_empty()) {
-        *next = again;
-        return (with_own, Some(own));
+    let Ok(answer) = sm::parse_answer(code, &wanted) else { return (built, None) };
+    let mut last = None;
+    // Its own copies of what it changed, then a name of its own too.
+    for itself in [false, true] {
+        let Some(own) = sm::own_copies(folder, &as_given, &answer, &changed, code, itself) else { continue };
+        let mut again = as_given.clone();
+        let (with_own, _) = build_as_written(call, folder, &mut again, source, &own, names);
+        if matches!(&with_own, Built::Scored { broke, .. } if broke.is_empty()) {
+            *next = again;
+            return (with_own, Some(own));
+        }
+        if before.put_back().is_err() {
+            return (built, None);
+        }
+        last = Some(with_own);
     }
-    let _ = before.put_back();
     // Neither held up. With the others out of the way, what failed is the answer's own.
-    match (built, with_own) {
-        (Built::Failed(_), Built::Failed(why)) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
+    match (built, last) {
+        (Built::Failed(_), Some(Built::Failed(why))) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
+        // It compiled so, and broke another function: that is what is wrong with it, and not the
+        // clash its copies settled, which FDNY's sub_406220 was told of.
+        (Built::Failed(_), Some(Built::Scored { matched, out_of, difference, broke })) => {
+            let broke = broke.iter().map(|b| sm::without_own_copies(b, next.entry)).collect();
+            (Built::Scored { matched, out_of, difference, broke }, None)
+        }
         (built, _) => (built, None),
     }
 }
@@ -1484,6 +1630,36 @@ fn with_real_members(code: &str, why: &str) -> Option<String> {
     (out != code).then_some(out)
 }
 
+/// An answer put in place in a split, not yet built.
+pub(super) struct Placed {
+    pub symbol: String,
+    /// The program's names it uses that the name table knows, and the addresses its comments give.
+    pub symbols: BTreeMap<String, u64>,
+    pub spliced: sm::Spliced,
+}
+
+/// Put `code` in place for `next`, with the declarations it leaves out. Nothing is changed when it
+/// can't be (the error says why).
+pub(super) fn place(folder: &Path, next: &sm::Next, code: &str, names: &[String; 3]) -> Result<Placed, String> {
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut answer = sm::parse_answer(code, &wanted)?;
+    sm::leave_to_headers(folder, &mut answer);
+    sm::call_by_name(folder, &mut answer);
+    sm::declare_missing(folder, &mut answer);
+    sm::declare_variable(folder, &next.asm_file, &mut answer);
+    sm::declare_in_class(folder, &mut answer);
+    sm::declarations_first(folder, next, &mut answer);
+    let spliced = sm::splice(folder, next, &answer)?;
+    let mut symbols = answer.addresses.clone();
+    let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    for (n, a) in sm::addresses_for(folder, next.entry, &used) {
+        if used.contains(&n) {
+            symbols.entry(n).or_insert(a);
+        }
+    }
+    Ok(Placed { symbol: answer.symbol, symbols, spliced })
+}
+
 /// [`build_answer`]'s build of `code` as it is, and the shared declarations it changed.
 fn build_as_written(
     call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
@@ -1493,31 +1669,21 @@ fn build_as_written(
     code: &str,
     names: &[String; 3],
 ) -> (Built, Vec<String>) {
-    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut answer = match sm::parse_answer(code, &wanted) {
-        Ok(a) => a,
-        Err(why) => return (Built::Failed(why), Vec::new()),
-    };
-    sm::leave_to_headers(folder, &mut answer);
-    sm::call_by_name(folder, &mut answer);
-    sm::declare_missing(folder, &mut answer);
-    sm::declare_variable(folder, &next.asm_file, &mut answer);
-    sm::declarations_first(folder, next, &mut answer);
     let before = sm::Saved::take(folder, source);
     let scored_before = scored_now(folder);
-    let spliced = match sm::splice(folder, next, &answer) {
-        Ok(s) => s,
+    let Placed { symbol, symbols, spliced } = match place(folder, next, code, names) {
+        Ok(p) => p,
         Err(why) => return (Built::Failed(why), Vec::new()),
     };
-    if !next.earlier.contains(&answer.symbol) {
-        next.earlier.push(answer.symbol.clone());
+    if !next.earlier.contains(&symbol) {
+        next.earlier.push(symbol.clone());
     }
     let next = &*next;
     let entry = format!("{:#x}", next.entry);
     let build = |symbols: &BTreeMap<String, u64>| -> Result<Value, ToolError> {
         let mut params = json!({"folder": folder.display().to_string()});
-        if !sm::register(folder, next, source, &answer.symbol, symbols)? {
-            params["functions"] = json!([{"entry": entry, "source": source.display().to_string(), "symbol": answer.symbol}]);
+        if !sm::register(folder, next, source, &symbol, symbols)? {
+            params["functions"] = json!([{"entry": entry, "source": source.display().to_string(), "symbol": symbol}]);
             params["symbols"] = symbols.iter().map(|(n, a)| (n.clone(), json!(format!("{a:#x}")))).collect::<serde_json::Map<_, _>>().into();
         }
         Ok(call("native_reasm_hybrid", params)?.to_json()["result"].clone())
@@ -1526,13 +1692,6 @@ fn build_as_written(
     // answer replaces it, and the session's end keeps the best or puts the files back.
     // The program's names it uses that the name table knows link from the first build; the
     // names its object uses as compiled (C++'s mangled ones) after a link that missed them.
-    let mut symbols = answer.addresses.clone();
-    let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
-    for (n, a) in sm::addresses_for(folder, next.entry, &used) {
-        if used.contains(&n) {
-            symbols.entry(n).or_insert(a);
-        }
-    }
     let mut v = match build(&symbols) {
         Ok(v) => v,
         Err(e) => return (Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())), spliced.changed),
@@ -1595,7 +1754,7 @@ fn build_as_written(
         }
     }
     if let Built::Failed(why) = &mut built
-        && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
+        && let Some(other) = failed_in_other(why, &spliced.source, &symbol)
     {
         let changed = if spliced.changed.is_empty() { String::new() } else { format!(" ({})", spliced.changed.join(", ")) };
         // Ahead of the errors, which the message to the model cuts at its end.
@@ -1672,6 +1831,89 @@ pub(super) fn keep_transcript(records: &Path, split: &Split, next: &sm::Next, me
     }
 }
 
+/// Where every reply and what each answer came to are kept, a line each as it comes.
+const REPLIES_DIR: &str = "replies";
+
+/// Add a line to the function's record of replies (`replies/<module>_<entry>.jsonl`). A session's
+/// transcript is written at its end and has no thinking: a pause or an error lost all of it.
+fn keep_line(records: &Path, module: &str, entry: u64, mut line: Value) {
+    use std::io::Write;
+    line["at_unix"] = json!(unix_now());
+    let dir = records.join(SESSIONS_DIR).join(REPLIES_DIR);
+    let path = dir.join(format!("{}_{entry:x}.jsonl", module.replace(['/', '\\', ' '], "_")));
+    let kept = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&path))
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+    if let Err(e) = kept {
+        log::warn!("a reply couldn't be kept in {}: {e}", path.display());
+    }
+}
+
+/// The files a session's answers are put into as it found them (the shared declarations and the
+/// function's source file) and what they are compiled with, each kept once under its content's
+/// hash (`replies/files/`). They change as other answers are merged, so what an answer was built
+/// with couldn't be had later.
+pub(super) fn keep_files(records: &Path, folder: &Path, source: &Path) -> Value {
+    let dir = records.join(SESSIONS_DIR).join(REPLIES_DIR).join("files");
+    let _ = std::fs::create_dir_all(&dir);
+    let kept = |path: &Path| {
+        let bytes = std::fs::read(path).ok()?;
+        let hash = craft_anything_evidence::sha256_hex(&bytes);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("txt");
+        let name = format!("{}.{ext}", hash.get(..20)?);
+        if !dir.join(&name).is_file() {
+            craft_anything_platform::fs::write_atomic(&dir.join(&name), &bytes).ok()?;
+        }
+        Some(name)
+    };
+    // The compiler and its flags, without the list of every function beside them.
+    let hybrid = std::fs::read(folder.join("hybrid.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+    json!({
+        "header": kept(&folder.join(sm::HEADER)),
+        "context": kept(&folder.join("include/context.h")),
+        "toolchain": kept(&folder.join("toolchain.json")),
+        "source": kept(source),
+        "source_file": source.file_name().map(|n| n.to_string_lossy()),
+        "compiler": hybrid["compiler"],
+        "extra_flags": hybrid["extra_flags"],
+        "app": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// Keep one reply as it came: what the model was told, what it thought and what it said. `about`
+/// is the session's (its lane, step and effort).
+pub(super) fn keep_reply(records: &Path, module: &str, entry: u64, usage: &Usage, h: &Heard<'_>, about: &Value) {
+    let mut line = json!({
+        "kind": "reply", "model": h.model, "conversation": h.conversation, "asked": h.asked, "thinking": h.thinking,
+        "reply": h.reply, "stop": h.stop, "usage": usage, "max_tokens": h.request.max_tokens, "reasoning": h.request.reasoning,
+    });
+    // The same in every request of a conversation, so with its first alone.
+    if h.request.messages.len() == 1 {
+        line["system"] = json!(h.request.system);
+        line["tools"] = h.request.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "schema": t.schema})).collect();
+    }
+    if let (Some(o), Some(a)) = (line.as_object_mut(), about.as_object()) {
+        o.extend(a.clone());
+    }
+    keep_line(records, module, entry, line);
+}
+
+/// Keep what an answer came to beside its reply, with its whole source as it was built.
+pub(super) fn keep_built(records: &Path, module: &str, entry: u64, which: &str, code: &str, built: &Built, about: &Value) {
+    let result = match built {
+        Built::Failed(why) => json!({"outcome": "didn't build", "why": why}),
+        Built::Impossible(why) => json!({"outcome": "can't be built", "why": why}),
+        Built::Scored { matched, out_of, difference, broke } => {
+            json!({"outcome": if broke.is_empty() { "scored" } else { "undone" }, "matched": matched, "out_of": out_of, "difference": difference, "broke": broke})
+        }
+    };
+    let mut line = json!({"kind": "built", "which": which, "code": code, "result": result});
+    if let (Some(o), Some(a)) = (line.as_object_mut(), about.as_object()) {
+        o.extend(a.clone());
+    }
+    keep_line(records, module, entry, line);
+}
+
 /// Keep a permuter run in the records beside the sessions (`permuter/<module>_<entry>.json`, then
 /// `_2`…): where it started, what it tried and what it kept, with `about` (its lane).
 pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run: &super::permuter::Run, about: Value) {
@@ -1687,6 +1929,30 @@ pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run:
     if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
         let _ = craft_anything_platform::fs::write_atomic(&dir.join(name), &bytes);
     }
+}
+
+/// How many answers the function has had in its sessions of the kind `step` ("first session"), by
+/// its replies: a pause cuts one short, and begun again from nothing at each, FDNY's sub_4647d0 had
+/// twenty for its eight. The decompiler's version isn't one.
+pub(super) fn answers_had(records: &Path, module: &str, entry: u64, step: &str) -> u32 {
+    let path = records.join(SESSIONS_DIR).join(REPLIES_DIR).join(format!("{}_{entry:x}.jsonl", module.replace(['/', '\\', ' '], "_")));
+    let kept = std::fs::read_to_string(path).unwrap_or_default();
+    let had = kept
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["kind"] == "built" && v["step"] == step && v["which"].as_str().is_some_and(|w| w.contains("answer ")))
+        .count();
+    u32::try_from(had).unwrap_or(u32::MAX)
+}
+
+/// Whether the permuter has already made all `passes` of its rewrites of the source that scored
+/// `score`: after a pause it would make the same ones again.
+pub(super) fn permuted_already(records: &Path, module: &str, entry: u64, score: (u64, u64), passes: u32) -> bool {
+    let stem = format!("{}_{entry:x}", module.replace(['/', '\\', ' '], "_"));
+    let names = (1..).map(|n| if n == 1 { format!("{stem}.json") } else { format!("{stem}_{n}.json") });
+    let runs = names.map_while(|n| std::fs::read(records.join(SESSIONS_DIR).join("permuter").join(n)).ok());
+    runs.filter_map(|b| serde_json::from_slice::<Value>(&b).ok())
+        .any(|v| v["run"]["to"] == json!([score.0, score.1]) && v["run"]["passes"].as_u64().is_some_and(|p| p >= u64::from(passes)))
 }
 
 /// The most earlier answers a brief tells of, how much of each one's difference, and how many are kept.
@@ -2338,6 +2604,8 @@ impl Worker {
         let prices = small.prices.clone();
         let attempts = small.attempts;
         let mut usage_seen: Vec<(Usage, String)> = Vec::new();
+        let about_line =
+            json!({"lane": "lead", "backend": backend, "effort": level.unwrap_or(effort).as_str(), "files": keep_files(&records, &folder, &source)});
         let ended = {
             let mut build = |which: Which, code: &str| -> Built {
                 pause();
@@ -2360,6 +2628,7 @@ impl Worker {
                     sm::say_reached(d, &brief.reached);
                 }
                 keep_tried(&records, &split.module, next.entry, &names, code, &built);
+                keep_built(&records, &split.module, next.entry, &which, code, &built, &about_line);
                 let code = own.as_deref().unwrap_or(code);
                 let said = match &built {
                     // The first line of why, so the activity says what went wrong, not only that it did.
@@ -2384,9 +2653,10 @@ impl Worker {
                 built
             };
             let look_up = |name: &str| sm::look_up(&folder, name);
-            let mut heard = |u: &Usage, model: &str| {
+            let mut heard = |u: &Usage, h: &Heard<'_>| {
                 pause();
-                usage_seen.push((*u, model.to_string()));
+                keep_reply(&records, &split.module, next.entry, u, h, &about_line);
+                usage_seen.push((*u, h.model.to_string()));
             };
             let (feed, tx, wake) = (self.feed.clone(), self.tx.clone(), self.wake.clone());
             let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
@@ -2593,6 +2863,32 @@ mod tests {
     use crate::model::{StopReason, TurnResult};
     use std::sync::Arc;
 
+    /// A session's later requests carry what the model thought, the newest that fits.
+    #[test]
+    fn a_session_sends_back_what_its_model_thought() {
+        let said = |thinking: &str, sends: bool| {
+            let mut m = Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "int f(void);".into() }] };
+            remember(&mut m, thinking, sends);
+            m
+        };
+        let sent = |m: &Msg| crate::openai::messages_json(m, false)[0].get("reasoning_content").cloned();
+        assert_eq!(sent(&said("the loop counts down", true)), Some(json!("the loop counts down")));
+        assert!(sent(&said("the loop counts down", false)).is_none() && sent(&said(" ", true)).is_none());
+        let mut messages = vec![said("old", true), said(&"x".repeat(THINKING_KEPT - 3), true), said("new", true)];
+        forget_oldest_thinking(&mut messages);
+        assert!(sent(&messages[0]).is_none() && sent(&messages[1]).is_some() && sent(&messages[2]) == Some(json!("new")));
+    }
+
+    /// A cut-off answer is asked again with the end of its thinking, from the start of a line.
+    #[test]
+    fn a_cut_off_answer_is_given_its_thinking_back() {
+        let long = format!("first idea\n{}\nthe loop counts down — so", "é\n".repeat(THOUGHT_BYTES));
+        let text = cut_off_text(&long, "cpp");
+        assert!(text.contains("the loop counts down — so\n</thinking>") && !text.contains("first idea") && text.contains("```cpp"));
+        assert!(text.len() < THOUGHT_BYTES + 1024);
+        assert!(cut_off_text("short", "c").contains("<thinking>\nshort\n") && !cut_off_text(" ", "c").contains("<thinking>"));
+    }
+
     /// A compile error in another function's C is put down to the answer's declarations, by name.
     #[test]
     fn a_compile_error_in_another_function_names_it() {
@@ -2618,13 +2914,16 @@ mod tests {
     }
 
     impl ChatModel for Scripted {
-        fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+        fn turn(&mut self, req: &TurnRequest<'_>, on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+            on(crate::model::Delta::Thinking("Let me ".into()));
+            on(crate::model::Delta::Thinking("think.".into()));
             self.seen.lock().unwrap_or_else(PoisonError::into_inner).push(req.messages.to_vec());
             self.efforts.lock().unwrap_or_else(PoisonError::into_inner).push(req.reasoning);
             assert!(req.tools.is_empty(), "a session offers no tools");
             let text = if self.answers.is_empty() { "nothing".to_string() } else { self.answers.remove(0) };
-            // An empty answer is one cut off at the token limit while still thinking.
-            let stop = if text.is_empty() { StopReason::MaxTokens } else { StopReason::EndTurn };
+            // An empty answer is one cut off at the token limit while still thinking, and one whose
+            // fence isn't closed is cut off in its source.
+            let stop = if text.is_empty() || text.matches("```").count() % 2 == 1 { StopReason::MaxTokens } else { StopReason::EndTurn };
             Ok(TurnResult {
                 message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text }] },
                 stop,
@@ -2643,6 +2942,55 @@ mod tests {
 
     fn c(body: &str) -> String {
         format!("Here it is.\n```c\n{body}\n```\n")
+    }
+
+    /// Ends its turn while still thinking: the answer comes as thinking, after a draft.
+    struct AnswersInThinking(Scripted);
+
+    impl ChatModel for AnswersInThinking {
+        fn turn(&mut self, req: &TurnRequest<'_>, on: &mut dyn FnMut(crate::model::Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+            let mut r = self.0.turn(req, on, stop)?;
+            on(crate::model::Delta::Thinking(format!("{}So:\n{}", c("int draft(void) { return 0; }"), r.message.text())));
+            r.message.blocks.clear();
+            Ok(r)
+        }
+        fn model(&self) -> String {
+            self.0.model()
+        }
+        fn keeps_thinking_level(&self) -> bool {
+            self.0.keeps_thinking_level()
+        }
+    }
+
+    /// A finished function in the thinking of an empty reply is the answer: it is built, and the
+    /// conversation goes on from it. Thinking that ends in words is no answer.
+    #[test]
+    fn a_function_left_in_the_thinking_is_the_answer() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answers = vec![c("int f(void) { return 1; }"), "No source yet.".to_string(), c("int f(void) { return 2; }")];
+        let mut model = AnswersInThinking(Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false });
+        let mut built = Vec::new();
+        let mut build = |_: Which, code: &str| {
+            built.push(code.trim().to_string());
+            Built::Scored { matched: 3 * built.len() as u64, out_of: 6, difference: None, broke: Vec::new() }
+        };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: lookup::language("C"),
+            first: None,
+            found: None,
+            look: None,
+            start: None,
+            start_over: &mut |_| String::new(),
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 4, &Stop::default(), hands).unwrap();
+        assert!(ended.matched && ended.answers == 3, "{} answers", ended.answers);
+        assert_eq!(built, ["int f(void) { return 1; }", "int f(void) { return 2; }"]);
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(seen[1].iter().any(|m| m.role == Speaker::Assistant && m.text().contains("return 1;")), "{:?}", seen[1]);
     }
 
     /// Says nothing (until stopped) for its first `silent` requests, then answers.
@@ -2759,12 +3107,13 @@ mod tests {
         assert!(told[1].contains("C2065") && told[2].contains("7 of 10") && told[2].contains("leave"), "{told:?}");
     }
 
-    /// An answer cut off at the token limit before any C is asked for again without using up one
-    /// of the session's answers, a couple of times.
+    /// An answer cut off at the token limit, before any C or partway through it, is asked for again
+    /// without using up one of the session's answers, a couple of times; half a C isn't built.
     #[test]
     fn an_answer_cut_off_before_its_c_doesnt_use_up_an_answer() {
         let mut build = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
-        let (ended, seen) = run(vec![String::new(), String::new(), c("int f(void) { return 1; }")], 1, &mut build);
+        let half = "```c\nint g(void);\nint f(void) { return".to_string();
+        let (ended, seen) = run(vec![String::new(), half, c("int f(void) { return 1; }")], 1, &mut build);
         assert!(ended.matched && ended.answers == 1, "{ended:?}");
         assert!(seen[1].last().unwrap().text().contains("ran out of room") && ended.ran_out);
         let mut never = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
@@ -3039,6 +3388,54 @@ mod tests {
         assert!(!ended.matched && ended.answers == 2 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
     }
 
+    /// A model that keeps the same note over and over is told once is enough, then has no tools to
+    /// call, and answers with none of its answers used up.
+    #[test]
+    fn a_model_stuck_on_a_note_answers() {
+        struct Stuck(Vec<usize>);
+        impl ChatModel for Stuck {
+            fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+                self.0.push(req.tools.len());
+                let block = if req.tools.is_empty() {
+                    Block::Text { text: c("int f(void) { return 1; }") }
+                } else {
+                    Block::ToolUse { id: format!("c{}", self.0.len()), name: "native_match_note".into(), input: json!({"note": "x"}) }
+                };
+                let message = Msg { role: Speaker::Assistant, blocks: vec![block] };
+                Ok(TurnResult { message, stop: StopReason::ToolUse, usage: Usage::default(), model: "m".into(), follow_up: None })
+            }
+            fn model(&self) -> String {
+                "stuck".into()
+            }
+            fn keeps_thinking_level(&self) -> bool {
+                true
+            }
+        }
+        let mut model = Stuck(Vec::new());
+        let mut kept = 0;
+        let mut call = |_: &str, _: Value| {
+            kept += 1;
+            Ok("kept".to_string())
+        };
+        let mut build = |_: Which, _: &str| Built::Scored { matched: 9, out_of: 9, difference: None, broke: Vec::new() };
+        let tools = vec![crate::model::ToolDef { name: "native_match_note".into(), description: String::new(), schema: json!({"type": "object"}) }];
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: lookup::language("C"),
+            first: None,
+            found: None,
+            look: Some(Look { tools, keeps: "native_match_note", follows: &[], call: &mut call }),
+            start: None,
+            start_over: &mut |_| String::new(),
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 8, &Stop::default(), hands).unwrap();
+        assert!(ended.matched && ended.answers == 1 && kept == 1, "{ended:?}");
+        assert!(model.0.ends_with(&[1, 0]), "{:?}", model.0);
+    }
+
     #[test]
     fn bests_are_counted_anew_with_the_scores() {
         let d = tempfile::tempdir().unwrap();
@@ -3180,7 +3577,7 @@ mod tests {
         };
         let names = ["sub_30".to_string(), "sub_30".to_string(), "sub_30".to_string()];
         // The other function matches only while the shared Str is as it was written for it.
-        let go = |code: &str, own_builds: bool| {
+        let go = |code: &str, own_builds: bool, breaks: bool| {
             let builds = std::cell::Cell::new(0);
             let call = |_: &str, _: Value| -> Result<ToolOutput, ToolError> {
                 builds.set(builds.get() + 1);
@@ -3188,10 +3585,10 @@ mod tests {
                 if h.contains("Str_in_sub_30") && !own_builds {
                     return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(3) : error C2065: 'q' in 'Str_in_sub_30'"})));
                 }
-                if !h.contains("class Str { int n; };") && !own_builds {
+                if !h.contains("class Str { int n; };") && (!own_builds || breaks) {
                     return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(9) : error C2039: 'n'"})));
                 }
-                let other = if h.contains("class Str { int n; };") { 4 } else { 1 };
+                let other = if h.contains("class Str { int n; };") && !breaks { 4 } else { 1 };
                 Ok(ToolOutput::Value(
                     json!({"built": true, "functions": [{"entry": "0x30", "matched": 5, "out_of": 9}, {"entry": "0x10", "matched": other, "out_of": 4}]}),
                 ))
@@ -3203,14 +3600,17 @@ mod tests {
             (out.0, out.1, now, builds.get())
         };
         let code = "class Str { char *p; };\nint sub_30(Str *s) { return s != 0; }\n";
-        let (built, own, now, builds) = go(code, true);
+        let (built, own, now, builds) = go(code, true, false);
         assert!(matches!(&built, Built::Scored { matched: 5, broke, .. } if broke.is_empty()), "{built:?}");
         assert!(own.is_some_and(|c| c.contains("int sub_30(Str_in_sub_30 *s)")) && builds == 2);
         assert!(now.contains("class Str { int n; };") && now.contains("class Str_in_sub_30 { char *p; };"), "{now}");
-        let (built, own, _, builds) = go("int sub_30(void) { return 1; }\n", true);
+        let (built, own, _, builds) = go("int sub_30(void) { return 1; }\n", true, false);
         assert!(matches!(built, Built::Scored { .. }) && own.is_none() && builds == 1);
-        let (built, own, _, _) = go(code, false);
+        let (built, own, _, _) = go(code, false, false);
         assert!(matches!(&built, Built::Failed(why) if why.contains("C2065") && why.contains("'Str'")) && own.is_none(), "{built:?}");
+        // As written it doesn't compile, and with its own copies it breaks another: it is told that.
+        let (built, own, _, _) = go(code, true, true);
+        assert!(matches!(&built, Built::Scored { broke, .. } if !broke.is_empty()) && own.is_none(), "{built:?}");
     }
 
     /// An answer given again, whatever its comments and layout, isn't built again or counted: the
@@ -3334,10 +3734,12 @@ mod tests {
             started.push((s.best.map(|b| (b.matched, b.code.trim().to_string())), s.left, s.time));
             "Write f, from the best.".to_string()
         };
+        let dir = tempfile::tempdir().unwrap();
+        let mut heard = |u: &Usage, h: &Heard<'_>| keep_reply(dir.path(), "a.exe", 0x10, u, h, &json!({"lane": "lead"}));
         let hands = Hands {
             build: &mut build,
             look_up: &|n| n.to_string(),
-            heard: &mut |_, _| {},
+            heard: &mut heard,
             language: lookup::language("C"),
             first: None,
             found: None,
@@ -3347,6 +3749,18 @@ mod tests {
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 8, &Stop::default(), hands).unwrap();
+        // The replies kept as they came hold the whole session but its last result, each with its thinking.
+        let kept = std::fs::read_to_string(dir.path().join(SESSIONS_DIR).join(REPLIES_DIR).join("a.exe_10.jsonl")).unwrap();
+        let kept: Vec<Value> = kept.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(kept.iter().all(|l| l["thinking"] == "Let me think."), "{kept:?}");
+        assert!(kept[0]["conversation"] == 0 && kept[7]["conversation"] == 1, "{kept:?}");
+        let said: Vec<Value> = kept.iter().flat_map(|l| l["asked"].as_array().unwrap().iter().cloned().chain([l["reply"].clone()])).collect();
+        let whole = serde_json::to_value(&ended.messages).unwrap();
+        let texts = |v: &[Value]| v.iter().map(|m| m["blocks"][0]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        for t in texts(&said) {
+            assert!(texts(whole.as_array().unwrap()).contains(&t), "{t}");
+        }
+        assert_eq!(kept.len(), 8);
         assert_eq!(started, [(Some((5, "int f(void) { return 3; }".to_string())), 1, 1)], "only after three in a row");
         assert_eq!((ended.stalls, ended.best), (1, Some((5, 9))));
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -3591,6 +4005,7 @@ mod round_tests {
             prices: BTreeMap::new(),
             attempts,
             workers: Vec::new(),
+            out: BTreeSet::new(),
             workers_level: None,
             permuter_passes: 0,
             second: Vec::new(),

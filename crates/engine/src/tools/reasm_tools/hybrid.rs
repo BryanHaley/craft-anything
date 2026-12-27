@@ -248,6 +248,12 @@ pub(super) fn shared_name(name: &str) -> &str {
     }
 }
 
+/// A name a function in C may have: one a linker script can assign, or a destructor's (`~Class`),
+/// which the object has under its decorated name.
+pub(super) fn function_name_ok(s: &str) -> bool {
+    symbol_ok(s.strip_prefix('~').unwrap_or(s))
+}
+
 /// A name a linker script can assign: C's, with the decorations Microsoft's compilers add.
 pub(super) fn symbol_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "_$@?.".contains(c))
@@ -417,7 +423,7 @@ pub(super) fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<To
         if !Path::new(&f.source).is_absolute() || !Path::new(&f.source).is_file() {
             return Err(ToolError::invalid(format!("{:?} isn't an absolute path to a C file", f.source)));
         }
-        if !symbol_ok(&f.symbol) {
+        if !function_name_ok(&f.symbol) {
             return Err(ToolError::invalid(format!("{:?} isn't a C function's name", f.symbol)));
         }
         let name = m.functions.iter().find(|x| x.entry == entry).map(|x| x.name.clone()).unwrap_or_default();
@@ -2418,7 +2424,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             }
         }
         let mut slots = copies.clone();
-        for attempt in 0..2 {
+        for _ in 0..LINK_ROUNDS {
             let script = hybrid_script(&moved, &placed, &provide, &slots).map_err(ToolError::invalid)?;
             write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
             built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
@@ -2426,16 +2432,18 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
                 break;
             }
             let undefined = built.undefined.clone();
-            slots = import_slots(folder, m, &undefined);
-            slots.extend(decorated_slots(&undefined, &provide));
-            slots.extend(runtime_slots(folder, m, &undefined, &provide));
+            let mut found = import_slots(folder, m, &undefined);
+            found.extend(decorated_slots(&undefined, &provide));
+            found.extend(runtime_slots(folder, m, &undefined, &provide));
             if undefined.iter().any(|u| u == "__except_list") {
-                slots.push(("__except_list".into(), "0".into()));
+                found.push(("__except_list".into(), "0".into()));
             }
-            if attempt == 1 || slots.is_empty() {
+            // What a round found stays for the next, which may only then come to more.
+            found.retain(|(n, _)| !slots.iter().any(|(s, _)| s == n));
+            if found.is_empty() {
                 break;
             }
-            slots.extend(copies.iter().cloned());
+            slots.extend(found);
         }
     }
     let (sname, stext) = script_with(m, Layout::Hybrid, first);
@@ -2575,6 +2583,9 @@ fn placeholders_in(text: &str) -> Vec<String> {
 /// The names a link error says nothing defines.
 /// The original's import slots for the undefined `__imp_` names a link asked for: each name's
 /// function (without its decoration) looked up in the original's import table.
+/// The most times a link is tried again with addresses for the names the one before left undefined.
+const LINK_ROUNDS: usize = 4;
+
 /// The names an undefined `__imp_` name can have in the import table: as decorated (a DLL that
 /// exports `__fastcall` functions by their decoration: FDNY's exe imports `@gePath_Sample@12` from
 /// Genesis.dll, and its C failed to link on `__imp_@gePath_Sample@12`), else plain (`__imp__Sleep@4`

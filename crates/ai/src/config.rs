@@ -114,6 +114,25 @@ impl ToolList {
     }
 }
 
+/// How a model picks each word, for an OpenAI-style API: each sent only when set, so a server that
+/// doesn't know one never sees it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sampling {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repetition_penalty: Option<f64>,
+}
+
 /// Per-backend options beyond [`BackendConfig`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,6 +158,10 @@ pub struct BackendOptions {
     /// own on the rest. A reply cut off while thinking is asked again with less.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_tokens: Option<u32>,
+    /// OpenAI-style APIs: the temperature and the like sent with every request ([`Sampling`]).
+    /// Unset, the server's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<Sampling>,
     /// API backends: how long one request may go with nothing from the model (waiting for it to
     /// start included) before it's given up and sent again; each retry waits twice as long.
     /// Unset: 30 minutes, whatever `timeout_secs` allows in all.

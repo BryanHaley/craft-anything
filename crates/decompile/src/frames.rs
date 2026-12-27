@@ -77,6 +77,10 @@ pub fn scalars(s: &mut Source) {
         if l.parts || !matches!(size, 1 | 2 | 4 | 8) || l.address > 0 && room > 8 {
             continue;
         }
+        // Part of a fraction isn't all of it.
+        if s.vars[v].ty.is_float() && s.vars[v].ty.size() > size {
+            continue;
+        }
         let most = l.whole.iter().max_by_key(|(t, n)| (t.is_float(), **n, matches!(t, Ty::Int(_, true)))).map(|(t, _)| *t);
         if let Some(t) = most {
             to.insert(v, t);

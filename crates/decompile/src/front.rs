@@ -201,6 +201,18 @@ struct Site {
     open: bool,
 }
 
+/// Whether something is done with an argument, other than handing it on.
+fn works(s: &Ssa, live: &[bool], k: i32) -> bool {
+    let takes = |n: &crate::ssa::Node| !matches!(n.kind, Kind::Phi | Kind::Call(_)) && n.ins.iter().any(|i| s.node(*i).kind == Kind::Entry(Loc::Slot(k)));
+    s.nodes.iter().enumerate().any(|(i, n)| live.get(i) == Some(&true) && takes(n))
+}
+
+/// Whether a value is an argument as it came, or the lower part of it.
+fn came(s: &Ssa, v: Id, k: i32) -> bool {
+    let n = s.node(v);
+    n.kind == Kind::Entry(Loc::Slot(k)) || n.kind == Kind::Op(OpCode::Subpiece) && s.node(n.ins[0]).kind == Kind::Entry(Loc::Slot(k))
+}
+
 /// Whether calls of one function pass it different numbers of arguments: what's on the stack is there
 /// for the call, where a register may have something left in it.
 fn torn(sites: &[Site]) -> bool {
@@ -289,8 +301,12 @@ fn agreed(sites: &[&Site], shared: bool, outside: bool, narrow: bool) -> (Vec<Pa
         while !float && outside && !alone && least < most && every(least) {
             least += 1;
         }
-        let sizes = |k: usize| all(k).map(|x| if let Seen::Passed(n) | Seen::Used(n) = x { n } else { 0 });
-        let size = |k: usize| if narrow { sizes(k).filter(|n| *n > 1).min() } else { sizes(k).max() }.unwrap_or(0);
+        let sizes = |k: usize| all(k).filter_map(|x| if let Seen::Passed(n) | Seen::Used(n) = x { Some(n) } else { None });
+        // Where one call puts less than a number there, that's all there is of it.
+        let size = |k: usize| {
+            let kept = if narrow { sizes(k).filter(|n| *n > 1).min() } else { sizes(k).min().filter(|n| (1..4).contains(n)).or_else(|| sizes(k).max()) };
+            kept.unwrap_or(0)
+        };
         (0..least).map(|k| Param { slot: k as i32, size: size(k), float, fraction: float }).collect()
     };
     let lists = |of: &dyn Fn(&Site) -> Vec<Seen>| sites.iter().map(|s| of(s)).collect::<Vec<_>>();
@@ -677,6 +693,9 @@ impl Front {
                     crate::reals::unordered(&mut out.ssa);
                     crate::copies::split(&mut out.ssa, &p.image);
                 }
+                if self.abi.vectors && self.abi.homes {
+                    crate::idioms::counted(&mut out.ssa);
+                }
                 if self.abi.apart || self.abi.flags || self.abi.vectors {
                     crate::divide::undo(&mut out.ssa);
                     if p.wide {
@@ -684,6 +703,7 @@ impl Front {
                     }
                 }
                 out.gives = self.gives_back(&out, protos);
+                let spoilt = self.abi.vectors && out.gives == Gives::Nothing && spoilt(&out);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
                 // Its callers say it gives something, and what's there was worked out as a fraction.
                 if matches!(known, Gives::Int(4) | Gives::Real(4)) && self.gives_fraction(&out.ssa, 4) {
@@ -736,7 +756,7 @@ impl Front {
                     never_set(&mut out.ssa, &p.image);
                 }
                 let missing = self.missing(&out.ssa);
-                out.unset = out.odd.is_none() && (open || missing.is_some());
+                out.unset = out.odd.is_none() && (spoilt || open || missing.is_some());
                 out.odd = out.odd.or(missing);
                 return Some(out);
             }
@@ -1037,7 +1057,13 @@ impl Front {
     /// that isn't a variable's.
     fn missing(&self, s: &Ssa) -> Option<String> {
         let live = s.live();
+        // Of two registers one argument could be in, the other holds none.
+        let other = |k: i32| {
+            let n = (0..self.floats.len()).find(|n| self.slot(*n, true) == k).filter(|n| self.abi.shared && *n < self.ints.len());
+            n.is_some_and(|n| works(s, &live, self.slot(n, false)))
+        };
         let unknown = |i: Id| match s.node(i).kind {
+            Kind::Entry(Loc::Slot(k)) if other(k) => Some("what was in a register before the function"),
             Kind::Stack(k) if !s.objects.iter().any(|(a, b)| k >= *a && k <= *b) => Some("a place on the stack that isn't any variable's"),
             Kind::Entry(Loc::Reg(_)) => Some("what was in a register before the function"),
             Kind::Entry(Loc::Slot(k)) if k < self.base() + self.abi.first => Some("what its caller has on the stack"),
@@ -1325,6 +1351,22 @@ impl Front {
         out
     }
 
+    /// Whether a call fills memory that was only just asked for and that nothing else keeps: with
+    /// nobody given it, the compiler would have left out both.
+    fn only_filled(&self, s: &Ssa, live: &[bool], call: Id, protos: &BTreeMap<u32, Proto>) -> bool {
+        let Some(to) = s.node(call).ins.get(1).map(|i| s.resolve(*i)) else { return false };
+        let Kind::Gave(_) = s.node(to).kind else { return false };
+        let asks = |c: &Callee| {
+            let name = if let Target::Direct(t) = c.target { protos.get(&t).and_then(|p| p.name.as_deref()) } else { None };
+            name.is_some_and(crate::library::allots)
+        };
+        let new = matches!(&s.node(s.node(to).ins[0]).kind, Kind::Call(c) if asks(c));
+        let tests = |n: &crate::ssa::Node| matches!(n.kind, Kind::Phi | Kind::Op(OpCode::Int(IntOp::Equal | IntOp::NotEqual)));
+        let keeps =
+            |(k, n): (usize, &crate::ssa::Node)| live.get(k) == Some(&true) && k as Id != call && !tests(n) && n.ins.iter().any(|i| s.resolve(*i) == to);
+        new && !s.nodes.iter().enumerate().any(keeps)
+    }
+
     /// What a function's own code says it gives back: something it puts in the result's register
     /// that nothing else uses, or that it put there from another only for this.
     fn gives_back(&self, b: &Built, protos: &BTreeMap<u32, Proto>) -> Gives {
@@ -1444,11 +1486,18 @@ impl Front {
                         let Kind::Call(c) = &s.node(n.ins[0]).kind else { return None };
                         let known = if let Target::Direct(t) = c.target { protos.get(&t).filter(|p| !p.open) } else { None };
                         if self.echoes && b.tails.contains(&k) && known.and_then(|p| p.name.as_deref()).is_some_and(crate::library::echoes) {
+                            if wide && self.only_filled(s, live, n.ins[0], protos) {
+                                (some, size) = (true, size.max(self.abi.word));
+                            }
                             continue;
                         }
                         // A copy's result is where it went, which its caller knew.
                         if wide && known.and_then(|p| p.name.as_deref()).is_some_and(crate::library::ignored) {
-                            return None;
+                            if !self.only_filled(s, live, n.ins[0], protos) {
+                                return None;
+                            }
+                            (some, size) = (true, size.max(self.abi.word));
+                            continue;
                         }
                         size = size.max(match known.map(|p| p.gives) {
                             None if (wide || self.abi.flags) && !float => {
@@ -1624,14 +1673,20 @@ impl Front {
                 *e = (*e).max(n.size);
             }
         }
-        for (a, b) in s.objects.iter().filter(|(a, _)| *a >= 4) {
-            sizes.entry(*a).or_insert(if self.plain || self.abi.homes { (b - a) as u32 } else { self.abi.word });
+        // Where arguments in registers have places too, one nothing was put in is a variable's.
+        let kept = |k: i32| {
+            s.blocks[0].effects.iter().map(|e| s.node(*e)).any(|n| n.kind == Kind::Store && s.node(n.ins[0]).kind == Kind::Stack(k) && came(s, n.ins[1], k))
+        };
+        let homes = if self.abi.vectors && self.abi.homes { self.base() + self.abi.first..self.past() } else { 0..0 };
+        for (a, b) in s.objects.iter().filter(|(a, _)| *a >= 4 && (!homes.contains(a) || kept(*a))) {
+            sizes.entry(*a).or_insert(if self.plain || self.abi.homes && !self.abi.vectors { (b - a) as u32 } else { self.abi.word });
         }
         let word = self.abi.word;
         let mut out = Vec::new();
         let ints: Vec<i32> = (0..self.ints.len()).map(|n| self.slot(n, false)).collect();
         let floats: Vec<i32> = (0..self.floats.len()).map(|n| self.slot(n, true)).collect();
         let last = |l: &[i32]| l.iter().rposition(|k| sizes.contains_key(k)).map_or(0, |n| n + 1);
+        let used = |k: i32| works(s, &live, k);
         let own: Vec<i32> = (0..self.inner.len()).map(|n| self.own_slot(n)).collect();
         for k in own.iter().take(last(&own)) {
             out.push(Param { slot: *k, size: word, float: false, fraction: false });
@@ -1657,7 +1712,7 @@ impl Front {
             let a = Param { slot: *k, size: sizes.get(k).copied().unwrap_or(4).min(8), float: true, fraction: true };
             // Where an argument has one register or the other, only one of them counts.
             match out.get_mut(n).filter(|_| self.abi.shared) {
-                Some(o) if sizes.contains_key(k) => *o = a,
+                Some(o) if sizes.contains_key(k) && !(sizes.contains_key(&ints[n]) && used(ints[n])) => *o = a,
                 Some(_) => {}
                 None => out.push(a),
             }
@@ -1777,9 +1832,10 @@ impl Front {
         }
         let own = |p: &Param| read.iter().find(|r| r.slot == p.slot).copied();
         let mut out = Vec::new();
-        for (list, float) in [(&ints, false), (&floats, true)] {
+        for (list, float) in [(&ints, false), (&floats, true)].into_iter().take(if self.abi.shared { 1 } else { 2 }) {
             let regs = if float { self.floats.len() } else { self.ints.len() };
-            let last = (0..regs).rev().find(|k| read.iter().any(|r| r.slot == self.slot(*k, float))).map_or(0, |k| k + 1);
+            let mine = |r: &Param, k: usize| r.slot == self.slot(k, float) || self.abi.shared && r.slot == self.slot(k, true);
+            let last = (0..regs).rev().find(|k| read.iter().any(|r| mine(r, *k))).map_or(0, |k| k + 1);
             // With one on the stack every register has one, looked at or not.
             let stacked =
                 !float && self.abi.flags && self.floats.is_empty() && !self.abi.homes && read.iter().any(|r| r.slot < ARGUMENTS && r.slot >= self.past());
@@ -2313,6 +2369,31 @@ fn halves(s: &Ssa) -> bool {
         let (Some((x, j)), Some((y, k))) = (from(eax), from(edx)) else { return false };
         x == y && j != k && s.node(x).size == 8
     }) && any
+}
+
+/// Whether what's put in the result's register on purpose is what a call before it spoilt.
+fn spoilt(b: &Built) -> bool {
+    let (s, mut seen) = (&b.ssa, BTreeSet::new());
+    let ends = s.blocks.iter().enumerate().filter_map(|(k, x)| if let End::Return { eax, .. } = x.end { Some((eax, k)) } else { None });
+    let mut todo: Vec<(Id, usize)> = ends.collect();
+    while let Some((v, k)) = todo.pop() {
+        let n = s.node(v);
+        match n.kind {
+            Kind::Undef if b.copied.contains(&k) => return true,
+            Kind::Phi if seen.insert(s.resolve(v)) => todo.extend(n.ins.iter().copied().zip(s.blocks[n.block as usize].preds.iter().copied())),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a value is what a comparison said.
+fn answers(s: &Ssa, v: Id) -> bool {
+    match s.node(v).kind {
+        Kind::Op(OpCode::Int(IntOp::Extension(_))) => answers(s, s.node(v).ins[0]),
+        Kind::Op(OpCode::Bool(_) | OpCode::Int(IntOp::Equal | IntOp::NotEqual | IntOp::LessThan(_) | IntOp::LessThanOrEqual(_))) => true,
+        _ => false,
+    }
 }
 
 /// Whether all that's done with a value is to compare it.
@@ -3822,6 +3903,14 @@ impl Build<'_> {
         let v = self.weave.s.resolve(v);
         let n = self.weave.s.node(v);
         let word = self.front.abi.word.min(n.size);
+        // With only its low bytes put there, the rest is what was left in the register.
+        if let (Kind::Op(OpCode::Piece), true) = (&n.kind, self.front.abi.vectors) {
+            let low = self.weave.s.node(n.ins[1]).size;
+            let high = self.weave.s.node(n.ins[0]);
+            if low <= 2 && matches!(high.kind, Kind::Op(OpCode::Subpiece) | Kind::Undef) {
+                return low;
+            }
+        }
         // With registers wider than addresses, only what shows it needs all of one is as wide.
         if self.front.abi.address < self.front.abi.word {
             return if self.eight(v, 0) { word } else { word.min(self.front.abi.address) };
@@ -4024,7 +4113,7 @@ impl Build<'_> {
                     let alone = if self.front.abi.flags {
                         !used.contains(&v) && !self.busy(&calls, v)
                     } else {
-                        !used.contains(&v) && (!live[v as usize] || only_tested(&bare, &live, v))
+                        !used.contains(&v) && (!live[v as usize] || only_tested(&bare, &live, v) && !answers(&self.weave.s, v))
                             || !float && matches!(self.weave.s.node(v).kind, Kind::Stack(_))
                     };
                     x = if alone || plain && !float { Seen::Passed(n) } else { Seen::Used(n) };
@@ -4816,7 +4905,16 @@ impl Build<'_> {
                     end = eights;
                 }
                 end = filled.filter(|f| k < f && *f < end && !self.touched.range(f..&end).any(|_| true)).unwrap_or(end);
-                (*k, end.max(wide).max(runs.get(k).copied().unwrap_or(end)))
+                end = end.max(wide).max(runs.get(k).copied().unwrap_or(end));
+                // The frame is a multiple of sixteen bytes: the last eight may only be there for that,
+                // which what's put in the eight before them shows.
+                let spare = self.front.abi.vectors && self.front.abi.homes && *k < top && list.get(n + 1).is_none_or(|x| *x >= top);
+                let half = end - 8;
+                let put = |from: i32, to: i32| self.touched.iter().any(|(a, n)| *a < to && a + *n as i32 > from);
+                if spare && (half - k) % 16 == 0 && half > *k && put(half - 8, half) && !put(half, end) {
+                    end = half;
+                }
+                (*k, end)
             })
             .collect()
     }

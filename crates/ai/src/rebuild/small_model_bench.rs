@@ -138,6 +138,7 @@ fn native_match_benchmark(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         prices: cfg.prices.clone(),
         attempts,
         workers: Vec::new(),
+        out: Default::default(),
         workers_level: None,
         permuter_passes: 0,
         second: Vec::new(),

@@ -61,6 +61,11 @@ fn of_arm(name: &str) -> Option<Known> {
 /// What ARM's compilers call for a `memset` with nothing.
 pub const CLEARS: &str = "__rt_memclr";
 
+/// Whether a function gives new memory.
+pub fn allots(name: &str) -> bool {
+    matches!(name.trim_start_matches('_'), "malloc" | "calloc")
+}
+
 /// Whether what a function gives back is seldom looked at.
 pub fn ignored(name: &str) -> bool {
     let rest = name.trim_start_matches('_');
