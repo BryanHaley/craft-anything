@@ -37,6 +37,7 @@ pub fn join(s: &mut Ssa, big: bool, upper_first: bool, next: &[(u32, u32, bool)]
             }
         }
     }
+    p.compared(&live);
     p.lower_shifted(&live);
     p.stores();
     if p.s.step == 1 {
@@ -175,7 +176,11 @@ impl Pairs<'_> {
         } else {
             None
         }?;
-        Some((l.0, (upper[0], l.1[0]), (upper[1], l.1[1])))
+        // Either may come first in each half of a sum.
+        let kin = |h: Id, l: Id| self.of_one(h, l);
+        let across = ol == IntOp::Add && !kin(upper[0], l.1[0]) && !kin(upper[1], l.1[1]) && (kin(upper[0], l.1[1]) || kin(upper[1], l.1[0]));
+        let (first, second) = if across { (upper[1], upper[0]) } else { (upper[0], upper[1]) };
+        Some((l.0, (first, l.1[0]), (second, l.1[1])))
     }
 
     /// The halves and the distance that half of a shifted number was made of: what's left of its own half,
@@ -210,21 +215,86 @@ impl Pairs<'_> {
         (l == x.1 && m == n).then_some((o, x, n))
     }
 
+    /// Whether two words plainly are halves of one number: shifted alike, one the other's sign, or read together.
+    fn of_one(&self, hi: Id, lo: Id) -> bool {
+        let loads = self.s.node(hi).kind == Kind::Load && self.s.node(lo).kind == Kind::Load;
+        self.shifted((hi, lo)).is_some() || self.signs(hi, lo) || loads && self.beside((hi, lo)) || self.upper(hi).is_some_and(|w| self.lower(w, lo, 0))
+    }
+
+    /// `subs lo; sbcs hi` and a look at the sign and the overflow: one number is less than another.
+    fn compared(&mut self, live: &[bool]) {
+        for id in (0..live.len()).filter(|k| live[*k]).map(|k| k as Id) {
+            if self.s.resolve(id) != id {
+                continue;
+            }
+            let Some((less, x, y)) = self.less(id) else { continue };
+            if self.can(x, &mut HashSet::new()).is_none() || self.can(y, &mut HashSet::new()).is_none() {
+                continue;
+            }
+            let (a, b) = (self.whole(x, id), self.whole(y, id));
+            let new = self.s.derived(OpCode::Int(IntOp::LessThan(IntSign::Signed)), vec![a, b], 1, id);
+            self.lower_of_made(id);
+            let new = if less { new } else { self.s.derived(OpCode::Bool(BoolOp::Negate), vec![new], 1, id) };
+            self.s.moved[id as usize] = new;
+        }
+    }
+
+    /// Lower halves used by themselves too are parts of the numbers they were found to belong to.
+    fn lower_of_made(&mut self, like: Id) {
+        let own = |p: &Self, (hi, lo): Halves| !p.signs(hi, lo) && (p.shifted((hi, lo)).is_some() || p.split((hi, lo)).is_some());
+        let mut found: Vec<(Halves, Id)> = self.made.iter().map(|(p, w)| (*p, *w)).filter(|(p, _)| own(self, *p)).collect();
+        found.sort_unstable();
+        for ((_, lo), whole) in found {
+            if self.s.resolve(lo) == lo {
+                let low = self.s.piece_of(whole, 0, 4, like);
+                self.s.moved[lo as usize] = low;
+            }
+        }
+    }
+
+    /// The halves of what such a condition compares, and whether it's that the first is less.
+    fn less(&self, id: Id) -> Option<(bool, Halves, Halves)> {
+        let differ = |id: Id| match self.op(id)? {
+            (OpCode::Int(IntOp::NotEqual) | OpCode::Bool(BoolOp::Xor), i) => Some((true, i)),
+            (OpCode::Int(IntOp::Equal), i) => Some((false, i)),
+            _ => None,
+        };
+        let borrow = |id: Id| self.op(id).filter(|o| o.0 == OpCode::Int(IntOp::Borrow)).map(|o| (o.1[0], o.1[1]));
+        let (less, i) = differ(id)?;
+        let either = |i: &[Id]| [(i[0], i[1]), (i[1], i[0])];
+        either(&i).into_iter().find_map(|(sign, over)| {
+            let (of, s) = self.op(sign)?;
+            let (true, o) = differ(over)? else { return None };
+            if of != OpCode::Int(IntOp::LessThan(IntSign::Signed)) || o.len() != 2 || self.s.constant(s[1]) != Some(0) {
+                return None;
+            }
+            either(&o).into_iter().find_map(|(first, then)| {
+                let ((h, k), (rest, carry)) = (borrow(first)?, borrow(then)?);
+                let less_by = self.op(rest).filter(|r| r.0 == OpCode::Int(IntOp::Subtract) && r.1[..] == [h, k]);
+                let bare = if let Some((OpCode::Int(IntOp::Extension(_)), i)) = self.op(carry) { i[0] } else { carry };
+                let (OpCode::Int(IntOp::LessThan(IntSign::Unsigned)), low) = self.op(bare)? else { return None };
+                less_by.map(|_| (less, (h, low[0]), (k, low[1])))
+            })
+        })
+    }
+
     /// The lower half of a number that was shifted, where nothing uses the upper one.
     fn lower_shifted(&mut self, live: &[bool]) {
-        for id in (0..live.len()).filter(|k| live[*k]).map(|k| k as Id) {
-            if self.s.resolve(id) != id || self.s.node(id).size != 4 || self.made.keys().any(|p| p.1 == id) {
+        // The last first: what it was made of is put together along with it.
+        for id in (0..live.len()).rev().filter(|k| live[*k]).map(|k| k as Id) {
+            if self.s.resolve(id) != id || self.s.node(id).size != 4 || self.made.keys().any(|p| p.1 == id && !self.signs(p.0, p.1)) {
                 continue;
             }
             let Some((x, n)) = self.crossed(id, true) else { continue };
             if self.can(x, &mut HashSet::new()) != Some(true) {
                 continue;
             }
-            // The upper one may still be there to say whether there was a sign.
-            let bare = |k: &Node| {
-                k.kind == Kind::Op(OpCode::Int(IntOp::ShiftRight(IntSign::Unsigned))) && self.s.resolve(k.ins[0]) == x.0 && self.s.constant(k.ins[1]) == Some(n)
-            };
-            let sign = if self.s.nodes.iter().any(bare) { IntSign::Unsigned } else { IntSign::Signed };
+            // The upper one may still be there to say whether there was a sign. What's shifted out on the way is
+            // looked at without one either way.
+            let bare =
+                |k: &Node, s| k.kind == Kind::Op(OpCode::Int(IntOp::ShiftRight(s))) && self.s.resolve(k.ins[0]) == x.0 && self.s.constant(k.ins[1]) == Some(n);
+            let any = |s| self.s.nodes.iter().any(|k| bare(k, s));
+            let sign = if any(IntSign::Unsigned) && !any(IntSign::Signed) { IntSign::Unsigned } else { IntSign::Signed };
             let whole = self.whole(x, id);
             let far = self.s.number(n, 4, id);
             let new = self.s.derived(OpCode::Int(IntOp::ShiftRight(sign)), vec![whole, far], 8, id);

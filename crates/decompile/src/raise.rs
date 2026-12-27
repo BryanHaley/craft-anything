@@ -2279,11 +2279,15 @@ impl<'a> Raise<'a> {
             }
             OpCode::Piece => {
                 let low = self.node(n.ins[1]).size;
-                let hi = Expr::cast(Ty::Int(n.size, true), a());
+                // Three bytes are only ever part of four: the sign of the last would be in the fourth too.
+                let hi = if n.size == 3 { Expr::cast(Ty::Int(n.size - low, false), a()) } else { Expr::cast(Ty::Int(n.size, true), a()) };
                 let lower = b();
                 // Worked out as an `int`, whose sign would be in the upper part too.
                 let lower = if self.s.step > 1 && low == 1 && lower.ty(&self.vars).size() > 1 { Expr::cast(Ty::Int(1, false), lower) } else { lower };
-                Expr::bin(Bin::Or, Expr::bin(Bin::Shl, hi, Expr::num(i64::from(8 * low))), self.unsigned(lower))
+                // Two bytes put together the same way have a sign of their own.
+                let pieces = low == 2 && self.node(n.ins[1]).kind == Kind::Op(OpCode::Piece);
+                let lower = if pieces { Expr::cast(Ty::Int(2, false), lower) } else { self.unsigned(lower) };
+                Expr::bin(Bin::Or, Expr::bin(Bin::Shl, hi, Expr::num(i64::from(8 * low))), lower)
             }
             // All of a value's sign bits.
             OpCode::Subpiece

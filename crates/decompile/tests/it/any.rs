@@ -1498,3 +1498,28 @@ fn what_is_gone_on_in_before_is_no_start() {
     let s = Any::new(file, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source");
     assert!(s.contains("255"), "{s}");
 }
+
+/// Bytes put together one by one: the sign of the third isn't in the fourth.
+#[test]
+fn a_byte_put_below_another_keeps_its_sign_to_itself() {
+    // push {r3, lr}; ldr r3, [sp, #8]; strb r0, [sp]; strb r1, [sp, #1]; strb r2, [sp, #2]; strb r3, [sp, #3];
+    // ldr r0, [sp]; bl f; pop {r3, lr}; bx lr
+    let s = by_ads(&[0xe92d_4008, 0xe59d_3008, 0xe5cd_0000, 0xe5cd_1001, 0xe5cd_2002, 0xe5cd_3003, 0xe59d_0000, 0xeb00_1ff7, 0xe8bd_4008, 0xe12f_ff1e]);
+    assert!(s.contains("(unsigned char)a3") && !s.contains("(signed char)a3") && !s.contains("(int)a3"), "{s}");
+}
+
+/// `subs; sbcs` and what follows on "less" compare two numbers of eight bytes.
+#[test]
+fn two_long_numbers_are_compared_as_one() {
+    // ldmia r0, {r0, r1, r2, r3}; subs r0, r0, r2; sbcs r1, r1, r3; movge r0, #7; movlt r0, #9; bx lr
+    let s = by_ads(&[0xe890_000f, 0xe050_0002, 0xe0d1_1003, 0xa3a0_0007, 0xb3a0_0009, 0xe12f_ff1e]);
+    assert!(s.contains("long long") && (s.contains(" < ") || s.contains(" >= ")) && !s.contains("!="), "{s}");
+}
+
+/// A number of eight bytes shifted by each half is shifted once, with its sign.
+#[test]
+fn a_long_number_is_shifted_as_one() {
+    // ldmia r0, {r0, r1}; mov r0, r0, lsr #14; orr r0, r0, r1, lsl #18; mov r1, r1, asr #14; bx lr
+    let s = by_ads(&[0xe890_0003, 0xe1a0_0720, 0xe180_0901, 0xe1a0_1741, 0xe12f_ff1e]);
+    assert!(s.contains("long long") && s.contains(">> 14") && !s.contains("<<") && !s.contains("unsigned"), "{s}");
+}
