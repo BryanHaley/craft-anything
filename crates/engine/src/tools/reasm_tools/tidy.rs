@@ -688,12 +688,28 @@ fn in_record(name: &str, names: &BTreeMap<String, String>) -> String {
         .collect()
 }
 
+/// Whether the word at `at` in a type's declaration is a member it declares: straight inside its
+/// braces, not in a function's parameters or code.
+fn declares(code: &str, at: usize) -> bool {
+    let (mut braces, mut others) = (0i32, 0i32);
+    for c in code[..at].chars() {
+        match c {
+            '{' => braces += 1,
+            '}' => braces -= 1,
+            '(' | '[' => others += 1,
+            ')' | ']' => others -= 1,
+            _ => {}
+        }
+    }
+    braces == 1 && others == 0
+}
+
 /// Which type each member access in a C or C++ `text` is into: the member's place among `words`,
 /// and the type, where that can be told (`this`, a variable, a cast, another type's member).
-fn accesses(text: &str, words: &[(usize, &str)], types: &BTreeMap<String, BTreeMap<String, String>>) -> BTreeMap<usize, String> {
-    let b = text.as_bytes();
+/// `within`: the type whose own code `text` is, when it is one's declaration.
+fn accesses(text: &str, words: &[(usize, &str)], types: &BTreeMap<String, BTreeMap<String, String>>, within: Option<&str>) -> BTreeMap<usize, String> {
     let after = |i: usize| text[i..].trim_start();
-    let mut vars: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut vars: BTreeMap<&str, &str> = within.map(|w| ("this", w)).into_iter().collect();
     for (k, (at, w)) in words.iter().enumerate() {
         if !types.contains_key(*w) {
             continue;
@@ -751,7 +767,8 @@ fn accesses(text: &str, words: &[(usize, &str)], types: &BTreeMap<String, BTreeM
         let before = text[..*at].trim_end();
         let end = match (before.ends_with("->"), before.ends_with('.')) {
             (true, _) => before.len() - 2,
-            (_, true) if !b.get(before.len().wrapping_sub(2)).is_some_and(u8::is_ascii_digit) => before.len() - 1,
+            // `o0.x` is a member, and `1.0f` a number.
+            (_, true) if !before[..before.len() - 1].rsplit(|c: char| !is_word(c)).next().is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit())) => before.len() - 1,
             _ => continue,
         };
         if let Some(of) = ends(text, end, words, &vars, types, &found) {
@@ -833,7 +850,7 @@ pub fn rename(folder: &Path, new: &Names) -> Result<Renamed, ToolError> {
     });
     let symbols: BTreeMap<u64, String> = rec.functions.iter().map(|f| (f.entry, f.symbol.clone())).collect();
     let texts: Vec<&str> = files.iter().filter(|f| f.2.taken_apart).map(|f| f.1.as_str()).collect();
-    let types = if new.members.is_empty() { BTreeMap::new() } else { member_types(&texts) };
+    let types = if new.members.is_empty() && new.locals.is_empty() { BTreeMap::new() } else { member_types(&texts) };
     let mut members: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
     for (of, given) in &new.members {
         let Some(has) = types.get(of) else {
@@ -866,19 +883,17 @@ pub fn rename(folder: &Path, new: &Names) -> Result<Renamed, ToolError> {
         }
         let parts = if language.taken_apart { items(text) } else { Vec::new() };
         if !members.is_empty() && language.taken_apart {
-            for i in parts.iter().filter(|i| i.kind == Kind::Declaration) {
-                let Some(given) = type_name(&i.key).and_then(|n| members.get(n)) else { continue };
-                let open = text[i.start..i.end].find('{').map_or(i.end, |o| i.start + o);
-                for (k, w) in words.iter().filter(|(k, _)| (open..i.end).contains(k)) {
-                    if let Some(n) = given.get(w) {
-                        at.insert(*k, (w.len(), n));
+            for i in &parts {
+                let (code, of) = (&text[i.start..i.end], type_name(&i.key));
+                // One function at a time: a variable is its function's.
+                let own: Vec<(usize, &str)> = words.iter().filter(|(k, _)| (i.start..i.end).contains(k)).map(|(k, w)| (k - i.start, *w)).collect();
+                let within = of.filter(|_| i.kind == Kind::Declaration);
+                if let Some(given) = within.and_then(|n| members.get(n)) {
+                    for (k, w) in own.iter().filter(|(k, w)| given.contains_key(w) && declares(code, *k)) {
+                        at.insert(i.start + k, (w.len(), given[w]));
                     }
                 }
-            }
-            // One function at a time: a variable is its function's.
-            for i in parts.iter().filter(|i| i.kind == Kind::Definition) {
-                let own: Vec<(usize, &str)> = words.iter().filter(|(k, _)| (i.start..i.end).contains(k)).map(|(k, w)| (k - i.start, *w)).collect();
-                for (k, of) in accesses(&text[i.start..i.end], &own, &types) {
+                for (k, of) in accesses(code, &own, &types, within) {
                     let Some((_, w)) = own.iter().find(|(a, _)| *a == k) else { continue };
                     if let Some(n) = members.get(of.as_str()).and_then(|m| m.get(w)) {
                         at.insert(i.start + k, (w.len(), n));
@@ -893,8 +908,8 @@ pub fn rename(folder: &Path, new: &Names) -> Result<Renamed, ToolError> {
             let ours = |k: usize| alone || parts.iter().any(|i| i.kind == Kind::Definition && (i.start..i.end).contains(&k) && i.key.rsplit("::").next() == Some(symbol));
             let used: BTreeSet<&str> = words.iter().map(|w| w.1).collect();
             for (old, name) in given.iter().filter(|(o, n)| o != n) {
-                if !function_name_ok(name) || !symbol_ok(name) || used.contains(name.as_str()) || names.contains_key(old) || taken.contains(name) {
-                    out.refused.push((format!("{old} -> {name} in {entry:#x}"), "it isn't a name, or something there is already called that".into()));
+                if !function_name_ok(name) || !symbol_ok(name) || used.contains(name.as_str()) || names.contains_key(old) || taken.contains(name) || types.contains_key(old) {
+                    out.refused.push((format!("{old} -> {name} in {entry:#x}"), "it isn't a name, something there is already called that, or it's no variable".into()));
                     continue;
                 }
                 for (i, w) in words.iter().filter(|(i, w)| *w == old.as_str() && ours(*i)) {
@@ -958,7 +973,7 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>) -> Result<Groupe
     let manifest = load_manifest(folder)?;
     let cpp = super::hybrid::split_is_cpp(folder);
     for f in files.keys() {
-        let ok = f.strip_prefix("src/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| is_word(c) || c == '.'));
+        let ok = f.strip_prefix("src/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| is_word(c) || ".-".contains(c)));
         if !ok || !lookup::language_of(f, cpp).is_some_and(|l| l.taken_apart) {
             return Err(ToolError::invalid(format!("{f:?} can't be a group: name a file straight under src/, in a language whose source can be moved (C or C++).")));
         }
@@ -1185,7 +1200,7 @@ fn native_match_group(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
 mod tests {
     use super::*;
 
-    const FIRST: &str = "struct Class_10;\nstruct Class_20;\nstruct Class_10 { int field_0; int unknown_4[2]; Class_20* field_c; void sub_00001000(int); };\nstruct Class_20 { float field_0; };\nextern int DAT_00004000;\n\nvoid Class_10::sub_00001000(int a1)\n{\n    Class_20* i2;\n    i2 = this->field_c;\n    i2->field_0 = 1.0f;\n    this->field_0 = a1 + DAT_00004000;\n}\n";
+    const FIRST: &str = "struct Class_10;\nstruct Class_20;\nstruct Class_10 { int field_0; int unknown_4[2]; Class_20* field_c; void sub_00001000(int); };\nstruct Class_20 { float field_0; };\nextern int DAT_00004000;\n\nvoid Class_10::sub_00001000(int a1)\n{\n    Class_20* i2;\n    i2 = this->field_c;\n    i2->field_0 = 1.0f;\n    Class_20 o3;\n    o3.field_0 = 2.0f;\n    this->field_0 = a1 + DAT_00004000;\n}\n";
     const SECOND: &str = "struct Class_10;\nstruct Class_10 { int unknown_0[1]; char field_4; char unknown_5[3]; int unknown_8[2]; void sub_00001000(int); };\n\nint sub_00002000(Class_10* a1)\n{\n    /* field_4 */\n    a1->sub_00001000(3);\n    return ((Class_10*)((int)a1))->field_4 == 4;\n}\n";
 
     /// A split with two drafts from the first pass, and its lines for their assembly.
@@ -1229,13 +1244,54 @@ mod tests {
         assert_eq!(text(&f, "first_pass/00002000.cpp"), SECOND);
     }
 
+    /// Each tidying step on a real split, one a run, for the compiler to be tried on what it leaves.
+    /// CRAFT_ANYTHING_TIDY_STEP: share (with the functions in `leave.txt` left out), rename (every
+    /// made-up name another of the same length and kind), format or group (as the split has them).
     #[test]
-    #[ignore = "live: needs a split with drafts from a first pass; set CRAFT_ANYTHING_SHARE_SPLIT to a copy's folder"]
-    fn live_a_real_splits_drafts_are_shared() {
-        let folder = PathBuf::from(std::env::var("CRAFT_ANYTHING_SHARE_SPLIT").unwrap());
-        let done = share(&folder, &BTreeSet::new()).unwrap();
-        println!("{} functions, {} declarations, {} their own: {:?}", done.functions, done.declarations, done.own.len(), done.own.iter().take(40).collect::<Vec<_>>());
-        assert!(done.functions > 0);
+    #[ignore = "live: needs a split with drafts from a first pass; set CRAFT_ANYTHING_TIDY_SPLIT to a copy's folder and CRAFT_ANYTHING_TIDY_STEP"]
+    fn live_a_real_split_is_tidied() {
+        let folder = PathBuf::from(std::env::var("CRAFT_ANYTHING_TIDY_SPLIT").unwrap());
+        let cpp = lookup::language("C++").unwrap();
+        match std::env::var("CRAFT_ANYTHING_TIDY_STEP").unwrap().as_str() {
+            "share" => {
+                let list = std::fs::read_to_string(folder.join("leave.txt")).unwrap_or_default();
+                let done = share(&folder, &list.split_whitespace().map(|e| address(e).unwrap()).collect()).unwrap();
+                println!("{} functions, {} declarations, {} names their own", done.functions, done.declarations, done.own.len());
+            }
+            "rename" => {
+                let mut new = Names::default();
+                let texts: Vec<String> = [DRAFTS, "src", "include"].iter().flat_map(|d| files_in(&folder.join(d))).filter(|p| !p.ends_with("context.h")).map(|p| read(&p).unwrap()).collect();
+                let kinds = [("sub_", "Do_"), ("DAT_", "g_"), ("Class_", "Type_"), ("Data_", "Rec_")];
+                for n in texts.iter().flat_map(|t| made_up(t, cpp)) {
+                    if let Some((p, q)) = kinds.iter().find(|(p, _)| n.starts_with(p)) {
+                        new.names.insert(n.clone(), format!("{q}{}", &n[p.len()..]));
+                    }
+                }
+                for (of, has) in member_types(&texts.iter().map(String::as_str).collect::<Vec<_>>()) {
+                    let given: BTreeMap<String, String> = has.keys().filter_map(|m| Some((m.clone(), format!("m_{}", m.strip_prefix("field_")?)))).collect();
+                    new.members.insert(of, given);
+                }
+                for f in record(&folder).unwrap().functions {
+                    let t = read(&source_of(&folder, &f)).unwrap();
+                    let own = made_up(&t, cpp).into_iter().filter(|n| n.len() < 5).map(|n| (n.clone(), format!("v_{n}")));
+                    new.locals.insert(f.entry, own.collect());
+                }
+                let done = rename(&folder, &new).unwrap();
+                println!("{} renamed, {} refused: {:?}", done.names, done.refused.len(), done.refused.iter().take(6).collect::<Vec<_>>());
+            }
+            "format" => println!("{:?}", super::super::format::format(&folder, &(std::sync::Arc::new(|| false) as craft_anything_platform::process::Cancel)).unwrap()),
+            "group" => {
+                let mut files: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+                let list = std::fs::read_to_string(folder.join("leave.txt")).unwrap_or_default();
+                let own: BTreeSet<u64> = list.split_whitespace().map(|e| address(e).unwrap()).collect();
+                for (e, _, _, place) in super::super::stages::listed(&folder).into_iter().filter(|l| !own.contains(&l.0)) {
+                    files.entry(if place.is_empty() || !place.ends_with(".cpp") { "src/Program.cpp".into() } else { place }).or_default().push(e);
+                }
+                let done = group(&folder, &files).unwrap();
+                println!("{} moved into {} files, {} headers, {} left: {:?}", done.moved.len(), files.len(), done.headers, done.left.len(), done.left.iter().take(6).collect::<Vec<_>>());
+            }
+            other => panic!("no step {other}"),
+        }
     }
 
     /// FDNY's drafts disagreed on what 200 member functions give back, and no file with their
@@ -1272,7 +1328,7 @@ mod tests {
         assert_eq!(done.refused.len(), 2, "a name twice and one that is none: {done:?}");
         let (first, second, types) = (text(&f, "first_pass/00001000.cpp"), text(&f, "first_pass/00002000.cpp"), text(&f, TYPES));
         // The other type's field_0 isn't this one's.
-        assert!(first.contains("void Fire::Heat(int by)") && first.contains("above = this->smoke;\n    above->field_0 = 1.0f;\n    this->heat = by"), "{first}");
+        assert!(first.contains("void Fire::Heat(int by)") && first.contains("above = this->smoke;\n    above->field_0 = 1.0f;\n    Smoke o3;\n    o3.field_0 = 2.0f;\n    this->heat = by"), "{first}");
         assert!(second.contains("a1->Heat(3)") && second.contains("((Fire*)((int)a1))->lit == 4") && second.contains("/* field_4 */"), "{second}");
         assert!(types.contains("Smoke* smoke;") && types.contains("float field_0;"), "{types}");
         let rec = record(&f).unwrap();
@@ -1286,6 +1342,18 @@ mod tests {
         let cpp = lookup::language("C++").unwrap();
         let text = "Data_00000000_585 *o2; void Fire::sub_0045fb90(int a1) { this->field_2f0 = DAT_00502b04; log2(a1, \"i9\"); Class_Room r; i++; }";
         assert_eq!(made_up(text, cpp), ["DAT_00502b04", "Data_00000000_585", "a1", "field_2f0", "o2", "sub_0045fb90"]);
+    }
+
+    /// FDNY's shared types have code of their own, whose members were left as they were.
+    #[test]
+    fn a_types_own_code_has_its_members_new_names() {
+        let (_d, f) = split();
+        std::fs::write(f.join(TYPES), "struct Class_20 { int field_0; };\nstruct Class_10 { Class_20* field_0; int field_4; int Get(int field_4) { return this->field_0->field_0 + this->field_4; } };\n").unwrap();
+        let one = |a: &str, b: &str| BTreeMap::from([(a.to_string(), b.to_string())]);
+        rename(&f, &Names { members: [("Class_10".to_string(), one("field_0", "smoke")), ("Class_20".to_string(), one("field_0", "heat"))].into(), locals: [(0x1000, one("Class_20", "x"))].into(), ..Names::default() }).unwrap();
+        let (types, first) = (text(&f, TYPES), text(&f, "first_pass/00001000.cpp"));
+        assert!(first.contains("Class_20 o3;\n    o3.heat = 2.0f;"), "a variable's name can end in a number, and a type is no variable: {first}");
+        assert!(types.contains("struct Class_20 { int heat; }") && types.contains("{ Class_20* smoke; int field_4; int Get(int field_4) { return this->smoke->heat + this->field_4; }"), "{types}");
     }
 
     #[test]

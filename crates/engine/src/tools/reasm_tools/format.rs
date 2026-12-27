@@ -74,10 +74,40 @@ fn formatter(folder: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// `text` without the space that only lays it out: what two texts share when they are the same
+/// `text` without its comments, each a space.
+fn without_comments(text: &str, language: &Language) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(c) = text[i..].chars().next() {
+        let rest = &text[i..];
+        if language.line_comments.iter().any(|m| rest.starts_with(m)) {
+            i += rest.find('\n').unwrap_or(rest.len());
+        } else if let Some((open, close)) = language.block_comments.iter().find(|(o, _)| rest.starts_with(o)) {
+            out.push(' ');
+            i += rest[open.len()..].find(close).map_or(rest.len(), |n| open.len() + n + close.len());
+        } else if language.quotes.contains(&c) {
+            let mut escaped = false;
+            let end = rest[1..].char_indices().find(|(_, x)| {
+                let ends = !escaped && (*x == c || *x == '\n');
+                escaped = language.escapes && *x == '\\' && !escaped;
+                ends
+            });
+            let len = end.map_or(rest.len(), |(n, x)| 1 + n + x.len_utf8());
+            out.push_str(&rest[..len]);
+            i += len;
+        } else {
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// `text` without its comments and the space that only lays it out: what two texts share when they are the same
 /// code. Directives keep their lines, and quotes what is in them.
 pub(super) fn squeezed(text: &str, language: &Language) -> String {
     let word = |c: char| c.is_alphanumeric() || c == '_';
+    let text = without_comments(text, language);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let (mut quote, mut gap, mut directive) = (None::<char>, false, false);
@@ -229,6 +259,8 @@ mod tests {
         let same = |a: &str, b: &str| same_code(a, b, cpp);
         assert!(same("int f(int* a)\n{\n    return *a;\n}\n#define X 1\nint g;", "int f(int *a) { return *a; }\n#define X 1\nint g;"));
         assert!(same("f(\"one two\");", "f(\"one \"\n  \"two\");"), "text broken over lines is the same text");
+        assert!(same("/* one long line */\nint x; // why", "/* one long\n * line */\nint x;"), "comments are no code");
+        assert!(same("f(\"/* no */\");", "f(\"/* no */\");") && !same("f(\"/* a */\");", "f(\"/* b */\");"));
         assert!(!same("a - -b", "a--b"));
         assert!(!same("f(\"a b\")", "f(\"ab\")"));
         assert!(!same("#define X 1\nint g;", "#define X 1 int g;"));

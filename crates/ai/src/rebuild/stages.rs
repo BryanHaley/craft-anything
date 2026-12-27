@@ -1074,7 +1074,7 @@ fn grouping_text(module: &str, part: &[(u64, String, Vec<String>, String)], so_f
 
 /// The files an answer names under src/, with the functions of the list each has.
 fn files_in(v: &Value, known: &BTreeSet<u64>) -> BTreeMap<String, Vec<u64>> {
-    let ok = |f: &str| f.strip_prefix("src/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')) && lookup::language_of(f, true).is_some_and(|l| l.taken_apart);
+    let ok = |f: &str| f.strip_prefix("src/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c))) && lookup::language_of(f, true).is_some_and(|l| l.taken_apart);
     v.as_object()
         .into_iter()
         .flatten()
