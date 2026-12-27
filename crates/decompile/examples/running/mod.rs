@@ -4,6 +4,7 @@
 
 use craft_anything_decompile::any::Any;
 use craft_anything_decompile::front::Taken;
+use craft_anything_decompile::helpers::{before_rules, helper};
 use craft_anything_decompile::laid::Laid;
 use craft_anything_decompile::shape::Gives;
 use unicorn_engine::{Arch, HookType, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};
@@ -42,6 +43,8 @@ const SEGMENT: Room = Room { beside: 0x8000, scratch: 0xc000, size: 0x2000, stac
 /// Where the made object is put, past the original's addresses and near enough for any call.
 const BESIDE: u32 = 0x0100_0000;
 const TRIALS: u64 = 6;
+/// Small numbers are addresses too, where nothing else is there.
+const LOW: u64 = 0x1_0000;
 
 struct Machine {
     arch: Arch,
@@ -132,6 +135,9 @@ type Called = (u32, Vec<(u64, u64)>);
 #[derive(Default)]
 struct Seen {
     calls: Vec<Called>,
+    /// For each call through a pointer, what's in the registers for the arguments after the first:
+    /// nothing says how many of those are arguments.
+    handed: Vec<Vec<u64>>,
     steps: u64,
     /// It called something that never comes back.
     over: bool,
@@ -144,6 +150,7 @@ struct Outcome {
     /// Where and how it stopped otherwise.
     stopped: String,
     calls: Vec<Called>,
+    handed: Vec<Vec<u64>>,
     result: u64,
     memory: Vec<u8>,
 }
@@ -161,6 +168,9 @@ fn held(sections: &[(u32, Vec<u8>)], v: u64) -> Option<Vec<u8>> {
 fn alike(old: &[(u32, Vec<u8>)], new: &[(u32, Vec<u8>)], a: u64, b: u64) -> bool {
     a == b || held(new, b).is_some_and(|n| held(old, a) == Some(n))
 }
+
+/// Stands for what isn't looked at.
+const ANY: u64 = u64::MAX;
 
 /// The text at an address, or the first bytes there, as one number that stands for it.
 fn said(uc: &Unicorn<'_, Seen>, at: u64) -> u64 {
@@ -221,6 +231,14 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         uc.mem_map(0, bits + 1, Prot::ALL).ok()?;
     } else {
         uc.mem_map(base, page(u64::from(last) + 2 * PAGE) - base, Prot::ALL).ok()?;
+        if base >= LOW + PAGE && m.link.is_some() {
+            uc.mem_map(0, LOW, Prot::ALL).ok()?;
+            // What a loader keeps in front of a program leads somewhere.
+            uc.mem_map(base - PAGE, PAGE, Prot::ALL).ok()?;
+            let there = (memory_at + memory_size / 2) as u32;
+            let there = if m.big { there.to_be_bytes() } else { there.to_le_bytes() };
+            uc.mem_write(base - PAGE, &there.repeat(PAGE as usize / 4)).ok()?;
+        }
     }
     for s in sections {
         let b = any.laid.image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?;
@@ -288,8 +306,10 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         // Position-independent code is entered with its own address here.
         uc.reg_write(RegisterMIPS::R0 as i32 + 25, u64::from(start)).ok()?;
     }
+    // What a compiler calls for arithmetic it has no instruction for does what it does.
+    let sums = |n: &str| helper(n).or_else(|| before_rules(n)).is_some();
     let functions: std::collections::BTreeSet<u64> =
-        any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|a| u64::from(a) & bits).collect();
+        any.laid.functions.iter().filter(|f| !sums(&f.name)).map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|a| u64::from(a) & bits).collect();
     let (pc, sp_register, link, result, word, big, arguments) = (m.pc, m.sp, m.link, m.result, m.word, m.big, m.arguments.clone());
     let known = || any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|f| ((u64::from(f) & bits) as u32, f));
     let counts: std::collections::BTreeMap<u32, Vec<Taken>> = known().map(|(at, f)| (at, any.takes(f))).collect();
@@ -300,6 +320,10 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     };
     let beside: std::collections::BTreeMap<u32, (u32, (bool, bool))> = known().map(|(at, f)| (at, (any.pops(f), any.registers(f)))).collect();
     let odd = u64::from(thumb);
+    // A copy of whole words is a copy too, and which one is called is for the compiler to say.
+    let plain = |n: &str| any.laid.functions.iter().find(|f| f.name == n).map(|f| f.at);
+    let words = any.laid.functions.iter().filter_map(|f| Some(((u64::from(f.at) & bits) as u32, plain(f.name.strip_suffix("_w")?)?)));
+    let same: std::collections::BTreeMap<u32, u32> = words.collect();
     // Where the function's caller's part of the stack starts.
     let top = sp;
     // Where numbers and text that never change are kept, in both objects.
@@ -320,7 +344,9 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
             }
             b.iter().rev().fold(0u64, |v, x| v << 8 | u64::from(*x))
         };
-        if uc.get_data().steps == 1 || !functions.contains(&at) {
+        // Code never runs in these: something there was called through a pointer.
+        let pointer = link.is_some() && !one && ((memory_at..memory_at + memory_size).contains(&at) || at < LOW.min(base));
+        if uc.get_data().steps == 1 || !pointer && !functions.contains(&at) {
             return;
         }
         let sp = uc.reg_read(sp_register).unwrap_or(0);
@@ -334,17 +360,27 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
             Taken::Register(k) => arguments.get(*k).map_or(0, |r| uc.reg_read(*r).unwrap_or(0)),
             Taken::Stack(k) => read(uc, sp.wrapping_add_signed(i64::from(*k))),
         };
+        let register = |r: &i32| uc.reg_read(*r).unwrap_or(0);
+        // The function's own address was put in one of them to be called, and isn't an argument.
+        let argument = |v: u64| if v & !1 == at { ANY } else { v };
+        let more: Vec<u64> = arguments.iter().filter(|_| pointer).map(register).map(argument).collect();
         let mut given: Vec<u64> = counts.get(&(at as u32)).into_iter().flatten().map(|t| word_at(t) & 0xffff_ffff).collect();
+        given.extend(more.first());
         for (_, r) in [(ecx, RegisterX86::ECX), (edx, RegisterX86::EDX)].into_iter().filter(|x| x.0) {
             given.push(uc.reg_read(r as i32).unwrap_or(0));
         }
         // A variable of its own is as deep in the stack as the frame is big, which may differ.
-        let given = given.into_iter().map(|v| if (sp..top).contains(&v) { stack } else { v });
+        let own = |v: u64| if (sp..top).contains(&v) { stack } else { v };
+        let given = given.into_iter().map(own);
         // A constant of the made object's own is somewhere else than the original's: what's there
         // is what counts.
         let given = given.map(|v| (v, if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v })).collect();
+        let handed = more.into_iter().skip(1).map(own).collect();
         let d = uc.get_data_mut();
-        d.calls.push((at as u32, given));
+        d.calls.push((same.get(&(at as u32)).copied().unwrap_or(at as u32), given));
+        if pointer {
+            d.handed.push(handed);
+        }
         if never.contains(&at) {
             d.over = true;
             let _ = uc.emu_stop();
@@ -382,12 +418,25 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     }
     let of = |r: i32| uc.reg_read(r).unwrap_or(0);
     let result = if over { 0 } else { m.upper.map_or_else(|| of(m.result), |r| of(m.result) & 0xffff | (of(r) & 0xffff) << 16) };
-    Some(Outcome { finished, stopped, result, memory, calls: std::mem::take(&mut uc.get_data_mut().calls) })
+    Some(Outcome {
+        finished,
+        stopped,
+        result,
+        memory,
+        calls: std::mem::take(&mut uc.get_data_mut().calls),
+        handed: std::mem::take(&mut uc.get_data_mut().handed),
+    })
 }
 
 /// Run both, and compare.
 pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
-    let room = if any.laid.image.short { SEGMENT } else { WIDE };
+    let mut room = if any.laid.image.short { SEGMENT } else { WIDE };
+    // Some programs are far from where others are, and a call goes only so far.
+    let (first, last) = any.laid.image.sections.iter().fold((u32::MAX, 0), |(a, z), s| (a.min(s.va), z.max(s.va + s.size)));
+    let made_at = made.image.sections.iter().filter(|s| s.code).map(|s| s.va).min().unwrap_or(0);
+    if !any.laid.image.short && first > 0x4000_0000 {
+        room.beside = (last.next_multiple_of(0x10_0000) + 0x10_0000).wrapping_sub(made_at & !0xfff);
+    }
     let Some(sections) = any.beside(made, room.beside) else { return Verdict::Unknown };
     let (old, new) = (any.laid.is_thumb(entry), made.is_thumb(at));
     let (Some(a), Some(b)) = (machine(&any.laid, old, any.convention()), machine(made, new, any.convention())) else { return Verdict::Unknown };
@@ -406,9 +455,12 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         image.sections.iter().filter_map(|s| Some((s.va, image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?.to_vec()))).collect();
     let like = |a: u64, b: u64| alike(&old_sections, &sections, a, b);
     let word = |b: &[u8]| if image.big { b.iter().fold(0, |v, x| v << 8 | u64::from(*x)) } else { b.iter().rev().fold(0, |v, x| v << 8 | u64::from(*x)) };
-    let each = |t: u64, apart: bool| Some((run(any, &[], entry, &a, old, (t, apart))?, run(any, &sections, at + room.beside, &b, new, (t, apart))?));
+    let each =
+        |t: u64, apart: bool| Some((run(any, &[], entry, &a, old, (t, apart))?, run(any, &sections, at.wrapping_add(room.beside), &b, new, (t, apart))?));
     match compared(&each, false, mask, &like, &word) {
         Verdict::Different(_) if any.chosen(entry) => Verdict::Unknown,
+        // What's in the registers after the first may be left over.
+        Verdict::Different(why) if why.starts_with("handed on") => Verdict::Overlap(why),
         Verdict::Different(why) if compared(&each, true, mask, &like, &word) == Verdict::Same => Verdict::Overlap(why),
         v => v,
     }
@@ -428,16 +480,29 @@ fn compared(each: &dyn Fn(u64, bool) -> Option<(Outcome, Outcome)>, apart: bool,
         let differs = [
             (x.finished != y.finished, "only one gets to its end"),
             (calls(&x) != calls(&y), "calls"),
-            (x.calls.iter().zip(&y.calls).any(|(p, q)| p.1.iter().zip(&q.1).any(|(a, b)| a.1 != b.1 && !like(a.0, b.0))), "arguments"),
+            (
+                x.calls.iter().zip(&y.calls).any(|(p, q)| p.1.iter().zip(&q.1).any(|(a, b)| a.1 != b.1 && a.1 != ANY && b.1 != ANY && !like(a.0, b.0))),
+                "arguments",
+            ),
             (x.memory != y.memory && x.memory.chunks(4).zip(y.memory.chunks(4)).any(|(a, b)| a != b && !like(word(a), word(b))), "memory"),
             ((x.result ^ y.result) & mask != 0 && !like(x.result, y.result), "result"),
+            (x.handed.iter().flatten().zip(y.handed.iter().flatten()).any(|(a, b)| a != b && *a != ANY && *b != ANY), "handed on"),
         ];
         if let Some(d) = differs.iter().find(|d| d.0) {
-            let k = x.calls.iter().zip(&y.calls).position(|(a, b)| a.0 != b.0 || a.1.iter().zip(&b.1).any(|(a, b)| a.1 != b.1 && !like(a.0, b.0))).unwrap_or(0);
+            let k = x
+                .calls
+                .iter()
+                .zip(&y.calls)
+                .position(|(a, b)| a.0 != b.0 || a.1.iter().zip(&b.1).any(|(a, b)| a.1 != b.1 && a.1 != ANY && b.1 != ANY && !like(a.0, b.0)))
+                .unwrap_or(0);
             let call = |o: &Outcome| o.calls.get(k).map(|c| format!("{:x}{:x?}", c.0, c.1.iter().map(|v| v.0).collect::<Vec<_>>())).unwrap_or_default();
             let m = x.memory.iter().zip(&y.memory).position(|(a, b)| a != b).unwrap_or(0);
             return Verdict::Different(match d.1 {
                 w @ ("calls" | "arguments") => format!("{w}: {} for {}", call(&y), call(&x)),
+                "handed on" => {
+                    let k = x.handed.iter().zip(&y.handed).position(|(a, b)| a != b).unwrap_or(0);
+                    format!("handed on: {:x?} for {:x?}", y.handed.get(k), x.handed.get(k))
+                }
                 "memory" => format!("memory at {m:x}"),
                 "only one gets to its end" => format!("{} for {}", y.stopped, x.stopped),
                 w => w.into(),

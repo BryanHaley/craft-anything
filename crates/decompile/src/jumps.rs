@@ -31,6 +31,23 @@ fn twice(ops: &[Op]) -> bool {
     ops.iter().all(quiet) && !ops.iter().filter_map(|o| o.out.as_ref()).filter(|v| v.space == Space::Register).any(reads)
 }
 
+/// ARM code before `blx` calls by a register with a jump, once the address after that is in the link
+/// register: `mov lr, pc` right before it, or `add lr, pc, #8` some way before. SLEIGH only takes the
+/// jump for a call when it has just read the first, and it isn't asked for what's known already.
+pub fn comes_back(image: &Image, at: u32, ops: &mut [Op]) {
+    let Some(last) = ops.last_mut().filter(|o| o.code == OpCode::BranchIndirect) else { return };
+    let after = |a: u32| {
+        let w = image.u32(a)? & 0x0fff_ffff;
+        // Reading `pc` gives what's two instructions on.
+        let more = if w == 0x01a0_e00f { 0 } else { (w & 0xffff_f000 == 0x028f_e000).then(|| (w & 0xff).rotate_right(w >> 7 & 0x1e))? };
+        Some(a.wrapping_add(8).wrapping_add(more))
+    };
+    // The address says which jump it's for, however far that is.
+    if (1..256).filter_map(|k| at.checked_sub(4 * k)).any(|a| after(a) == Some(at + 4)) {
+        last.code = OpCode::CallIndirect;
+    }
+}
+
 /// PowerPC code that can be anywhere calls the next instruction to learn where it is, or jumps past
 /// a number kept there that way, or calls the one word in front of the table of addresses, which
 /// only comes back: what's left of each is that the link register has the address after it.

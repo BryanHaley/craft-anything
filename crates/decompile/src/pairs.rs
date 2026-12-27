@@ -37,6 +37,7 @@ pub fn join(s: &mut Ssa, big: bool, upper_first: bool, next: &[(u32, u32, bool)]
             }
         }
     }
+    p.lower_shifted(&live);
     p.stores();
     if p.s.step == 1 {
         p.passed();
@@ -177,6 +178,61 @@ impl Pairs<'_> {
         Some((l.0, (upper[0], l.1[0]), (upper[1], l.1[1])))
     }
 
+    /// The halves and the distance that half of a shifted number was made of: what's left of its own half,
+    /// and what came over from the other.
+    fn crossed(&self, id: Id, right: bool) -> Option<(Halves, u64)> {
+        let (OpCode::Int(IntOp::Bitwise(BoolOp::Or)), i) = self.op(id)? else { return None };
+        let one = |id: Id| {
+            let (o, i) = self.op(id)?;
+            Some((o, i[0], self.s.constant(i[1])?))
+        };
+        let (x, y) = (one(i[0])?, one(i[1])?);
+        let shift = |k| OpCode::Int(k);
+        let (down, up) = if x.0 == shift(IntOp::ShiftLeft) { (y, x) } else { (x, y) };
+        let fits = down.0 == shift(IntOp::ShiftRight(IntSign::Unsigned)) && up.0 == shift(IntOp::ShiftLeft) && down.2 + up.2 == 32 && down.2 != 0 && up.2 != 0;
+        // The upper half goes up, the lower one down.
+        fits.then_some(((up.1, down.1), if right { down.2 } else { up.2 }))
+    }
+
+    /// The shift two halves are the result of, what was shifted, and how far.
+    fn shifted(&self, (hi, lo): Halves) -> Option<(IntOp, Halves, u64)> {
+        let by = |id: Id| self.op(id).and_then(|(o, i)| Some((o, i[0], self.s.constant(*i.get(1)?)?)));
+        if let Some((x, n)) = self.crossed(lo, true) {
+            // A sign stays what it is however far it's shifted.
+            if hi == x.0 && self.signs(x.0, x.1) {
+                return Some((IntOp::ShiftRight(IntSign::Signed), x, n));
+            }
+            let (OpCode::Int(o @ IntOp::ShiftRight(_)), h, m) = by(hi)? else { return None };
+            return (h == x.0 && m == n).then_some((o, x, n));
+        }
+        let (x, n) = self.crossed(hi, false)?;
+        let (OpCode::Int(o @ IntOp::ShiftLeft), l, m) = by(lo)? else { return None };
+        (l == x.1 && m == n).then_some((o, x, n))
+    }
+
+    /// The lower half of a number that was shifted, where nothing uses the upper one.
+    fn lower_shifted(&mut self, live: &[bool]) {
+        for id in (0..live.len()).filter(|k| live[*k]).map(|k| k as Id) {
+            if self.s.resolve(id) != id || self.s.node(id).size != 4 || self.made.keys().any(|p| p.1 == id) {
+                continue;
+            }
+            let Some((x, n)) = self.crossed(id, true) else { continue };
+            if self.can(x, &mut HashSet::new()) != Some(true) {
+                continue;
+            }
+            // The upper one may still be there to say whether there was a sign.
+            let bare = |k: &Node| {
+                k.kind == Kind::Op(OpCode::Int(IntOp::ShiftRight(IntSign::Unsigned))) && self.s.resolve(k.ins[0]) == x.0 && self.s.constant(k.ins[1]) == Some(n)
+            };
+            let sign = if self.s.nodes.iter().any(bare) { IntSign::Unsigned } else { IntSign::Signed };
+            let whole = self.whole(x, id);
+            let far = self.s.number(n, 4, id);
+            let new = self.s.derived(OpCode::Int(IntOp::ShiftRight(sign)), vec![whole, far], 8, id);
+            let low = self.s.piece_of(new, 0, 4, id);
+            self.s.moved[id as usize] = low;
+        }
+    }
+
     /// The halves that `neg hi; neg lo; sbb hi, 0` makes one number of.
     fn negated(&self, h: &(OpCode, Vec<Id>), l: &(OpCode, Vec<Id>)) -> Option<Halves> {
         let of = |x: &(OpCode, Vec<Id>)| (x.0 == OpCode::Int(IntOp::Negate)).then(|| x.1[0]);
@@ -273,6 +329,7 @@ impl Pairs<'_> {
             }
             _ if self.signs(hi, lo) => Some(false),
             _ if self.upper(hi).is_some_and(|w| self.lower(w, lo, 0)) => Some(true),
+            _ if let Some((_, x, _)) = self.shifted(pair) => self.can(x, seen).map(|_| true),
             _ => {
                 let (_, x, y) = self.split(pair)?;
                 let simple = matches!(self.op(lo), Some((OpCode::Int(IntOp::Bitwise(_)), _)));
@@ -295,6 +352,9 @@ impl Pairs<'_> {
             return a & 0xffff_ffff == b & 0xffff_ffff;
         }
         if matches!(self.op(lo), Some((OpCode::Subpiece, i)) if i[0] == whole && self.s.constant(i[1]) == Some(0)) {
+            return true;
+        }
+        if self.made.iter().any(|(p, w)| p.1 == lo && self.s.resolve(*w) == whole) {
             return true;
         }
         match (self.op(whole), self.op(lo)) {
@@ -362,6 +422,10 @@ impl Pairs<'_> {
             }
             _ if !self.signs(hi, lo) && self.upper(hi).is_some_and(|w| self.lower(w, lo, 0)) => self.upper(hi).unwrap_or(like),
             _ if self.signs(hi, lo) => self.s.derived(OpCode::Int(IntOp::Extension(IntSign::Signed)), vec![lo], 8, hi),
+            _ if let Some((op, x, n)) = self.shifted(pair) => {
+                let (a, far) = (self.whole(x, like), self.s.number(n, 4, lo));
+                self.s.derived(OpCode::Int(op), vec![a, far], 8, if h.at > l.at { hi } else { lo })
+            }
             _ => {
                 let Some((op, x, y)) = self.split(pair) else { return like };
                 if op == OpCode::Int(IntOp::Negate) {

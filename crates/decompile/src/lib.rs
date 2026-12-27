@@ -3,6 +3,7 @@
 
 pub mod abi;
 pub mod any;
+pub mod armed;
 pub mod arrays;
 pub mod asm;
 pub mod bits;

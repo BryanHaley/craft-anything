@@ -1077,11 +1077,15 @@ pub fn unfit(body: &[Stmt], vars: &[crate::tree::Slot]) -> Option<&'static str> 
     if !jumps.is_subset(&labels) {
         return Some("a jump to code that has no place in it");
     }
-    let mut bits = false;
+    let (mut bits, mut unset) = (false, false);
     crate::tree::each_expr(body, &mut |e| {
+        unset |= matches!(e, Expr::Call(c) if c.who == crate::tree::Who::Named(crate::raise::UNSET));
         if let Expr::Bin(Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::Shr | Bin::Rem, a, b) = e {
             bits |= a.ty(vars).is_float() || b.ty(vars).is_float();
         }
     });
+    if unset {
+        return Some("a value that isn't there when it's needed");
+    }
     bits.then_some("a fraction's bits worked on as a number's")
 }

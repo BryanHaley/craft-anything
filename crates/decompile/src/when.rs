@@ -73,9 +73,11 @@ fn touches(a: &Varnode, b: &Varnode) -> bool {
     a.space == Space::Register && b.space == Space::Register && a.offset < b.offset + u64::from(b.size) && b.offset < a.offset + u64::from(a.size)
 }
 
-/// Whether two instructions can change places.
-fn apart(a: &[Op], b: &[Op]) -> bool {
-    let writes = |x: &[Op], y: &[Op]| x.iter().filter_map(|o| o.out).any(|w| y.iter().flat_map(|o| o.ins.iter().chain(&o.out)).any(|v| touches(&w, v)));
+/// Whether two instructions can change places. Each sets those in `own` before it looks at them.
+fn apart(a: &[Op], b: &[Op], own: &[Varnode]) -> bool {
+    let counts = |w: &Varnode| !own.iter().any(|s| touches(s, w));
+    let writes =
+        |x: &[Op], y: &[Op]| x.iter().filter_map(|o| o.out).filter(counts).any(|w| y.iter().flat_map(|o| o.ins.iter().chain(&o.out)).any(|v| touches(&w, v)));
     let looks = |x: &[Op]| x.iter().any(|o| o.code == OpCode::Load || o.ins.iter().any(|v| v.space == Space::Ram));
     let stores = |x: &[Op]| x.iter().any(|o| o.code == OpCode::Store || o.out.is_some_and(|v| v.space == Space::Ram));
     let goes = |x: &[Op]| x.iter().any(|o| matches!(o.code, OpCode::Branch | OpCode::BranchIndirect | OpCode::Return | OpCode::Call | OpCode::CallIndirect));
@@ -83,7 +85,8 @@ fn apart(a: &[Op], b: &[Op]) -> bool {
 }
 
 /// A function's instructions as steps, those done under a condition as its test and the rest;
-/// `flags` are the four registers of the conditions.
+/// `flags` are the four registers of the conditions, and after them come those only the processor's
+/// description has, for use within one instruction.
 pub fn steps(
     lifted: BTreeMap<u32, (Vec<Op>, u32)>,
     tables: &BTreeMap<u32, Vec<u32>>,
@@ -108,7 +111,7 @@ pub fn steps(
         let when = conditions.get(&at).copied().filter(|_| ops.iter().any(|o| o.code == OpCode::BranchConditional));
         list.push(One { at, n, ops, when });
     }
-    let sets = |ops: &[Op]| ops.iter().filter_map(|o| o.out).any(|o| flags.iter().any(|f| touches(f, &o)));
+    let sets = |ops: &[Op]| ops.iter().filter_map(|o| o.out).any(|o| flags.iter().take(4).any(|f| touches(f, &o)));
     // One that's always done goes before those it was put among.
     for k in 1..list.len() {
         let among = |o: &One| o.when.is_none() && !targets.contains(&o.at) && !sets(&o.ops);
@@ -118,14 +121,23 @@ pub fn steps(
             continue;
         }
         let mut to = k;
-        while to > 0 && list[to - 1].when.is_some() && !targets.contains(&list[to - 1].at) && apart(&list[to - 1].ops, &list[k].ops) {
+        // What changes the flags ends those done together, so right after that will do.
+        let open = |o: &One| o.when.is_some() && !sets(&o.ops);
+        while to > 0 && open(&list[to - 1]) && !targets.contains(&list[to - 1].at) && apart(&list[to - 1].ops, &list[k].ops, flags.get(4..).unwrap_or(&[])) {
             to -= 1;
         }
-        if to == 0 || list[to - 1].when.is_none() {
+        if to == 0 || !open(&list[to - 1]) {
             let one = list.remove(k);
             list.insert(to, one);
         }
     }
+    // A branch to another function, taken by what's done under its condition as well: that goes on at
+    // a step of its own, as there's nothing here at the other end.
+    let inside: BTreeSet<u32> = list.iter().map(|o| o.at).collect();
+    let away = |o: &One| -> Option<Varnode> {
+        let b = o.ops.last().filter(|o| o.code == OpCode::BranchConditional)?;
+        b.ins.first().copied().filter(|v| v.space != Space::Const && !inside.contains(&(v.offset as u32)))
+    };
     // Where to go on from the one at `k`, given a condition that holds.
     let onward = |k: usize, known: Option<u8>| -> u32 {
         let mut k = k + 1;
@@ -133,6 +145,7 @@ pub fn steps(
             match (o.when, known) {
                 (Some(w), Some(known)) => match told(known, w) {
                     // A branch has nothing besides its test.
+                    Some(true) if away(o).is_some() => return o.at | 1,
                     Some(true) => return o.ops.last().filter(|o| o.code == OpCode::BranchConditional).map_or(o.at | 1, |b| b.ins[0].offset as u32),
                     Some(false) => k += 1,
                     None => return o.at,
@@ -159,6 +172,10 @@ pub fn steps(
         // A branch's own test already says where it goes.
         if rest.is_empty() {
             steps.push(Step { at: o.at, ops, next: gap(onward(k, Some(when ^ 1))) });
+            if let Some(v) = away(o) {
+                let go = Op { addr: u64::from(o.at), code: OpCode::Branch, out: None, ins: vec![v] };
+                steps.push(Step { at: o.at | 1, ops: vec![go], next: o.at + o.n });
+            }
             continue;
         }
         if let Some(v) = ops[test].ins.first_mut() {

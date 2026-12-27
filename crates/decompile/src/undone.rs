@@ -2,16 +2,70 @@
 
 use crate::tree::{self, Bin, Expr, Loop, Role, Slot, Source, Stmt, Ty, Var};
 
-/// Conditions and what's done by them, as they're written.
-pub fn conditions(s: &mut Source) {
+/// Conditions and what's done by them, as they're written; `mixed` where what else is worked out may
+/// come between the parts of one.
+pub fn conditions(s: &mut Source, mixed: bool) {
     let vars = s.vars.clone();
     let once: Vec<Var> = (0..vars.len()).filter(|v| count(&s.body, *v) == 1).collect();
     tree::each_body_mut(&mut s.body, &mut |b| {
         ends_it_first(b);
         either_way(b);
         same_ends(b);
+        if mixed {
+            joined_tests(b, &vars, &once);
+        }
         one_condition(b, &vars, &once);
         same_tails(b);
+    });
+}
+
+/// Two `if`s in a row that ask the same thing, or its opposite, are one: instructions done on a
+/// condition with others between them.
+pub fn asked_once(s: &mut Source) {
+    let shown: Vec<Var> = {
+        let mut out = Vec::new();
+        tree::each_expr(&s.body, &mut |e| out.extend(if let Expr::Local(v, _) = e { Some(*v) } else { None }));
+        out
+    };
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        // What's read between them for the second may as well be read before the first.
+        for k in 1..b.len().saturating_sub(1) {
+            let (Stmt::If(a, yes, no), Stmt::Set(v, x), Stmt::If(c, ..)) = (&b[k - 1], &b[k], &b[k + 1]) else { continue };
+            let own = [yes.as_slice(), no.as_slice()];
+            let still = own.iter().all(|b| sets(b, *v) == 0 && count(b, *v) == 0 && b.iter().all(|s| leaves_alone(s, x))) && !shown.contains(v);
+            if still && (a == c || a.clone().opposite() == *c) && !uses(a, *v) && quiet(x) {
+                b.swap(k - 1, k);
+            }
+        }
+        let mut k = 0;
+        while k + 1 < b.len() {
+            let (Stmt::If(a, yes, no), Stmt::If(c, ..)) = (&b[k], &b[k + 1]) else {
+                k += 1;
+                continue;
+            };
+            let (same, other) = (a == c, a.clone().opposite() == *c);
+            let mut kept = true;
+            a.each(&mut |e| {
+                kept &= match e {
+                    Expr::Var(v) => !shown.contains(v) && sets(yes, *v) == 0 && sets(no, *v) == 0,
+                    Expr::Num(..) | Expr::Cast(..) | Expr::Bin(..) | Expr::Un(..) => true,
+                    _ => false,
+                }
+            });
+            let on = |b: &[Stmt]| !crate::structure::ends(b);
+            if !kept || !(same || other) || !on(yes) || !on(no) {
+                k += 1;
+                continue;
+            }
+            let Stmt::If(_, mut first, mut second) = b.remove(k + 1) else { continue };
+            if other {
+                std::mem::swap(&mut first, &mut second);
+            }
+            if let Stmt::If(_, yes, no) = &mut b[k] {
+                yes.extend(first);
+                no.extend(second);
+            }
+        }
     });
 }
 
@@ -33,6 +87,32 @@ fn sets(b: &[Stmt], v: Var) -> usize {
     let mut n = 0;
     tree::each_stmt(b, &mut |s| n += usize::from(matches!(s, Stmt::Set(x, _) if *x == v)));
     n
+}
+
+/// Whether a statement surely changes nothing that's read for a value: it sets no variable of it, and
+/// stores beside what's read, by the same address and other distances from it.
+fn leaves_alone(s: &Stmt, x: &Expr) -> bool {
+    let place = |a: &Expr| match a {
+        Expr::Bin(Bin::Add, b, n) => match (&**b, &**n) {
+            (Expr::Var(v), Expr::Num(n, _)) => Some((*v, *n)),
+            _ => None,
+        },
+        Expr::Var(v) => Some((*v, 0)),
+        _ => None,
+    };
+    match s {
+        Stmt::Set(v, e) => quiet(e) && !uses(x, *v),
+        Stmt::Store(t, to, e, _) => {
+            let mut fine = quiet(e);
+            x.each(&mut |r| {
+                if let Expr::At(u, from) = r {
+                    fine &= matches!((place(to), place(from)), (Some((v, m)), Some((w, n))) if v == w && (m + i64::from(t.size()) <= n || n + i64::from(u.size()) <= m));
+                }
+            });
+            fine
+        }
+        _ => false,
+    }
 }
 
 /// What both ways end with comes after them.
@@ -94,6 +174,74 @@ fn one_condition(b: &mut Vec<Stmt>, vars: &[Slot], once: &[Var]) {
         if let (Some(c), Stmt::If(old, ..)) = (found, &mut b[k + 2]) {
             *old = c;
             b.drain(k..k + 2);
+        }
+        k += 1;
+    }
+}
+
+/// Whether working something out changes nothing and calls nothing.
+fn quiet(e: &Expr) -> bool {
+    let mut all = true;
+    e.each(&mut |x| all &= !matches!(x, Expr::Call(_) | Expr::Made(..) | Expr::Assign(..) | Expr::Step(..) | Expr::Stepped(..)));
+    all
+}
+
+/// The first statement after `k` that isn't only working out something else than what `v = e` there
+/// does, and could be done before it as well.
+fn past_others(b: &[Stmt], k: usize, v: Var, e: &Expr) -> usize {
+    let other = |s: &&Stmt| matches!(s, Stmt::Set(w, x) if *w != v && quiet(x) && !uses(x, v) && !uses(e, *w));
+    k + 1 + b[k + 1..].iter().take_while(other).count()
+}
+
+/// `c = a; if (!a) c = b;` is `c = a || b;` whatever else is worked out between, and a test that has
+/// the only use of `c` has that itself.
+fn joined_tests(b: &mut Vec<Stmt>, vars: &[Slot], once: &[Var]) {
+    let mut k = 0;
+    while k < b.len() {
+        let Stmt::Set(v, first) = &b[k] else {
+            k += 1;
+            continue;
+        };
+        let (v, first) = (*v, first.clone());
+        let j = past_others(b, k, v, &first);
+        let Some(Stmt::If(a, yes, no)) = b.get(j).filter(|_| once.contains(&v) && quiet(&first)) else {
+            k += 1;
+            continue;
+        };
+        let mut yes = yes.clone();
+        if no.is_empty() && yes.len() > 1 {
+            joined_tests(&mut yes, vars, once);
+        }
+        let whole = match &yes[..] {
+            [Stmt::Set(w, x)] if *w == v && no.is_empty() && quiet(a) && quiet(x) && !uses(a, v) && !uses(x, v) && x.ty(vars) == Ty::Bool => match first {
+                Expr::Num(0, _) => Some(Expr::bin(Bin::Both, a.clone(), x.clone())),
+                Expr::Num(1, _) => Some(Expr::bin(Bin::Either, a.clone().opposite(), x.clone())),
+                _ if first == *a => Some(Expr::bin(Bin::Both, first.clone(), x.clone())),
+                _ if first == a.clone().opposite() => Some(Expr::bin(Bin::Either, first.clone(), x.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(e) = whole {
+            b.remove(j);
+            b.remove(k);
+            // It's looked at again from here, for more of the kind and for what asks for it.
+            k = j - 1;
+            b.insert(k, Stmt::Set(v, e));
+            continue;
+        }
+        let asked = matches!(first, Expr::Bin(Bin::Both | Bin::Either, ..)) && uses(a, v) && quiet(a);
+        if let (true, Stmt::If(a, ..)) = (asked, &mut b[j]) {
+            let not = Expr::Un(tree::Un::No, Box::new(Expr::Var(v)));
+            a.each_mut(&mut |x| {
+                if *x == not {
+                    *x = first.clone().opposite();
+                } else if *x == Expr::Var(v) {
+                    *x = first.clone();
+                }
+            });
+            b.remove(k);
+            continue;
         }
         k += 1;
     }

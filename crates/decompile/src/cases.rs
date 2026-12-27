@@ -65,7 +65,8 @@ fn numbers(e: &Expr, out: &mut BTreeSet<i64>) {
 /// The `switch` that starts with the test at the end of a block, on a value something holds.
 pub fn find(b: &[Piece], first: usize, held: &Expr) -> Option<Cases> {
     let mut tests = vec![first];
-    let mut near = BTreeSet::new();
+    // Without a sign, the numbers from nothing up are far from those below.
+    let mut near = BTreeSet::from([-1, 0]);
     let mut k = 0;
     while let Some(&at) = tests.get(k) {
         k += 1;

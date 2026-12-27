@@ -163,7 +163,7 @@ impl Maker {
             "mips" | "mipsel" | "mipsee" if gcc => Places::Up,
             // Seen by compiling two variables that have their addresses taken.
             _ if gcc && level != "0" && since(if clang { [3, 4] } else { [4, 6] }) => Places::Up,
-            _ if gcc => Places::Down,
+            _ if gcc || self.family == "ads" => Places::Down,
             _ => Places::Unknown,
         };
         // Compiled small samples say so for each: GCC's later scheduler, as Sony had it.
@@ -182,6 +182,11 @@ impl Maker {
             leaves: !processor.starts_with("mips"),
             last: !gcc && processor != "x64" || clang || gcc && since([3, 0]),
             echoes: visual || clang,
+            // Seen by compiling variables and arguments whose address is taken.
+            rooms: self.family == "ads",
+            // Seen by compiling the same condition written each way round.
+            elses_first: self.family == "ads" && !self.id.contains("thumb"),
+            second_first: self.family == "ads" && !self.id.contains("thumb"),
             counts: ido,
             places,
             scales: gcc && !is("clang") && places == Places::Up && !has("-O0"),
@@ -268,6 +273,7 @@ impl Maker {
             size,
             never,
             attributes: never.1.contains("attribute"),
+            moves: self.family == "ads" && flags.iter().any(|f| f.contains("/ropi")),
             aligns,
             ours,
             returns: self.family == "mpw",

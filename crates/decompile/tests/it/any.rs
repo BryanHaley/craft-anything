@@ -836,6 +836,452 @@ fn a_converted_fraction_is_no_comparison() {
     assert!(s.contains("(int)a1"), "{s}");
 }
 
+/// Registers that are only pushed for room, and taken off for the same, hold nothing: three numbers
+/// put there are one thing with an address.
+#[test]
+fn room_made_by_pushing_holds_what_is_put_there() {
+    // stmdb sp!, {r1, r2, r3, lr}; ldr r2, [r1]; str r2, [sp]; ldr r2, [r1, #4]; str r2, [sp, #4]; ldr r1, [r1, #8]; str r1, [sp, #8];
+    // mov r1, sp; bl 0x409000; ldmia sp!, {r1, r2, r3, lr}; bx lr
+    let code = [0xe92d_400e, 0xe591_2000, 0xe58d_2000, 0xe591_2004, 0xe58d_2004, 0xe591_1008, 0xe58d_1008, 0xe1a0_100d, 0xeb00_1ff6, 0xe8bd_400e, 0xe12f_ff1e];
+    let l = lifter("arm").expect("a processor");
+    let mut file = laid("arm", false, &words(&code, false));
+    file.missing = [(0x0040_9000, "sub_00409000".to_string())].into();
+    let language = Language { habits: Habits { rooms: true, ..Habits::default() }, ..PLAIN };
+    let s = Any::new(file, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source");
+    assert!(s.contains("field_8 = ") && s.contains("sub_00409000(a1, "), "{s}");
+}
+
+/// ARM code as ADS writes it, with another function at 0x409000.
+fn by_ads(code: &[u32]) -> String {
+    let l = lifter("arm").expect("a processor");
+    let mut file = laid("arm", false, &words(code, false));
+    file.missing = [(0x0040_9000, "sub_00409000".to_string())].into();
+    let language = Language { habits: Habits { rooms: true, elses_first: true, second_first: true, ..Habits::default() }, ..PLAIN };
+    Any::new(file, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source")
+}
+
+/// A jump to another function on a condition is a call made on that condition.
+#[test]
+fn a_last_call_can_be_made_on_a_condition() {
+    // cmp r1, #0; bne 0x409000; mov r0, #3; bx lr
+    let s = by_ads(&[0xe351_0000, 0x1a00_1ffd, 0xe3a0_0003, 0xe12f_ff1e]);
+    assert!(s.contains("sub_00409000(") && s.contains("return 3") && s.contains("if ("), "{s}");
+}
+
+/// A table of jumps, one for each number, is a `switch`.
+#[test]
+fn a_table_of_jumps_is_a_switch() {
+    // cmp r0, #2; addls pc, pc, r0, lsl #2; b other; b zero; b one; b two; and `mov r0, #...; bx lr` for each
+    let code = [
+        0xe350_0002,
+        0x908f_f100,
+        0xea00_0008,
+        0xea00_0001,
+        0xea00_0002,
+        0xea00_0003,
+        0xe3a0_0005,
+        0xe12f_ff1e,
+        0xe3a0_0009,
+        0xe12f_ff1e,
+        0xe3a0_0006,
+        0xe12f_ff1e,
+        0xe3a0_0000,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    assert!(s.contains("switch") && s.contains("return 9") && s.contains("return 6"), "{s}");
+}
+
+/// An argument put over what a variable held is given to the variable, not where the argument lives.
+#[test]
+fn an_argument_put_in_a_variable_is_no_home() {
+    // stmdb sp!, {r0-r4, lr}; mov r4, #0; str r4, [sp, #12]; strb r1, [sp, #12]; add r1, sp, #12; bl 0x409000; ldmia sp!, {r0-r4, lr}; bx lr
+    let s = by_ads(&[0xe92d_401f, 0xe3a0_4000, 0xe58d_400c, 0xe5cd_100c, 0xe28d_100c, 0xeb00_1ff9, 0xe8bd_401f, 0xe12f_ff1e]);
+    assert!(s.contains("a2;"), "{s}");
+}
+
+/// Instructions done on one condition with others between them are one `if`.
+#[test]
+fn a_condition_asked_twice_is_one() {
+    // cmp r1, #0; strne r2, [r0]; ldr r3, [r0, #8]; strne r3, [r0, #4]; bx lr
+    let s = by_ads(&[0xe351_0000, 0x1580_2000, 0xe590_3008, 0x1580_3004, 0xe12f_ff1e]);
+    assert_eq!(s.matches("if (").count(), 1, "{s}");
+}
+
+/// An ending the compiler made one of is written out on each way to it.
+#[test]
+fn endings_put_together_are_written_apart() {
+    // if (a[27]) a[2] = 0, a[3] = 0; else if (a[5]) a[2] = 1, a[3] = 1; else if (a[6]) a[2] = 2, a[3] = 2; return 1;
+    let code = [
+        0xe590_106c,
+        0xe351_0000,
+        0x13a0_1000,
+        0x1a00_0007,
+        0xe590_1014,
+        0xe351_0000,
+        0x13a0_1001,
+        0x1a00_0003,
+        0xe590_1018,
+        0xe351_0000,
+        0x0a00_0002,
+        0xe3a0_1002,
+        0xe580_1008,
+        0xe580_100c,
+        0xe3a0_0001,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    assert!(!s.contains("goto") && s.matches("= 1;").count() == 2 && s.matches("= 2;").count() == 2, "{s}");
+}
+
+/// A number just found to be nothing, and given back without being copied, was written as nothing.
+#[test]
+fn what_is_known_to_be_nothing_is_written_so() {
+    // stmdb sp!, {r4, lr}; bl 0x409000; movs r4, r0; beq end; mov r0, r4; bl 0x409000; mov r0, #1; end: ldmia sp!, {r4, lr}; bx lr
+    let s = by_ads(&[0xe92d_4010, 0xeb00_1ffe, 0xe1b0_4000, 0x0a00_0002, 0xe1a0_0004, 0xeb00_1ffa, 0xe3a0_0001, 0xe8bd_4010, 0xe12f_ff1e]);
+    assert!(s.contains("return 0") || s.contains("= 0"), "{s}");
+}
+
+/// A loop whose test comes after its body has all of that in its `while`.
+#[test]
+fn a_loops_test_sets_what_it_tests() {
+    // while ((c = a[*at]) != 44 && c != 10) to[n] = c, n++, ++*at; ++*at; to[n] = 0; return pair(to, n) + 1;
+    let code = [
+        0xe92d_4008,
+        0xe3a0_3000,
+        0xea00_0004,
+        0xe7c2_c003,
+        0xe591_c000,
+        0xe283_3001,
+        0xe28c_c001,
+        0xe581_c000,
+        0xe591_c000,
+        0xe7d0_c00c,
+        0xe35c_002c,
+        0x135c_000a,
+        0x1aff_fff5,
+        0xe591_0000,
+        0xe280_0001,
+        0xe581_0000,
+        0xe3a0_0000,
+        0xe7c2_0003,
+        0xe1a0_0002,
+        0xe1a0_1003,
+        0xeb00_1fea,
+        0xe8bd_4008,
+        0xe280_0001,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    assert!(s.contains("while ((") && !s.contains("break"), "{s}");
+}
+
+/// Of two numbers given back on one condition, the one set first is the first `return`.
+#[test]
+fn the_first_of_two_returns_is_written_first() {
+    // pair(1, 2); if (x[1] <= x[2]) return 0; x[2]++; return 1; and with the ways changed round
+    let code = [
+        0xe92d_4010,
+        0xe1a0_4000,
+        0xe3a0_0001,
+        0xe3a0_1002,
+        0xeb00_1ffa,
+        0xe594_0008,
+        0xe594_1004,
+        0xe151_0000,
+        0xc280_0001,
+        0xc584_0008,
+        0xe8bd_4010,
+        0xd3a0_0000,
+        0xc3a0_0001,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    assert!(s.find("return 0") < s.find("return 1"), "{s}");
+    let code = [
+        0xe92d_4010,
+        0xe1a0_4000,
+        0xe3a0_0001,
+        0xe3a0_1002,
+        0xeb00_1ffa,
+        0xe594_0008,
+        0xe594_1004,
+        0xe151_0000,
+        0xc280_0001,
+        0xc584_0008,
+        0xe8bd_4010,
+        0xc3a0_0001,
+        0xd3a0_0000,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    assert!(s.find("return 1") < s.find("return 0"), "{s}");
+}
+
+/// A call through an object that's the last thing done is made once.
+#[test]
+fn a_last_call_through_an_object_is_made_once() {
+    // return ((F)((int *)s->x[0])[4])(s, 16, a, 0);
+    let code = [0xe590_2000, 0xe3a0_3000, 0xe592_c010, 0xe1a0_2001, 0xe3a0_1010, 0xe12f_ff1c];
+    let s = by_ads(&code);
+    assert_eq!(s.matches("16").count(), 1, "{s}");
+}
+
+/// A condition the compiler asked again on one way only is a second `if` for both.
+#[test]
+fn a_condition_asked_again_on_one_way_is_an_if_of_its_own() {
+    // if (x[1] > 0) { x[1] -= x[2]; pair(x[3], 1); } if (x[1] <= 0) x[1] = 0; x[4] = 1; return 0;
+    let code = [
+        0xe92d_4010,
+        0xe1a0_4000,
+        0xe590_0004,
+        0xe350_0000,
+        0xda00_0008,
+        0xe594_1008,
+        0xe040_0001,
+        0xe584_0004,
+        0xe594_000c,
+        0xe3a0_1001,
+        0xeb00_1ff4,
+        0xe594_0004,
+        0xe350_0000,
+        0xca00_0001,
+        0xe3a0_0000,
+        0xe584_0004,
+        0xe3a0_0001,
+        0xe584_0010,
+        0xe8bd_4010,
+        0xe3a0_0000,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    assert!(!s.contains("goto") && !s.contains("else") && s.matches("if (").count() == 2, "{s}");
+}
+
+/// Room taken with the first register, and given back without loading it, is a function that gives something back.
+#[test]
+fn how_room_is_given_back_tells_of_a_result() {
+    // return ((Eight)((int *)s->x[0])[4])(s, a, b, c, d, e, f, g);
+    let code = [
+        0xe92d_407f,
+        0xe1a0_6003,
+        0xe28d_3020,
+        0xe1a0_5002,
+        0xe1a0_4001,
+        0xe1a0_c000,
+        0xe893_000f,
+        0xe88d_000f,
+        0xe59c_0000,
+        0xe1a0_3006,
+        0xe590_e010,
+        0xe1a0_000c,
+        0xe1a0_c00e,
+        0xe28f_e008,
+        0xe1a0_2005,
+        0xe1a0_1004,
+        0xe12f_ff1c,
+        0xe28d_d010,
+        0xe8bd_4070,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    assert!(s.contains("return"), "{s}");
+}
+
+/// A call given what a variable had is made before the variable is given more, wherever it's written.
+#[test]
+fn a_variable_moves_on_after_what_needed_it() {
+    // for (i = 0; i < n; i++) s->x[9] += f(t[i], n); with the step between the call and the store
+    let code = [
+        0xe92d_40f8,
+        0xe1a0_5000,
+        0xe3a0_0000,
+        0xe585_0024,
+        0xe1a0_7001,
+        0xe1a0_6002,
+        0xe3a0_4000,
+        0xea00_0006,
+        0xe7d7_0004,
+        0xe1a0_1006,
+        0xeb00_1ff4,
+        0xe595_1024,
+        0xe284_4001,
+        0xe080_0001,
+        0xe585_0024,
+        0xe154_0006,
+        0xbaff_fff6,
+        0xe8bd_40f8,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    let call = s.find("= sub_00409000(").or_else(|| s.find("sub_00409000(*")).unwrap_or_else(|| panic!("{s}"));
+    let step = s.rfind(" + 1").unwrap_or_else(|| panic!("{s}"));
+    // What a `for` says of each time round is done after it.
+    assert!(call < step || s.contains("for ("), "{s}");
+}
+
+/// Numbers without a sign that are less than all those asked for by name are among what's below a limit.
+#[test]
+fn numbers_from_nothing_up_are_not_forgotten() {
+    // if (c < 11 && c != 5 && c != 6 && k->x) g(k->x, n);
+    let code = [
+        0xe92d_4070,
+        0xe5d0_4004,
+        0xe1a0_5000,
+        0xe590_0000,
+        0xe1a0_6001,
+        0xe350_0000,
+        0x11a0_1004,
+        0x11a0_0006,
+        0x1b00_1ff6,
+        0xe354_000b,
+        0x2a00_0006,
+        0xe354_0005,
+        0x1354_0006,
+        0x1595_0008,
+        0x1350_0000,
+        0x11a0_1006,
+        0x18bd_4070,
+        0x1a00_1fed,
+        0xe8bd_4070,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    assert!(!s.contains("switch") || s.contains("case 0:"), "{s}");
+}
+
+/// A comparison with a number that takes two instructions is one.
+#[test]
+fn a_long_number_is_compared_with_once() {
+    // if (code < 258) return f(n, 1); if (code > 258) return f(n, 2); return n;
+    let code = [0xe1a0_2000, 0xe252_cf40, 0xa25c_c002, 0xe1a0_0001, 0xb3a0_1001, 0xba00_0001, 0xd12f_ff1e, 0xe3a0_1002, 0xea00_1ff6];
+    let s = by_ads(&code);
+    assert!(s.contains("258") && !s.contains("256"), "{s}");
+}
+
+/// What a function in the same file leaves alone may be kept in such a register over a call of it,
+/// also where that one jumps through a table.
+#[test]
+fn a_register_a_callee_leaves_alone_is_kept() {
+    // stmdb sp!, {lr}; mov r2, r1; bl F; ldmia sp!, {lr}; mul r0, r2, r0; bx lr;
+    // F: cmp r0, #1; addls pc, pc, r0, lsl #2; b C; b A; b B; A: mov r0, #5; bx lr; B: mov r0, #6; bx lr; C: mov r0, #0; bx lr
+    let code = [
+        0xe52d_e004,
+        0xe1a0_2001,
+        0xeb00_0002,
+        0xe49d_e004,
+        0xe000_0092,
+        0xe12f_ff1e,
+        0xe350_0001,
+        0x908f_f100,
+        0xea00_0005,
+        0xea00_0000,
+        0xea00_0001,
+        0xe3a0_0005,
+        0xe12f_ff1e,
+        0xe3a0_0006,
+        0xe12f_ff1e,
+        0xe3a0_0000,
+        0xe12f_ff1e,
+    ];
+    let l = lifter("arm").expect("a processor");
+    let mut file = laid("arm", false, &words(&code, false));
+    let second = AT + 24;
+    file.functions[0].size = 24;
+    file.functions.push(Named { at: second, size: 44, name: "g".into(), local: false, shared: false });
+    let language = Language { habits: Habits { rooms: true, elses_first: true, second_first: true, ..Habits::default() }, ..PLAIN };
+    let s = Any::new(file, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source");
+    assert!(s.contains("a2") && s.contains(" * "), "{s}");
+}
+
+/// A pointer that's called from `ip` found every register for arguments taken, also where they came in so.
+#[test]
+fn a_call_by_the_last_register_hands_on_all() {
+    // ldr ip, [r0]; ldr ip, [ip, #0x14]; bx ip
+    let s = by_ads(&[0xe590_c000, 0xe59c_c014, 0xe12f_ff1c]);
+    assert!(s.contains("a1, a2, a3, a4);"), "{s}");
+}
+
+/// How far a byte is stored in one instruction tells whether it has a sign.
+#[test]
+fn a_far_bytes_address_tells_its_sign() {
+    // ((unsigned char *)s)[0x1234] = v; and the same with a sign
+    let (bare, signed) = (by_ads(&[0xe280_0d40, 0xe5c0_1234, 0xe12f_ff1e]), by_ads(&[0xe280_0d48, 0xe5c0_1034, 0xe12f_ff1e]));
+    assert!(bare.contains("unsigned char") && !signed.contains("unsigned char"), "{bare}{signed}");
+}
+
+/// A number held in a register over a call was a variable's.
+#[test]
+fn a_number_held_over_a_call_is_a_variable() {
+    // int z = 0; int r = f(a, 1); r += f(r, z); return r;
+    let s = by_ads(&[0xe92d_4038, 0xe3a0_5000, 0xe3a0_1001, 0xeb00_1ffb, 0xe1a0_4000, 0xe1a0_1005, 0xeb00_1ff8, 0xe080_0004, 0xe8bd_4038, 0xe12f_ff1e]);
+    assert!(s.contains("= 0;") && !s.contains(", 0)"), "{s}");
+}
+
+/// A number stored from the second free register had its place's address worked out first.
+#[test]
+fn a_member_set_through_its_address_is_written_so() {
+    // int *m = &x->m; x->v = 1; *m = 0; return x;
+    let s = by_ads(&[0xe3a0_2001, 0xe580_2000, 0xe3a0_2000, 0xe580_2004, 0xe12f_ff1e]);
+    assert!(s.lines().any(|l| l.trim_start().starts_with('*')), "{s}");
+}
+
+/// Part of a structure nothing was put in is copied with the rest: that's no argument.
+#[test]
+fn what_nothing_was_put_in_is_a_variable() {
+    // P p; if (s->n) p.a = s->n; s->x[1] = p; with p in registers kept for the caller
+    let s = by_ads(&[0xe92d_4030, 0xe590_2040, 0xe352_0000, 0x11a0_4002, 0xe280_2008, 0xe882_0030, 0xe8bd_4030, 0xe12f_ff1e]);
+    assert!(s.contains("(Data_00401000* a1)"), "{s}");
+}
+
+/// Where an array on the stack stops is given to what goes through it, though nothing is there.
+#[test]
+fn an_arrays_end_is_an_address_in_it() {
+    // P x[4]; init(x, x + 4, 8, h); x[0].b = 3; return 1;
+    let s = by_ads(&[
+        0xe92d_4010,
+        0xe59f_3030,
+        0xe24d_d020,
+        0xe1a0_4000,
+        0xe08f_3003,
+        0xe3a0_2008,
+        0xe28d_1020,
+        0xe1a0_000d,
+        0xeb00_1ff6,
+        0xe3a0_0003,
+        0xe58d_0004,
+        0xe28d_d020,
+        0xe8bd_4010,
+        0xe3a0_0001,
+        0xe12f_ff1e,
+        0x0000_7fe8,
+    ]);
+    assert!(s.contains("+ 32"), "{s}");
+}
+
+/// A call by a register is one each time it's read, also of code that was read before.
+#[test]
+fn a_call_by_a_register_stays_one() {
+    // stmdb sp!, {r4, lr}; ldr ip, [r0]; mov lr, pc; bx ip; add r0, r0, #1; ldmia sp!, {r4, lr}; bx lr
+    let code = words(&[0xe92d_4010, 0xe590_c000, 0xe1a0_e00f, 0xe12f_ff1c, 0xe280_0001, 0xe8bd_4010, 0xe12f_ff1e], false);
+    let s = source("arm", false, &code);
+    assert!(s.contains("return") && s.contains("+ 1"), "{s}");
+    // stmdb sp!, {r4, lr}; ldr ip, [r0]; add lr, pc, #4; mov r1, #2; bx ip; add r0, r0, #1; and the same
+    let code = words(&[0xe92d_4010, 0xe590_c000, 0xe28f_e004, 0xe3a0_1002, 0xe12f_ff1c, 0xe280_0001, 0xe8bd_4010, 0xe12f_ff1e], false);
+    let s = source("arm", false, &code);
+    assert!(s.contains("return") && s.contains("+ 1"), "{s}");
+}
+
+/// Data that looks like loading more registers than there are is no instruction, and one that loads
+/// as many as there are is.
+#[test]
+fn too_many_registers_are_no_instruction() {
+    let l = lifter("arm").expect("a processor");
+    let read = |w: u32| l.lift(&w.to_le_bytes(), 0x1000);
+    // vldmdbvs r5!, {s13 and 95 more}; vldmia r0, {d0-d15}; vldmia r0, {d1 and 15 more past d31}
+    assert!(read(0x6d75_6a5f).is_err() && read(0xec90_0b20).is_ok() && read(0xecd0_1b20).is_err());
+}
+
 /// A loop the function starts with has the arguments the first time round.
 #[test]
 fn a_loop_at_the_start_has_the_arguments() {
@@ -934,4 +1380,121 @@ fn a_call_before_the_loops_test_keeps_its_condition() {
     // The second call is inside what asks for the third argument.
     let asks = s.lines().position(|l| l.contains("if (") && l.contains("a3")).expect("a condition");
     assert!(s.lines().nth(asks + 1).is_some_and(|l| l.contains("sub_00401800(")), "{s}");
+}
+
+/// Where two variables change at a loop's end, what one's new value needs of the other is what that was.
+#[test]
+fn what_a_loop_changes_last_is_changed_last() {
+    // while (i < n) { x += f(t[i], x); i++; }, both short
+    let s = by_ads(&[
+        0xe92d_40f8,
+        0xe1a0_7003,
+        0xe1a0_6001,
+        0xe1a0_5002,
+        0xe3a0_4000,
+        0xea00_0008,
+        0xe7d6_0004,
+        0xe1a0_1005,
+        0xeb00_1ff6,
+        0xe080_0005,
+        0xe1a0_5800,
+        0xe284_0001,
+        0xe1a0_4800,
+        0xe1a0_4844,
+        0xe1a0_5845,
+        0xe154_0007,
+        0xbaff_fff4,
+        0xe8bd_40f8,
+        0xe12f_ff1e,
+    ]);
+    let (step, call) = (s.find(" + 1)"), s.rfind("sub_"));
+    assert!(s.contains("for (") || step > call, "{s}");
+}
+
+/// Two ways to leave for elsewhere, with what both need between: each gives the stack back once.
+#[test]
+fn what_both_ways_need_does_not_part_one() {
+    // if (a < 19) p->f(p, 1); else p->f(p, 2); each as the last thing done
+    let s = by_ads(&[
+        0xe92d_4038,
+        0xe350_0013,
+        0xe1a0_0001,
+        0xe591_2000,
+        0x328d_d004,
+        0xe282_c004,
+        0xe3a0_2000,
+        0x33a0_1001,
+        0x38bd_4030,
+        0x312f_ff1c,
+        0x228d_d004,
+        0x28bd_4030,
+        0x23a0_1002,
+        0x212f_ff1c,
+    ]);
+    assert!(s.contains("if (") && s.matches("return ").count() == 2, "{s}");
+}
+
+/// Where most of a choice's cases leave by one way out and what's in none of them by another.
+#[test]
+fn a_choice_behind_a_test_ends_where_the_choice_does() {
+    let s = by_ads(&[
+        0xe350_0003,
+        0x908f_f100,
+        0xea00_000a,
+        0xea00_0002,
+        0xea00_0003,
+        0xea00_0004,
+        0xea00_0004,
+        0xe581_0000,
+        0xea00_0002,
+        0xe581_1004,
+        0xea00_0000,
+        0xe581_0008,
+        0xe3a0_0001,
+        0xe12f_ff1e,
+        0xe3a0_0000,
+        0xe12f_ff1e,
+    ]);
+    assert!(s.contains("switch (") && !s.contains("goto"), "{s}");
+}
+
+/// Half of what's given back may never have been set, and is given back all the same.
+#[test]
+fn half_a_result_nothing_set_is_given_back() {
+    // struct { short a, b; } r; if (x) r.a = 1; r.b = 2; return r;
+    let s = by_ads(&[0xe24d_d004, 0xe350_0000, 0x13a0_0001, 0x11cd_00b0, 0xe3a0_0002, 0xe1cd_00b2, 0xe59d_0000, 0xe28d_d004, 0xe12f_ff1e]);
+    assert!(s.contains("return ") && !s.contains("void sub"), "{s}");
+}
+
+/// What else is worked out between the parts of a test leaves it one test.
+#[test]
+fn a_test_with_others_between_its_parts_is_one() {
+    // if (a < lo && c < lo) return d; p[3] = c; return d + 1; with c and d read between
+    let s = by_ads(&[0xe590_2004, 0xe151_0003, 0xe1a0_c842, 0xe590_2008, 0xb15c_0003, 0xa580_c00c, 0xe1a0_2842, 0xa282_0001, 0xb1a0_0002, 0xe12f_ff1e]);
+    assert!(s.contains(" < ") && (s.contains("&&") || s.contains("||") || s.contains(">=")) && !s.contains("signed char c"), "{s}");
+    // if (k == 40 || k == 30 || k == 19), and what both ways use read between
+    let s = by_ads(&[0xe5d1_1004, 0xe592_0004, 0xe351_0028, 0x1351_001e, 0x1351_0013, 0x0582_0008, 0x1582_000c, 0x0280_0001, 0xe12f_ff1e]);
+    assert!(s.matches("||").count() == 2 || s.matches("&&").count() == 2, "{s}");
+}
+
+/// Two values that change places need one more.
+#[test]
+fn values_that_change_places_keep_one() {
+    // 1: lea eax, [rdi+rsi*2]; xchg edi, esi; sub edx, 1; jne 1; ret
+    let s = source("x64", false, &[0x8d, 0x04, 0x77, 0x87, 0xf7, 0x83, 0xea, 0x01, 0x75, 0xf6, 0xc3]);
+    let sets: Vec<Option<(&str, &str)>> = s.lines().map(|l| l.trim().strip_suffix(';')?.split_once(" = ")).collect();
+    let lost = |w: &[Option<(&str, &str)>]| matches!(w, [Some((a, b)), Some((c, d))] if a == d && b == c);
+    assert!(!sets.windows(2).any(lost), "{s}");
+}
+
+/// Code a function goes on in may be before it in the file: it starts with its own all the same.
+#[test]
+fn what_is_gone_on_in_before_is_no_start() {
+    // first: mov r1, #0; str r1, [r0, #8]; bx lr; second: ldr r1, [r0]; cmp r1, #255; beq first; bx lr
+    let l = lifter("arm").expect("a processor");
+    let mut file = laid("arm", false, &words(&[0xe3a0_1000, 0xe580_1008, 0xe12f_ff1e, 0xe590_1000, 0xe351_00ff, 0x0aff_fff9, 0xe12f_ff1e], false));
+    file.functions[0] = Named { at: AT + 12, size: 16, name: "second".into(), local: false, shared: false };
+    let language = Language { habits: Habits { rooms: true, elses_first: true, second_first: true, ..Habits::default() }, ..PLAIN };
+    let s = Any::new(file, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source");
+    assert!(s.contains("255"), "{s}");
 }

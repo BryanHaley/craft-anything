@@ -16,6 +16,8 @@ pub struct Weave {
     waiting: Vec<Vec<(Loc, Id)>>,
     /// Slots that hold eight bytes.
     pub wide: BTreeSet<i32>,
+    /// A place on the stack nothing was put in is a variable's all the same.
+    pub empties: bool,
     /// How many bytes a register has.
     width: Width,
     /// The stack pointer's value at the entry.
@@ -54,6 +56,7 @@ impl Weave {
             sp: None,
             only: None,
             clash: Vec::new(),
+            empties: false,
             rank: Vec::new(),
             taken: Vec::new(),
         }
@@ -225,6 +228,7 @@ impl Weave {
         let addr = self.s.entry;
         let kind = match l {
             Loc::Reg(r) if r == self.s.regs.esp => Kind::Stack(self.base),
+            Loc::Slot(k) if self.empties && k < self.base => Kind::Unset,
             Loc::Slot(k) if k < 0 => Kind::Undef,
             _ => Kind::Entry(l),
         };

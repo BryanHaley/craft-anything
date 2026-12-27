@@ -47,6 +47,8 @@ pub enum Kind {
     /// What a place holds when the function is entered.
     Entry(Loc),
     Undef,
+    /// What a variable has that nothing was put in.
+    Unset,
     Phi,
     /// The address of a place on the stack.
     Stack(i32),
@@ -956,7 +958,8 @@ impl Ssa {
                     }
                 }
                 // One constant, not two.
-                if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c), false) = (&akind, cb, self.pointed(a) || self.parted)
+                if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c), false) =
+                    (&akind, cb, self.pointed(a) || self.parted || self.variables.contains(&self.resolve(a)))
                     && let (x, Some(d)) = (sub(self, 0)?, self.constant(*ains.get(1)?))
                 {
                     let sum = self.number(c.wrapping_add(d), size, id);

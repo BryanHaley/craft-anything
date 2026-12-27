@@ -69,3 +69,14 @@ fn leftovers_after_the_last_call_do_not_run_on() {
     code.extend([0xeb, 0xfe]);
     assert_eq!(found("x86", false, &code), [(0, 8), (16, 6), (32, 2)]);
 }
+
+/// Code that starts by keeping the way back is a function of its own, also when only another's last jump goes there.
+#[test]
+fn where_a_last_jump_goes_starts_a_function() {
+    // stmdb sp!, {r4, lr}; cmp r0, #0; ldmneia sp!, {r4, lr}; bne T; ldmia sp!, {r4, lr}; bx lr; T: stmdb sp!, {r4, lr}; ldmia sp!, {r4, lr}; bx lr
+    let code: Vec<u8> = [0xe92d_4010_u32, 0xe350_0000, 0x18bd_4010, 0x1a00_0001, 0xe8bd_4010, 0xe12f_ff1e, 0xe92d_4010, 0xe8bd_4010, 0xe12f_ff1e]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    assert_eq!(found("arm", false, &code), [(0, 24), (24, 12)]);
+}

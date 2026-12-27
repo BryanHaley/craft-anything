@@ -276,7 +276,9 @@ impl<'a> Printer<'a> {
             if let Some(k) = key(&c.who).map(|k| (k, types.len())) {
                 let have = self.args.entry(k).or_insert_with(|| types.clone());
                 for (h, t) in have.iter_mut().zip(&types) {
-                    if t.is_float() && h.size() == t.size() {
+                    // A call that gives it more than another does has it whole.
+                    let more = matches!((&*h, t), (Ty::Int(a, _), Ty::Int(b, _)) if a < b);
+                    if more || t.is_float() && h.size() == t.size() {
                         *h = *t;
                     }
                 }
@@ -337,15 +339,16 @@ impl<'a> Printer<'a> {
         }
         for g in &data {
             let ours = if self.p.near.contains(g) { self.l.ours } else { "" };
+            let fixed = if self.l.moves && self.p.image.section(*g).is_some_and(|s| !s.writable) { "const " } else { "" };
             if let Some(t) = self.scalars.get(g) {
-                let _ = writeln!(o, "extern {} DAT_{g:08x}{ours};", self.l.name(*t));
+                let _ = writeln!(o, "extern {fixed}{} DAT_{g:08x}{ours};", self.l.name(*t));
                 continue;
             }
             // Eight is the most any compiler takes for small unless it's told otherwise.
             let size = if self.p.small.contains(g) { "8" } else { "" };
             let align = 1u32 << g.trailing_zeros().min(3);
             let align = if self.l.aligns && align > 1 { format!(" __attribute__((aligned({align})))") } else { String::new() };
-            let _ = writeln!(o, "extern char DAT_{g:08x}[{size}]{align}{ours};");
+            let _ = writeln!(o, "extern {fixed}char DAT_{g:08x}[{size}]{align}{ours};");
         }
         self.named.borrow_mut().extend(self.made.values().map(|m| m.2.clone()));
         // What an object's class has besides its size and its end.
@@ -1605,6 +1608,8 @@ impl<'a> Printer<'a> {
                 Who::At { at, .. } if self.p.known.get(at).is_some_and(|k| k.gives_pointer()) || self.gives(*at, c.gives).is_some() => {
                     wrap(format!("({word}){}", self.call(c)), 11)
                 }
+                // Used as a number, as everything is here.
+                Who::Named("memcpy" | "memset") => wrap(format!("({word}){}", self.call(c)), 11),
                 _ => self.call(c),
             },
         }

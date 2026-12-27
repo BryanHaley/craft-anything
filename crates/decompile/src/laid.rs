@@ -219,8 +219,9 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
             let Some(base) = placed.get(&sec.0) else { continue };
             let own = f.section_by_index(sec).map_or(0, |x| x.address());
             let mut a = base.wrapping_add(s.address().wrapping_sub(own) as u32);
-            if processor == "arm" && matches!(name.split('.').next(), Some("$t" | "$a" | "$d")) {
-                if !name.starts_with("$d") {
+            // ARM's own tools mark other things in the code too: pointers to functions, calls by one.
+            if processor == "arm" && matches!(name.split('.').next(), Some("$t" | "$a" | "$d" | "$p" | "$f" | "$b" | "$m")) {
+                if name.starts_with("$t") || name.starts_with("$a") {
                     l.thumb.insert(a, name.starts_with("$t"));
                 }
                 continue;

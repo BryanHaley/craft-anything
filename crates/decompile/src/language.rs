@@ -110,6 +110,12 @@ pub struct Habits {
     pub merges: bool,
     /// Puts a loop's test after its body, so one that comes first was an `if` with a `break`.
     pub tests_last: bool,
+    /// Of two instructions done on opposite conditions, the first is the source's `else`.
+    pub elses_first: bool,
+    /// Multiplies the source's second number by its first.
+    pub second_first: bool,
+    /// Makes room on the stack by pushing registers for arguments that hold none.
+    pub rooms: bool,
     /// Has no `__builtin_va_start` yet, only `__builtin_next_arg`.
     pub next: bool,
     /// `()` says a function takes nothing, as C has it since 2023: one called several ways goes by a
@@ -149,6 +155,9 @@ impl Habits {
         alone: false,
         merges: false,
         tests_last: false,
+        rooms: false,
+        elses_first: false,
+        second_first: false,
         next: false,
         bare: None,
     };
@@ -173,6 +182,9 @@ pub struct Language {
     pub suffix: &'static str,
     /// A signed whole number of one byte.
     pub byte: &'static str,
+    /// Code and what's only read may be anywhere, and their addresses are worked out: which data
+    /// that is has to be said.
+    pub moves: bool,
     /// Takes GCC's `__attribute__`.
     pub attributes: bool,
     /// The type of a size.
@@ -217,6 +229,7 @@ pub const VISUAL: Language = Language {
     suffix: "i64",
     byte: "char",
     attributes: false,
+    moves: false,
     size: "unsigned int",
     wide: false,
     short: false,
@@ -237,6 +250,7 @@ pub const PLAIN: Language = Language {
     suffix: "LL",
     byte: "signed char",
     attributes: false,
+    moves: false,
     size: "unsigned int",
     wide: false,
     short: false,

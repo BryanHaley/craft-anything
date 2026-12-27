@@ -164,6 +164,10 @@ impl Code {
                 if lifter.processor.name == "powerpc" {
                     crate::jumps::asks_where(image, at, &mut ops);
                 }
+                if lifter.processor.name == "arm" {
+                    crate::jumps::comes_back(image, at, &mut ops);
+                    crate::armed::in_two_parts(image, lifter, at, &mut ops);
+                }
                 if lifter.processor.delay == Some(4) {
                     // One done along with a jump is among the jump's own.
                     for a in (at..at + n).step_by(4) {
@@ -207,7 +211,8 @@ impl Code {
         let instructions = lifted.iter().map(|(at, l)| (*at, l.1)).collect();
         let thumb = lifter.processor.name == "thumb";
         let steps = if thumb || lifter.processor.name == "arm" {
-            let flags: Vec<Varnode> = ["NG", "ZR", "CY", "OV"].iter().filter_map(|n| lifter.register(n)).collect();
+            let flags: Vec<Varnode> =
+                ["NG", "ZR", "CY", "OV", "tmpNG", "tmpZR", "tmpCY", "tmpOV", "shift_carry"].iter().filter_map(|n| lifter.register(n)).collect();
             let code = |at: u32| image.read(at, if thumb { 2 } else { 4 }).and_then(|b| Order { big: image.big }.get(b, 0, b.len() as u8)).map(|w| w as u32);
             when::steps(lifted, tables, thumb, &flags, &code)
         } else {
@@ -225,6 +230,9 @@ impl Code {
 
     fn cut(f: &Function, steps: Vec<Step>, tables: &BTreeMap<u32, Vec<u32>>, never: &BTreeSet<u32>) -> Option<Self> {
         let mut c = Self::default();
+        // Code it goes on in may be before it, and it starts with its own all the same.
+        let (mut steps, before): (Vec<Step>, Vec<Step>) = steps.into_iter().partition(|s| s.at >= f.entry);
+        steps.extend(before);
         let mut first: BTreeMap<u32, usize> = BTreeMap::new();
         // Where each step's operations start, and the address after it.
         let mut each: Vec<(usize, u32)> = Vec::new();

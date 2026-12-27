@@ -164,12 +164,17 @@ impl<'a> Finder<'a> {
         }
     }
 
+    /// Whether ARM code starts by keeping the way back: that's a function, whatever was thought to be around it.
+    fn keeps_its_way(&self, a: u32) -> bool {
+        self.lifter.processor.name == "arm" && self.program.image.u32(a).is_some_and(|w| w & 0xffff_4000 == 0xe92d_4000)
+    }
+
     /// Functions that others go on in.
     fn jumped_to(&mut self) -> bool {
         let away: BTreeSet<u32> = self.bodies.values().flat_map(|b| b.away.iter().copied()).collect();
         let mut more = false;
         for a in away {
-            if self.inside(a).is_none() {
+            if self.inside(a).is_none() || self.keeps_its_way(a) {
                 more |= self.starts_here(a);
             }
         }
@@ -593,7 +598,7 @@ impl<'a> Finder<'a> {
             let next = code.instructions.get(&at).map_or(0, |n| at + n);
             match o.code {
                 OpCode::Call if v.space == Space::Ram && to != next => body.calls.push(to),
-                OpCode::Branch | OpCode::BranchConditional if v.space == Space::Ram && !own(to) => {
+                OpCode::Branch | OpCode::BranchConditional if v.space == Space::Ram && (!own(to) || to != a && self.keeps_its_way(to)) => {
                     body.away.push(to);
                     body.maybe.extend((o.code == OpCode::BranchConditional || skips.contains(&o.addr)).then_some(to));
                 }

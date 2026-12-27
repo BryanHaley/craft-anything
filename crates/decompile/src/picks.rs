@@ -184,7 +184,8 @@ fn one(
     if go(-FAR)? != rest {
         return None;
     }
-    let mut look: BTreeSet<i64> = BTreeSet::new();
+    // Without a sign, the numbers from nothing up are far from those below.
+    let mut look: BTreeSet<i64> = BTreeSet::from([-1, 0]);
     let list: Vec<i64> = marks.iter().copied().filter(|n| n.abs() < FAR / 4).collect();
     for n in &list {
         look.extend(n - 1..=n + 1);
