@@ -51,6 +51,34 @@ pub fn join(s: &mut Ssa, big: bool, upper_first: bool, next: &[(u32, u32, bool)]
     p.s.settle();
 }
 
+/// The second register of a call's result, where only the ways that meet later take it, holds what the callee left in it:
+/// nothing the source has.
+pub fn left_over(s: &mut Ssa) {
+    let live = s.live();
+    let second = Kind::Gave(Loc::Reg(s.regs.edx));
+    let mut found: HashSet<Id> = (0..live.len() as Id).filter(|k| live[*k as usize] && s.resolve(*k) == *k && s.node(*k).kind == second).collect();
+    for n in s.nodes.iter().enumerate().filter(|(k, n)| live[*k] && n.kind != Kind::Phi).map(|(_, n)| n) {
+        n.ins.iter().for_each(|i| {
+            found.remove(&s.resolve(*i));
+        });
+    }
+    for b in &s.blocks {
+        match b.end {
+            End::Return { eax, edx, st0 } => [eax, edx, st0].iter().for_each(|i| {
+                found.remove(&s.resolve(*i));
+            }),
+            End::If { cond: v, .. } | End::Switch { value: v, .. } => {
+                found.remove(&s.resolve(v));
+            }
+            _ => {}
+        }
+    }
+    for id in found {
+        s.nodes[id as usize].kind = Kind::Undef;
+        s.nodes[id as usize].ins.clear();
+    }
+}
+
 /// Whether two words can be the halves of one number, the upper first.
 pub fn fit(s: &mut Ssa, hi: Id, lo: Id) -> bool {
     let zero = s.number(0, 4, lo);
@@ -189,7 +217,7 @@ impl Pairs<'_> {
         let (OpCode::Int(IntOp::Bitwise(BoolOp::Or)), i) = self.op(id)? else { return None };
         let one = |id: Id| {
             let (o, i) = self.op(id)?;
-            Some((o, i[0], self.s.constant(i[1])?))
+            Some((o, i[0], self.s.constant(*i.get(1)?)?))
         };
         let (x, y) = (one(i[0])?, one(i[1])?);
         let shift = |k| OpCode::Int(k);

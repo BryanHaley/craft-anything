@@ -621,6 +621,9 @@ impl Front {
                     let next: Vec<(u32, u32, bool)> =
                         self.ints.windows(2).enumerate().filter(|(n, _)| !lined || n % 2 == 0).map(|(n, c)| (c[0].0, c[1].0, lined && shows(n))).collect();
                     crate::pairs::join(&mut out.ssa, self.big, self.upper_first, &next);
+                    if self.rooms {
+                        crate::pairs::left_over(&mut out.ssa);
+                    }
                 }
                 if self.abi.short {
                     crate::short::whole(&mut out.ssa);

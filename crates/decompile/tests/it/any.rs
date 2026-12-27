@@ -1523,3 +1523,20 @@ fn a_long_number_is_shifted_as_one() {
     let s = by_ads(&[0xe890_0003, 0xe1a0_0720, 0xe180_0901, 0xe1a0_1741, 0xe12f_ff1e]);
     assert!(s.contains("long long") && s.contains(">> 14") && !s.contains("<<") && !s.contains("unsigned"), "{s}");
 }
+
+/// A side with one number of its own, as `-b` has, is no half of a shifted one.
+#[test]
+fn a_negated_side_is_no_shifted_half() {
+    // rsb r1, r1, #0; orr r0, r1, r0, lsr #3; bx lr
+    let s = by_ads(&[0xe261_1000, 0xe181_01a0, 0xe12f_ff1e]);
+    assert!(s.contains('-') && s.contains(">> 3"), "{s}");
+}
+
+/// What a callee leaves in the second register is no result: the call isn't written again for it.
+#[test]
+fn a_call_that_leaves_something_behind_is_made_once() {
+    // push {r4, lr}; bl f; ldrb r0, [r0]; cmp r0, #5; movne r1, #3; moveq r1, #9; bl g; pop {r4, lr}; bx lr
+    let s = by_ads(&[0xe92d_4010, 0xeb00_1ffd, 0xe5d0_0000, 0xe350_0005, 0x13a0_1003, 0x03a0_1009, 0xeb00_23f8, 0xe8bd_4010, 0xe12f_ff1e]);
+    let calls = s.lines().filter(|l| l.starts_with(' ')).map(|l| l.matches("sub_00409000(").count()).sum::<usize>();
+    assert_eq!(calls, 1, "{s}");
+}

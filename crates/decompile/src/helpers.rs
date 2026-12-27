@@ -195,7 +195,9 @@ pub fn before_rules(name: &str) -> Option<Does> {
             ("ll_", "u") => OpCode::Int(IntOp::LessThan(Unsigned)),
             _ => return None,
         };
-        return does(op, takes, 4).map(|d| Does { flags: true, ..d });
+        // This one of ADS takes its first number from its second.
+        let turned = (kind, relation) == ("ll_", "le");
+        return does(op, takes, 4).map(|d| Does { flags: true, turned, ..d });
     }
     helper(match name {
         // What's divided comes second.

@@ -306,10 +306,12 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         // Position-independent code is entered with its own address here.
         uc.reg_write(RegisterMIPS::R0 as i32 + 25, u64::from(start)).ok()?;
     }
-    // What a compiler calls for arithmetic it has no instruction for does what it does.
+    // What a compiler calls for arithmetic it has no instruction for does what it does, where its code is there.
     let sums = |n: &str| helper(n).or_else(|| before_rules(n)).is_some();
+    let there = |a: u32| sections.iter().any(|s| s.code && s.name != "outside" && (s.va..s.va + s.raw).contains(&a));
+    let missing = || any.laid.missing.iter().filter(|(a, n)| !(there(**a) && sums(n))).map(|(a, _)| *a);
     let functions: std::collections::BTreeSet<u64> =
-        any.laid.functions.iter().filter(|f| !sums(&f.name)).map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|a| u64::from(a) & bits).collect();
+        any.laid.functions.iter().filter(|f| !sums(&f.name)).map(|f| f.at).chain(missing()).map(|a| u64::from(a) & bits).collect();
     let (pc, sp_register, link, result, word, big, arguments) = (m.pc, m.sp, m.link, m.result, m.word, m.big, m.arguments.clone());
     let known = || any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|f| ((u64::from(f) & bits) as u32, f));
     let counts: std::collections::BTreeMap<u32, Vec<Taken>> = known().map(|(at, f)| (at, any.takes(f))).collect();
@@ -321,8 +323,9 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     let beside: std::collections::BTreeMap<u32, (u32, (bool, bool))> = known().map(|(at, f)| (at, (any.pops(f), any.registers(f)))).collect();
     let odd = u64::from(thumb);
     // A copy of whole words is a copy too, and which one is called is for the compiler to say.
-    let plain = |n: &str| any.laid.functions.iter().find(|f| f.name == n).map(|f| f.at);
-    let words = any.laid.functions.iter().filter_map(|f| Some(((u64::from(f.at) & bits) as u32, plain(f.name.strip_suffix("_w")?)?)));
+    let named = || any.laid.functions.iter().map(|f| (f.at, f.name.as_str())).chain(any.laid.missing.iter().map(|(a, n)| (*a, n.as_str())));
+    let plain = |n: &str| named().find(|f| f.1 == n).map(|f| f.0);
+    let words = named().filter_map(|(a, n)| Some(((u64::from(a) & bits) as u32, plain(n.strip_suffix("_w")?)?)));
     let same: std::collections::BTreeMap<u32, u32> = words.collect();
     // Where the function's caller's part of the stack starts.
     let top = sp;
