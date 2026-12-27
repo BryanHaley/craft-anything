@@ -84,6 +84,43 @@ pub struct Outcome {
     pub demand_pages: Vec<u64>,
 }
 
+/// A function of the program that isn't run when it's called: it answers as an import does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stub {
+    pub addr: u64,
+    pub name: String,
+    pub answer: Answer,
+    /// It takes its first argument in ecx (a C++ member function's `this`).
+    pub this: bool,
+}
+
+/// What [`run_traced`] does and notes beside the run itself.
+#[derive(Debug, Clone, Default)]
+pub struct Trace {
+    /// Functions that answer instead of running (32-bit x86).
+    pub stubs: Vec<Stub>,
+    /// Code whose blocks that ran are noted: `[from, to)`.
+    pub cover: Option<(u64, u64)>,
+}
+
+/// What [`run_traced`] noted.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Traced {
+    /// The imports and stubs called, in order, each with ecx when it takes one and the arguments
+    /// it took off the stack.
+    pub calls: Vec<(String, Vec<u32>)>,
+    /// Every aligned word outside the stack the run left changed: what it was and what it is.
+    pub words: BTreeMap<u64, (u32, u32)>,
+    /// The blocks that ran in `cover`: where each starts and its bytes.
+    pub ran: BTreeMap<u64, u32>,
+}
+
+/// The most words [`Traced::words`] follows.
+const MAX_WORDS: usize = 1 << 20;
+/// Where [`Trace::stubs`] lead, one place each.
+const FUNCTION_STUBS: u64 = 0x7fd0_0000;
+const FUNCTION_STUBS_SIZE: u64 = 0x10_0000;
+
 /// The most writes kept.
 pub const MAX_WRITES: usize = 512;
 /// The most pages mapped on demand; past this an unmapped access stops the run.
@@ -107,6 +144,7 @@ struct Run {
     writes: Vec<(u64, Vec<u8>)>,
     imports_called: Vec<String>,
     demand_pages: Vec<u64>,
+    traced: Traced,
 }
 
 fn arch_mode(cpu: Cpu) -> (Arch, Mode) {
@@ -457,6 +495,32 @@ pub fn extended_to_f64(b: &[u8]) -> Option<f64> {
 
 /// Run `call`. `Err` when it can't be set up; a run that stops early is an [`Outcome`] saying why.
 pub fn run(call: &Call) -> Result<Outcome, String> {
+    run_traced(call, &Trace::default()).map(|r| r.0)
+}
+
+/// The words at the stack's top a 32-bit callee takes: ecx first when it has one.
+fn taken(uc: &Unicorn<'_, Run>, this: bool, pops: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    if this {
+        out.push(uc.reg_read(RegisterX86::ECX).unwrap_or(0) as u32);
+    }
+    let sp = uc.reg_read(RegisterX86::ESP).unwrap_or(0);
+    out.extend((0..u64::from(pops / 4)).map(|i| word_at(uc, sp + 4 + 4 * i)));
+    out
+}
+
+fn word_at(uc: &Unicorn<'_, Run>, at: u64) -> u32 {
+    let mut b = [0u8; 4];
+    let _ = uc.mem_read(at, &mut b);
+    u32::from_le_bytes(b)
+}
+
+/// [`run`], with some of the program's functions answering instead of running, and what it called,
+/// changed and ran noted.
+pub fn run_traced(call: &Call, trace: &Trace) -> Result<(Outcome, Traced), String> {
+    if !trace.stubs.is_empty() && call.cpu != Cpu::X86 {
+        return Err("functions only answer instead of running in 32-bit x86 code".into());
+    }
     let (arch, mode) = arch_mode(call.cpu);
     let mut uc = Unicorn::new_with_data(arch, mode, Run::default()).map_err(|e| err("starting the emulator", e))?;
     map(&mut uc, &call.regions)?;
@@ -473,6 +537,33 @@ pub fn run(call: &Call) -> Result<Outcome, String> {
     map_named(&mut uc, call.memory.iter().map(|(a, b)| (*a, b.len() as u64)).chain(call.watch.iter().map(|(a, n)| (*a, (*n).min(4096) as u64))))?;
     for (at, bytes) in &call.memory {
         uc.mem_write(*at, bytes).map_err(|e| err(&format!("setting memory at {at:#x}"), e))?;
+    }
+    if !trace.stubs.is_empty() {
+        uc.mem_map(FUNCTION_STUBS, FUNCTION_STUBS_SIZE, Prot::ALL).map_err(|e| err("mapping the stubs", e))?;
+        for (i, s) in trace.stubs.iter().enumerate().take((FUNCTION_STUBS_SIZE / 16) as usize) {
+            // jmp to its place among the stubs
+            let to = (FUNCTION_STUBS + 16 * i as u64).wrapping_sub(s.addr + 5) as u32;
+            let mut jump = vec![0xe9];
+            jump.extend(to.to_le_bytes());
+            uc.mem_write(s.addr, &jump).map_err(|e| err(&format!("replacing {}", s.name), e))?;
+        }
+        let stubs = trace.stubs.clone();
+        uc.add_code_hook(FUNCTION_STUBS, FUNCTION_STUBS + FUNCTION_STUBS_SIZE - 1, move |uc, pc, _| {
+            let Some(s) = stubs.get(((pc - FUNCTION_STUBS) / 16) as usize) else { return };
+            let args = taken(uc, s.this, s.answer.pops);
+            uc.get_data_mut().traced.calls.push((s.name.clone(), args));
+            if return_from_import(uc, Cpu::X86, s.answer).is_err() {
+                uc.get_data_mut().stop = Some(format!("{} couldn't answer", s.name));
+                let _ = uc.emu_stop();
+            }
+        })
+        .map_err(|e| err("hooking the functions that answer", e))?;
+    }
+    if let Some((from, to)) = trace.cover {
+        uc.add_block_hook(from, to, |uc, at, size| {
+            uc.get_data_mut().traced.ran.insert(at, size);
+        })
+        .map_err(|e| err("noting the blocks that ran", e))?;
     }
     for (name, v) in &call.registers {
         set_reg(&mut uc, call.cpu, name, *v)?;
@@ -492,7 +583,17 @@ pub fn run(call: &Call) -> Result<Outcome, String> {
         let name = stub_names.get(&pc).cloned().unwrap_or_else(|| format!("{pc:#x}"));
         let math = if cpu == Cpu::X86 && !answers.contains_key(&name) { x87_math(&name) } else { None };
         match answers.get(&name) {
-            Some(a) if return_from_import(uc, cpu, *a).is_ok() => uc.get_data_mut().imports_called.push(name),
+            Some(a) => {
+                let args = if cpu == Cpu::X86 { taken(uc, false, a.pops) } else { Vec::new() };
+                if return_from_import(uc, cpu, *a).is_ok() {
+                    let run = uc.get_data_mut();
+                    run.traced.calls.push((name.clone(), args));
+                    run.imports_called.push(name);
+                } else {
+                    uc.get_data_mut().stop = Some(format!("{name} couldn't answer"));
+                    let _ = uc.emu_stop();
+                }
+            }
             None if math.is_some_and(|(n, f)| do_x87_math(uc, n, f).is_ok()) => uc.get_data_mut().imports_called.push(name),
             _ => {
                 uc.get_data_mut().stop = Some(format!("it called {name}, an import with no answer given (give one in imports)"));
@@ -503,7 +604,16 @@ pub fn run(call: &Call) -> Result<Outcome, String> {
     .map_err(|e| err("hooking the stubs", e))?;
     let stack = (STACK_TOP - STACK_SIZE, STACK_TOP);
     uc.add_mem_hook(HookType::MEM_WRITE, 0, u64::MAX, move |uc, kind, addr, size, value| {
-        if kind == MemType::WRITE && !(stack.0..stack.1).contains(&addr) && uc.get_data().writes.len() < MAX_WRITES {
+        let outside = kind == MemType::WRITE && !(stack.0..stack.1).contains(&addr);
+        if outside {
+            for at in ((addr & !3)..addr + size as u64).step_by(4) {
+                if uc.get_data().traced.words.len() < MAX_WORDS && !uc.get_data().traced.words.contains_key(&at) {
+                    let was = word_at(uc, at);
+                    uc.get_data_mut().traced.words.insert(at, (was, was));
+                }
+            }
+        }
+        if outside && uc.get_data().writes.len() < MAX_WRITES {
             let bytes = value.to_le_bytes().get(..size.min(8)).map(<[u8]>::to_vec).unwrap_or_default();
             uc.get_data_mut().writes.push((addr, bytes));
         }
@@ -553,8 +663,13 @@ pub fn run(call: &Call) -> Result<Outcome, String> {
         _ => None,
     };
     let watched = call.watch.iter().map(|(a, n)| (*a, uc.mem_read_as_vec(*a, (*n).min(4096)).unwrap_or_default())).collect();
+    let mut traced = std::mem::take(&mut uc.get_data_mut().traced);
+    for (at, (_, now)) in &mut traced.words {
+        *now = word_at(&uc, *at);
+    }
+    traced.words.retain(|_, (was, now)| was != now);
     let data = uc.get_data();
-    Ok(Outcome {
+    let outcome = Outcome {
         returned,
         stop,
         return_value,
@@ -563,7 +678,8 @@ pub fn run(call: &Call) -> Result<Outcome, String> {
         watched,
         imports_called: data.imports_called.clone(),
         demand_pages: data.demand_pages.clone(),
-    })
+    };
+    Ok((outcome, traced))
 }
 
 #[cfg(test)]
@@ -584,6 +700,22 @@ mod tests {
             timeout: Duration::from_secs(5),
             watch: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_function_answers_instead_of_running_and_what_changed_is_noted() {
+        // push 7; mov ecx, 0x402010; call 0x401020; mov [0x402000], eax; mov [0x402004], 0; ret
+        let mut code = vec![0x6a, 0x07, 0xb9, 0x10, 0x20, 0x40, 0x00, 0xe8, 0x14, 0x00, 0x00, 0x00, 0xa3, 0x00, 0x20, 0x40, 0x00];
+        code.extend([0xc7, 0x05, 0x04, 0x20, 0x40, 0x00, 0, 0, 0, 0, 0xc3]);
+        code.resize(0x20, 0xcc);
+        code.extend([0xcc; 8]);
+        let stub = Stub { addr: 0x40_1020, name: "Get".into(), answer: Answer { ret: 9, pops: 4 }, this: true };
+        let trace = Trace { stubs: vec![stub], cover: Some((0x40_1000, 0x40_101c)) };
+        let (out, traced) = run_traced(&call(Cpu::X86, code, vec![]), &trace).unwrap();
+        assert!(out.returned, "{out:?}");
+        assert_eq!(traced.calls, [("Get".to_string(), vec![0x40_2010, 7])]);
+        assert_eq!(traced.words, [(0x40_2000, (0, 9))].into(), "a word written as it was isn't changed");
+        assert_eq!(traced.ran.values().sum::<u32>(), 0x1c, "every byte of it ran");
     }
 
     #[test]

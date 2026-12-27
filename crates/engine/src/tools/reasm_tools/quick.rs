@@ -41,7 +41,8 @@ pub struct Near {
 /// One worker's copy of the files a compile reads.
 struct Bench {
     source: PathBuf,
-    header: PathBuf,
+    /// Where its include folder is.
+    own: PathBuf,
     steps: Vec<(Vec<String>, Runs, String)>,
     object: PathBuf,
     env: BTreeMap<String, String>,
@@ -56,7 +57,7 @@ pub struct Quick {
     asm_file: String,
     /// The split's own source and matched.h, which each version is put into.
     source: String,
-    header: String,
+    header: super::shared::Shared,
     /// The original's instructions, as compared with an object's, and with registers left out.
     original: Vec<String>,
     shapes: Vec<String>,
@@ -132,7 +133,7 @@ impl Quick {
             names: names_of(folder, next),
             asm_file: next.asm_file.clone(),
             source: read(&source)?,
-            header: std::fs::read_to_string(folder.join(super::small_model::HEADER)).unwrap_or_default(),
+            header: super::shared::Shared::open(folder),
             shapes: original.iter().map(|t| insn_match::without_registers(t)).collect(),
             original,
             underscored: rec.compiler.family == "msvc" && manifest.processor.eq_ignore_ascii_case("x86"),
@@ -164,7 +165,7 @@ impl Quick {
                 copies: BTreeMap::new(),
             };
             let Steps { steps, object, env } = compile_steps(folder, &rec, &f, &format!("{DIR}/{n}/out"), &[])?;
-            quick.copies.push(Bench { source: copy_source, header: own.join(super::small_model::HEADER), steps, object: folder.join(object), env });
+            quick.copies.push(Bench { source: copy_source, own: own.clone(), steps, object: folder.join(object), env });
         }
         Ok(quick)
     }
@@ -208,7 +209,7 @@ impl Quick {
         let own: Vec<&str> = names.iter().map(String::as_str).collect();
         let others: Vec<&str> = self.statics.iter().map(String::as_str).collect();
         std::fs::write(&c.source, as_compiled(&source, &own, alone, self.is_static, &others).unwrap_or(source)).ok()?;
-        std::fs::write(&c.header, header).ok()?;
+        header.write(&c.own).ok()?;
         for (argv, runs, made) in &c.steps {
             let _ = std::fs::remove_file(self.folder.join(made));
             let ran = run_env(argv, runs, &self.folder, &c.env, Instant::now() + STEP, &self.cancel).ok()?;

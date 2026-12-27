@@ -504,7 +504,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let usage = RefCell::new(&mut out.usage);
         // matched.h as the second session's brief shows it, with the best C's own declarations.
         let shown: RefCell<Option<String>> = RefCell::new(None);
-        let header = || std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
+        let header = || craft_anything_engine::tools::reasm_tools::shared::text(folder);
         // A session of the cycle: `which` names it in the log, `text` is its first message, and
         // one that starts over is told `brief` again, then `more`.
         // The answers a session had before a pause cut it short: it goes on from there.
@@ -674,7 +674,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             let reorder = left.borrow().as_deref().is_some_and(shuffle::order_decides);
             // Each version compiled by itself, from the files as an answer is put into them.
             let _ = at_start.put_back();
-            let declarations = std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
+            let declarations = craft_anything_engine::tools::reasm_tools::shared::text(folder);
             let halt = cancel.clone();
             let quick = Quick::open(folder, &next, PERMUTER_WORKERS, Arc::new(move || halt.is_cancelled()))
                 .map_err(|e| log::warn!("the permuter builds the whole program for each version: {}", e.message))

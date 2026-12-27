@@ -46,6 +46,14 @@ pub struct FirstPassParams {
     /// How long to look for better source, in seconds (at most 14400, default 1800).
     #[serde(default = "default_seconds")]
     pub seconds: u64,
+    /// Put every function whose source compiles in the hybrid build, not only those that match
+    /// exactly: a whole rebuilt program to check and improve (default true).
+    #[serde(default = "default_every")]
+    pub every: bool,
+}
+
+fn default_every() -> bool {
+    true
 }
 
 fn default_seconds() -> u64 {
@@ -90,22 +98,26 @@ fn native_match_first_pass(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let r =
         first::first_pass(&mut split, &entries, &folder.join(FOLDER), Duration::from_secs(p.seconds), !have.is_empty(), &tell).map_err(ToolError::invalid)?;
     ctx.cancel.check()?;
-    let added = add(&folder, &mut rec, &r);
+    let added = add(&folder, &mut rec, &r, p.every);
     save(&folder, &rec)?;
     roadmap::write_roadmap(&folder)?;
-    Ok(ToolOutput::Value(told(&folder, &r, added)))
+    Ok(ToolOutput::Value(told(&folder, &r, added, p.every)))
 }
 
 fn save(folder: &Path, rec: &Record) -> Result<(), ToolError> {
     write(&folder.join(RECORD), &serde_json::to_vec_pretty(rec).map_err(|e| ToolError::invalid(e.to_string()))?)
 }
 
-/// Put the exact functions in the hybrid's record, with what they name; how many.
-fn add(folder: &Path, rec: &mut Record, r: &Report) -> usize {
+/// Put the exact functions in the hybrid's record, or `every` one whose source compiles, with what
+/// they name; how many.
+fn add(folder: &Path, rec: &mut Record, r: &Report, every: bool) -> usize {
     rec.extra_flags.extend(r.flags.iter().cloned());
     let mut scores = roadmap::read_scores(folder);
     let mut added = 0;
-    for f in r.functions.iter().filter(|f| f.kind == Kind::Exact && symbol_ok(&f.symbol)) {
+    for f in r.functions.iter().filter(|f| symbol_ok(&f.symbol)) {
+        if !(f.kind == Kind::Exact || every && !matches!(f.kind, Kind::Failed | Kind::Assembly)) {
+            continue;
+        }
         let entry = u64::from(f.entry);
         if rec.functions.iter().any(|x| x.entry == entry) {
             continue;
@@ -121,7 +133,8 @@ fn add(folder: &Path, rec: &mut Record, r: &Report) -> usize {
             copies: f.copies.iter().map(|(n, a)| (n.clone(), u64::from(*a))).collect(),
         });
         let out_of = u64::from(f.out_of);
-        scores.insert(format!("{entry:#x}"), Score { matched: out_of, out_of, first_difference: None, flat: 0, best: out_of });
+        let matched = if f.kind == Kind::Exact { out_of } else { u64::from(f.matched).min(out_of.saturating_sub(1)) };
+        scores.insert(format!("{entry:#x}"), Score { matched, out_of, first_difference: None, flat: 0, best: matched });
         added += 1;
     }
     for (name, at) in r.symbols.iter().filter(|(n, _)| symbol_ok(n)) {
@@ -131,13 +144,14 @@ fn add(folder: &Path, rec: &mut Record, r: &Report) -> usize {
     added
 }
 
-fn told(folder: &Path, r: &Report, added: usize) -> Value {
+fn told(folder: &Path, r: &Report, added: usize, every: bool) -> Value {
     let t = &r.totals;
     let share = |a: usize, b: usize| if b == 0 { 0.0 } else { (1000.0 * a as f64 / b as f64).round() / 10.0 };
     json!({
         "summary": format!(
-            "{} of {} functions match exactly ({}% of the instructions); {} match 80% or more. {added} exact ones were added to the hybrid: build it (native_reasm_hybrid) to confirm them, then native_match_next gives the rest one at a time.",
-            t.exact, t.functions, share(t.exact_instructions, t.instructions), t.mostly
+            "{} of {} functions match exactly ({}% of the instructions); {} match 80% or more. {added} {} were added to the hybrid: build it (native_reasm_hybrid) to confirm them.",
+            t.exact, t.functions, share(t.exact_instructions, t.instructions), t.mostly,
+            if every { "that compile" } else { "exact ones" }
         ),
         "functions": t.functions,
         "exact": t.exact,
@@ -154,6 +168,11 @@ fn told(folder: &Path, r: &Report, added: usize) -> Value {
 /// Whether the split has had its first pass, to its end.
 pub fn first_pass_done(folder: &Path) -> bool {
     folder.join(FOLDER).join(first::REPORT).is_file()
+}
+
+/// Whether a function's source is still the file the first pass wrote for it alone.
+pub fn is_draft(folder: &Path, source: &Path) -> bool {
+    source.starts_with(folder.join(FOLDER))
 }
 
 /// How a source from [`first_source`] starts.
@@ -254,9 +273,15 @@ mod tests {
             "symbols": {"shared": 9}, "functions": [{"entry": 0x4000, "name": "Mine", "source": "mine.cpp", "symbol": "Mine", "from": "c"}]
         }))
         .unwrap();
-        assert_eq!(add(d.path(), &mut rec, &r), 1);
+        let mut whole = rec.clone();
+        assert_eq!(add(d.path(), &mut rec, &r, false), 1);
         assert_eq!(rec.functions.iter().map(|f| (f.entry, f.symbol.as_str())).collect::<Vec<_>>(), [(0x4000, "Mine"), (0x1000, "sub_00001000")]);
         assert_eq!(rec.symbols["shared"], 9, "an address the builder gave stands");
+        // A whole rebuild has what doesn't match too, and it isn't scored as if it did.
+        std::fs::remove_file(d.path().join(roadmap::SCORES)).unwrap();
+        assert_eq!(add(d.path(), &mut whole, &r, true), 2, "what is assembly stays the original's");
+        let scores = roadmap::read_scores(d.path());
+        assert!(scores["0x1000"].matches() && !scores["0x2000"].matches());
         assert_eq!((r.totals.exact, r.totals.mostly), (2, 4), "assembly isn't exact");
         std::fs::create_dir_all(d.path().join(FOLDER)).unwrap();
         std::fs::write(d.path().join(FOLDER).join(first::REPORT), serde_json::to_vec(&r).unwrap()).unwrap();

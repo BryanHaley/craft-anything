@@ -2385,7 +2385,7 @@ impl Worker {
         say(format!("Small model mode: {label}: trying small rewrites of its best ({} of {}), without the model…", from.0, from.1));
         let at_start = sm::Saved::take(folder, &source);
         let names = [brief.symbol.clone(), next.name.clone(), next.split_name.clone()];
-        let declarations = std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
+        let declarations = craft_anything_engine::tools::reasm_tools::shared::text(folder);
         // What the compiler puts into it is its C too, though matched.h has it.
         let mut code = sm::with_inline(&declarations, &code);
         let mut start = from;

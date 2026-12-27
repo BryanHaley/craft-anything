@@ -7,7 +7,6 @@
 //! it made up a type for the surface and failed on calls through it for four sessions.
 
 use super::hybrid::{Record, compiler_env};
-use super::small_model::HEADER;
 use crate::compilers::Runs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -87,7 +86,7 @@ pub fn headers_of<'a>(folder: &Path, record: Option<&Record>, libraries: impl It
     let Some(record) = record else { return Headers::default() };
     let folders = include_folders(record);
     let find = |name: &str| folders.iter().map(|d| d.join(name)).find(|p| p.is_file());
-    let text = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let text = super::shared::text(folder);
     let mut out = Headers { folders: folders.clone(), ..Headers::default() };
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let included = text.lines().filter_map(|l| l.trim().strip_prefix("#include")?.trim().strip_prefix('<')?.split('>').next());
@@ -652,7 +651,7 @@ mod tests {
         for h in ["windows.h", "dsound.h"] {
             std::fs::write(inc.join(h), "").unwrap();
         }
-        std::fs::write(split.join(HEADER), "#include <Windows.h>\n#include <windows.h>\n#include \"own.h\"\n").unwrap();
+        std::fs::write(split.join(super::super::small_model::HEADER), "#include <Windows.h>\n#include <windows.h>\n#include \"own.h\"\n").unwrap();
         let record: Record = serde_json::from_value(
             serde_json::json!({"version": 1, "compiler": {"family": "msvc", "program": "cl.exe", "runs_in": "host"}, "flags": [], "flags_from": "",
             "env": {"INCLUDE": inc.display().to_string()}, "functions": []}),

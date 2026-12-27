@@ -719,7 +719,7 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
     // Microsoft's of the time have no `long long`, and all of them have this.
     let msvc = load_record(folder).ok().flatten().is_some_and(|r| r.compiler.family == "msvc");
     let table = name_table(folder);
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     let declared: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
     let typed: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("typedef ").map(str::to_string)).collect();
     let mut externs = String::new();
@@ -923,7 +923,7 @@ pub fn declare_variable(folder: &Path, asm_file: &str, answer: &mut Answer) {
         return;
     }
     let table = name_table(folder);
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     let declared = items(&header);
     for (at, fixed) in varied {
         let key = format!("decl {}", table.get(&at).map_or_else(|| format!("sub_{at:x}"), |n| n.name.clone()));
@@ -953,7 +953,7 @@ pub fn call_by_name(folder: &Path, answer: &mut Answer) {
         return;
     }
     let table = name_table(folder);
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     let declared: BTreeSet<String> = items(&header).into_iter().map(|i| i.key).collect();
     for (word, at) in bare {
         let Some(known) = table.get(&at).filter(|n| n.kind == NameKind::Function) else { continue };
@@ -982,7 +982,7 @@ fn declare_functions(folder: &Path, answer: &mut Answer) {
         return;
     }
     let Ok(manifest) = load_manifest(folder) else { return };
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     let declared = items(&header);
     for (name, at) in named {
         let Some(function) = manifest.functions.iter().find(|f| f.entry == at) else { continue };
@@ -1015,7 +1015,7 @@ fn declare_functions(folder: &Path, answer: &mut Answer) {
 /// version does, and matched.h has as a structure, which has no such cast: nine of FDNY's answers.
 pub fn with_settled(folder: &Path, next: &Next, code: &str) -> Option<String> {
     let objects = with_objects(folder, next, code);
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     with_bytes(&header, objects.as_deref().unwrap_or(code)).or(objects)
 }
 
@@ -1243,7 +1243,7 @@ pub fn with_array_start(folder: &Path, difference: &Value, code: &str) -> Option
     let lines = |k: &str| -> Vec<String> { difference[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect() };
     let (field, start) = craft_anything_analysis::insn_match::array_start(&lines("original"), &lines("rebuild"))?;
     let table = name_table(folder);
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     let declared: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
     let names = |at: u64| table.get(&at).map(|n| n.name.clone()).into_iter().chain(["A_", "DAT_"].map(|p| format!("{p}{at:08x}")));
     let used = identifiers(code);
@@ -1304,7 +1304,7 @@ pub fn members_said(folder: &Path, errors: &str) -> String {
     if names.is_empty() && unknown.is_empty() {
         return String::new();
     }
-    let own = super::hybrid::strip_comments(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default());
+    let own = super::hybrid::strip_comments(&super::shared::text(folder));
     let record = load_record(folder).ok().flatten();
     let headers = super::headers::headers_of(folder, record.as_ref(), std::iter::empty());
     let mut out = String::new();
@@ -1336,7 +1336,7 @@ pub fn members_said(folder: &Path, errors: &str) -> String {
 /// or a pointer to one: three of FDNY's answers for one function failed on `DAT_100307b8` alone.
 /// Returns the names declared.
 pub fn declare_missing(folder: &Path, answer: &mut Answer) -> Vec<String> {
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     let mut known: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
     known.extend(answer.declarations.iter().filter_map(|(k, _)| k.strip_prefix("decl ").map(str::to_string)));
     let mut added = Vec::new();
@@ -1624,9 +1624,16 @@ fn identifiers(text: &str) -> BTreeSet<&str> {
 /// matched.h with `new` merged in: a declaration of a name it has is replaced, a new one is
 /// added. Returns the text and the names whose declarations changed.
 pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>) {
+    merge_named(old, new, None)
+}
+
+/// [`merge_header`] for another header of the program's own, which has a `guard` of its own.
+pub(super) fn merge_named(old: &str, new: &[(String, String)], guard: Option<&str>) -> (String, Vec<String>) {
+    let title = if guard.is_none() { "/* Declarations the functions written in C share, one of each. */\n" } else { "" };
+    let guard = guard.unwrap_or(GUARD);
     let mut kept: Vec<(String, String)> = items(old)
         .into_iter()
-        .filter(|i| !(i.kind == Kind::Directive && (i.key.contains(GUARD) || i.key == "#endif")))
+        .filter(|i| !(i.kind == Kind::Directive && (i.key.contains(guard) || i.key == "#endif")))
         .map(|i| (kept_as(&i, old), old[i.start..i.end].trim().to_string()))
         .collect();
     // C++ has one type of a name, whether it is written `class` or `struct`: kept as two, FDNY's
@@ -1653,7 +1660,7 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
         }
     }
     let kept = used_first(kept);
-    let mut out = format!("/* Declarations the functions written in C share, one of each. */\n#ifndef {GUARD}\n#define {GUARD}\n\n");
+    let mut out = format!("{title}#ifndef {guard}\n#define {guard}\n\n");
     for (_, text) in &kept {
         out.push_str(text);
         out.push_str("\n\n");
@@ -1859,6 +1866,8 @@ pub fn next_function(folder: &Path, done: &dyn Fn(u64) -> bool) -> Result<Option
         let p = PathBuf::from(&f.source);
         if p.is_absolute() { p } else { folder.join(p) }
     });
+    // A first draft in a file of its own is something to start from, not the function's place.
+    let draft = from_record.as_deref().is_some_and(|p| super::first_pass::is_draft(folder, p));
     let source = split_file_of(folder, &r.file).map(|f| folder.join(f)).or(from_record);
     Ok(Some(Next {
         entry: r.entry,
@@ -1867,7 +1876,7 @@ pub fn next_function(folder: &Path, done: &dyn Fn(u64) -> bool) -> Result<Option
         insns: r.insns,
         asm_file: r.file.clone(),
         source,
-        in_c: matches!(r.state, State::InProgress | State::Waiting),
+        in_c: !draft && matches!(r.state, State::InProgress | State::Waiting),
         score: r.score.as_ref().map(|s| (s.matched, s.out_of)),
         persons_source: r.source.clone(),
         earlier: Vec::new(),
@@ -2112,7 +2121,7 @@ pub fn similar_matched(folder: &Path, entry: u64, asm_file: &str, shown: &str) -
     let record = load_record(folder).ok().flatten();
     let calls = calls_of(&text, &rows);
     let program_cpp = split_is_cpp(folder);
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     let matched = rows.iter().filter(|r| r.state == State::Matched && r.entry != entry).filter_map(|r| {
         if (r.insns as usize) * 2 < mine.len() || r.insns as usize > mine.len() * 2 {
             return None;
@@ -2272,7 +2281,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let names = names_of(folder, next);
     let source_text = next.source.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     let current = next.in_c.then(|| definition_in(&source_text, &names).map(str::to_string)).flatten();
-    let matched_h = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let matched_h = super::shared::text(folder);
     let context = std::fs::read_to_string(folder.join("include").join("context.h")).unwrap_or_default();
     // A hybrid build leaves out context.h's guessed declarations.
     let context = context.split("/* Guessed declarations").next().unwrap_or_default();
@@ -2514,7 +2523,9 @@ impl Saved {
     /// them, a function it broke had that lower score as the one to keep, and the next answer to
     /// break it wasn't noticed (FDNY's SetupCurrent3dDesc).
     pub fn take(folder: &Path, source: &Path) -> Saved {
-        let files = [source.to_path_buf(), folder.join(HEADER), folder.join("hybrid.json"), folder.join(super::roadmap::SCORES)].into_iter().map(|p| {
+        let shared = super::shared::Shared::open(folder);
+        let own = [source.to_path_buf(), folder.join("hybrid.json"), folder.join(super::roadmap::SCORES)];
+        let files = shared.files().iter().map(|(p, _)| folder.join(p)).chain(own).map(|p| {
             let bytes = std::fs::read(&p).ok();
             (p, bytes)
         });
@@ -2801,11 +2812,10 @@ pub fn splice(folder: &Path, next: &Next, answer: &Answer) -> Result<Spliced, St
         return Err(format!("Another of the program's functions is already called {}: give this one a name of its own.", answer.symbol));
     }
     names.push(answer.symbol.clone());
-    let header_path = folder.join(HEADER);
-    let old = std::fs::read_to_string(&header_path).unwrap_or_default();
+    let old = super::shared::Shared::open(folder);
     let (out, header, changed) = splice_text(&text, &old, &names, &next.asm_file, answer)
         .ok_or_else(|| format!("{} has neither {}'s INCLUDE_ASM line nor its C.", source.display(), next.name))?;
-    craft_anything_platform::fs::write_atomic(&header_path, header.as_bytes()).map_err(|e| e.message)?;
+    header.write(folder)?;
     craft_anything_platform::fs::write_atomic(&source, out.as_bytes()).map_err(|e| e.message)?;
     Ok(Spliced { source, changed })
 }
@@ -2813,7 +2823,13 @@ pub fn splice(folder: &Path, next: &Next, answer: &Answer) -> Result<Spliced, St
 /// `answer` put in place in a source file's `text` and matched.h's (`header`), as [`splice`] does:
 /// both, and the declarations that changed. `names`: the function's, the answer's own among them.
 /// None when the file has neither the function's stub nor its C.
-pub(super) fn splice_text(text: &str, header: &str, names: &[String], asm_file: &str, answer: &Answer) -> Option<(String, String, Vec<String>)> {
+pub(super) fn splice_text(
+    text: &str,
+    shared: &super::shared::Shared,
+    names: &[String],
+    asm_file: &str,
+    answer: &Answer,
+) -> Option<(String, super::shared::Shared, Vec<String>)> {
     let declared: BTreeSet<&str> = answer.declarations.iter().map(|(k, _)| k.as_str()).collect();
     let found = items(text);
     let ours = |i: &Item| match i.kind {
@@ -2849,8 +2865,10 @@ pub(super) fn splice_text(text: &str, header: &str, names: &[String], asm_file: 
             None => format!("{INCLUDE_LINE}\n{out}"),
         };
     }
-    let (header, changed) = merge_header(&with_own_return(header, answer), &with_own_prototype(answer));
-    Some((out, header, changed))
+    let mut shared = shared.clone();
+    shared.edit(|t| with_own_return(t, answer));
+    let changed = shared.merge(&with_own_prototype(answer));
+    Some((out, shared, changed))
 }
 
 /// An answer's declarations with the function's own prototype, as its definition gives it, in
@@ -2872,7 +2890,7 @@ fn with_own_prototype(answer: &Answer) -> Vec<(String, String)> {
 /// it is declared to take is a guess the definition settles. One in twenty of FDNY's failed answers
 /// was refused for this alone, and seven of its local models' first 23.
 pub fn declare_in_class(folder: &Path, answer: &mut Answer) {
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     declared_in_class(&header, answer);
 }
 
@@ -2968,7 +2986,7 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
         let its_own = !["new", "delete", "operator"].contains(&name);
         (COPIED.contains(&kind) && its_own && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| name.to_string())
     };
-    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let header = super::shared::text(folder);
     let shared: BTreeSet<String> = items(&header).iter().filter_map(|i| named(&kept_as(i, &header))).collect();
     // The function itself has one name.
     let mut its = names_of(folder, next);
@@ -3388,7 +3406,7 @@ fn member_address(members: &BTreeMap<String, Vec<(u64, Option<String>)>>, decora
 /// or data, with its address for hybrid.json's symbols.
 pub fn addresses_for(folder: &Path, entry: u64, undefined: &[String]) -> BTreeMap<String, u64> {
     let table = name_table(folder);
-    let members = member_addresses(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default(), &table);
+    let members = member_addresses(&super::shared::text(folder), &table);
     let mut out = BTreeMap::new();
     let mut names: BTreeSet<String> = undefined.iter().cloned().collect();
     names.extend(object_undefined(folder, entry));
@@ -3409,7 +3427,7 @@ pub fn addresses_for(folder: &Path, entry: u64, undefined: &[String]) -> BTreeMa
 pub fn unplaced(folder: &Path, undefined: &[String]) -> Vec<String> {
     let table = name_table(folder);
     let known: Vec<&str> = table.values().map(|n| n.name.as_str()).collect();
-    let members = member_addresses(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default(), &table);
+    let members = member_addresses(&super::shared::text(folder), &table);
     undefined
         .iter()
         .filter(|u| member_address(&members, u).map_or_else(|| address_of(&table, &bare_name(u)).is_none(), |a| a.len() != 1))
