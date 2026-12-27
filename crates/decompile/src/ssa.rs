@@ -306,6 +306,8 @@ struct Build<'a> {
     check: Option<i32>,
     /// Where room is made for an object passed by value.
     passes: crate::passed::Rooms,
+    /// Structures of the function's own that are only copied: where, and how many bytes.
+    copied: BTreeMap<i32, i32>,
     guard: Option<&'a Guard>,
 }
 
@@ -406,6 +408,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             stored: BTreeSet::new(),
             framed: BTreeSet::new(),
             check: None,
+            copied: if p.visual && !p.object { crate::reach::copied(&code, shape) } else { BTreeMap::new() },
             passes: if p.c || p.kept { crate::passed::Rooms::default() } else { crate::passed::Rooms::of(&code, shape, &blocks) },
             guard,
         };
@@ -426,6 +429,10 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
                 && let Some(abi) = crate::abi::abi("x86-visual")
             {
                 crate::copies::join(&mut s, abi, &BTreeSet::new(), &BTreeSet::new());
+            }
+            if p.visual && !p.object {
+                crate::copies::gather(&mut s);
+                crate::idioms::unsigned(&mut s, &p.image);
             }
             crate::divide::undo(&mut s);
             if !p.kept {
@@ -1629,10 +1636,58 @@ impl Ssa {
         }
     }
 
+    /// Which values are a byte or two put in a register that kept the rest of something else, on some
+    /// way there: whoever takes one looks at no more than that.
+    fn stale(&self) -> Vec<bool> {
+        let mut out = vec![false; self.nodes.len()];
+        if !self.visual {
+            return out;
+        }
+        let left = |n: &Node| {
+            let rest = self.node(n.ins[0]);
+            let of = match rest.kind {
+                Kind::Undef => return true,
+                Kind::Op(OpCode::Subpiece) => self.resolve(rest.ins[0]),
+                _ => return false,
+            };
+            // One made from what was there changes it.
+            let mut todo = vec![(n.ins[1], 0)];
+            while let Some((id, depth)) = todo.pop() {
+                let id = self.resolve(id);
+                if id == of || depth > 4 {
+                    return false;
+                }
+                if matches!(self.nodes[id as usize].kind, Kind::Op(_)) {
+                    todo.extend(self.nodes[id as usize].ins.iter().map(|i| (*i, depth + 1)));
+                }
+            }
+            true
+        };
+        loop {
+            let mut changed = false;
+            for (k, n) in self.nodes.iter().enumerate().filter(|(_, n)| n.size == 4) {
+                let is = match n.kind {
+                    Kind::Op(OpCode::Piece) => left(n),
+                    Kind::Phi => n.ins.iter().any(|i| out[self.resolve(*i) as usize]),
+                    _ => false,
+                };
+                if is && !out[k] {
+                    out[k] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return out;
+            }
+        }
+    }
+
     /// Values only the low part of which anything needs are made that size.
     fn narrow(&mut self) {
         for _ in 0..3 {
             let live = self.live();
+            let stale = self.stale();
+            let low = |id: Id| stale.get(id as usize) == Some(&true) && self.nodes[id as usize].kind == Kind::Phi;
             let mut need = vec![0u32; self.nodes.len()];
             let mut todo: Vec<Id> = Vec::new();
             for (k, n) in self.nodes.iter().enumerate() {
@@ -1653,7 +1708,7 @@ impl Ssa {
                     }
                     End::Return { eax, edx, st0 } => {
                         for x in [eax, edx, st0] {
-                            need[*x as usize] = self.nodes[*x as usize].size;
+                            need[*x as usize] = if low(*x) { 1 } else { self.nodes[*x as usize].size };
                             todo.push(*x);
                         }
                     }
@@ -1666,6 +1721,7 @@ impl Ssa {
                 for (k, i) in n.ins.iter().enumerate() {
                     let s = self.nodes[*i as usize].size;
                     let want = match n.kind {
+                        Kind::Call(_) if low(*i) => 1,
                         Kind::Phi => d,
                         Kind::Op(OpCode::Copy) => d,
                         Kind::Op(OpCode::Piece) => {
@@ -1701,7 +1757,12 @@ impl Ssa {
                         // A new narrow phi, widened back for those that ask for the whole.
                         let small = self.raw(Kind::Phi, Vec::new(), need[k], n.addr, n.block);
                         self.nodes[small as usize].at = n.at;
-                        let wide = self.raw(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))), vec![small], 4, n.addr, n.block);
+                        let wide = if stale.get(k) == Some(&true) {
+                            let rest = self.raw(Kind::Undef, Vec::new(), 4 - need[k], n.addr, n.block);
+                            self.raw(Kind::Op(OpCode::Piece), vec![rest, small], 4, n.addr, n.block)
+                        } else {
+                            self.raw(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))), vec![small], 4, n.addr, n.block)
+                        };
                         self.nodes[wide as usize].at = n.at;
                         self.moved[k] = wide;
                         let ins = n
@@ -2254,7 +2315,7 @@ impl Build<'_> {
     fn call(&mut self, i: &Instruction) -> Id {
         let addr = i.ip32();
         let regs = self.s.regs;
-        let target = call_target(self.p, i);
+        let target = self.shape.through.get(&addr).map_or_else(|| call_target(self.p, i), |s| Target::Import(*s));
         let tail = !matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
         let depth = self.shape.depth.get(&addr).copied().unwrap_or(0) + if tail { 4 } else { 0 };
         let mut ins = Vec::new();
@@ -2510,6 +2571,8 @@ impl Build<'_> {
                 }
             }
         }
+        self.copied.retain(|k, _| !self.escapes.contains(k));
+        self.escapes.extend(self.copied.keys());
         let first = self.escapes.first().copied();
         let (ends, starts) = self.ends.iter().partition(|e| first.is_some_and(|f| f < **e));
         self.ends = ends;
@@ -2542,7 +2605,24 @@ impl Build<'_> {
     fn extents(&self) -> Vec<(i32, i32)> {
         let saves: Vec<i32> = self.shape.saves.iter().filter_map(|a| self.shape.depth.get(a).map(|d| d - 4)).collect();
         let rooms = self.rooms();
-        let list: Vec<i32> = self.escapes.iter().copied().collect();
+        // What a callee goes into is one thing, though the address of a part of it is taken too.
+        let mut needs: Vec<(i32, i32)> = Vec::new();
+        for k in &self.escapes {
+            let n = self.shapes.rooms.get(&self.f.entry).and_then(|r| r.get(k)).or_else(|| self.copied.get(k)).copied().unwrap_or(1);
+            let mut end = k + n;
+            if *k < 0 {
+                end = end.min(0);
+            }
+            end = self.guard.filter(|g| *k < g.state - 8).map_or(end, |g| end.min(g.state - 8));
+            end = saves.iter().copied().filter(|s| *s > *k).fold(end, i32::min);
+            end = self.check.filter(|c| c > k).map_or(end, |c| end.min(c));
+            end = rooms.get(k).map_or(end, |r| end.min(*r));
+            match needs.last_mut() {
+                Some(l) if *k < l.1 => l.1 = l.1.max(end),
+                _ => needs.push((*k, end)),
+            }
+        }
+        let list: Vec<i32> = needs.iter().map(|n| n.0).collect();
         let mut out: Vec<(i32, i32)> = Vec::new();
         for (n, k) in list.iter().enumerate() {
             let mut end = if *k < 0 { 0 } else { k.div_euclid(4) * 4 + 4 };
@@ -2562,12 +2642,18 @@ impl Build<'_> {
             if let Some(next) = list.get(n + 1) {
                 end = end.min(*next);
             }
-            if let Some(e) = self.ends.range(k + 1..=end).next() {
+            let least = needs[n].1;
+            // Nothing has its address, so it's only what is copied.
+            if self.copied.contains_key(k) && least <= end {
+                out.push((*k, least));
+                continue;
+            }
+            if let Some(e) = self.ends.range(k + 1..=end).find(|e| **e >= least) {
                 out.push((*k, *e));
                 continue;
             }
             // What's both put there and read back right there is a variable of its own.
-            if let Some(own) = self.stored.range(k + 1..end).find(|k| self.looked_at.contains(k)) {
+            if let Some(own) = self.stored.range((k + 1).max(least)..end.max(k + 1).max(least)).find(|k| self.looked_at.contains(k)) {
                 // One that's only put there is for whoever has the address, so the object goes on.
                 let on = self.stored.range(own + 1..end).any(|k| !self.looked_at.contains(k));
                 if !on {

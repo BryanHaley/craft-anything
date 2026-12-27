@@ -216,6 +216,96 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
     }
 }
 
+/// Bring the words of a structure copied through registers together where the compiler did other
+/// things in between: all of them to one place where nothing in the way asks for the old order.
+pub fn gather(s: &mut Ssa) {
+    let live = s.live();
+    let mut users: HashMap<Id, u32> = HashMap::new();
+    for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+        for i in &n.ins {
+            *users.entry(s.resolve(*i)).or_default() += 1;
+        }
+    }
+    for b in 0..s.blocks.len() {
+        let mut done: BTreeSet<Id> = BTreeSet::new();
+        while let Some(order) = gathered(s, b, &users, &mut done) {
+            let mut at: Vec<u32> = s.blocks[b].effects.iter().map(|e| s.node(*e).at).collect();
+            at.sort_unstable();
+            for (e, at) in order.iter().zip(at) {
+                let e = s.resolve(*e);
+                s.nodes[e as usize].at = at;
+            }
+            s.blocks[b].effects = order;
+        }
+    }
+}
+
+/// A block's effects with the next such structure's words together, if there's one; its stores are
+/// then `done`.
+fn gathered(s: &Ssa, b: usize, users: &HashMap<Id, u32>, done: &mut BTreeSet<Id>) -> Option<Vec<Id>> {
+    let effects = &s.blocks[b].effects;
+    let place: HashMap<Id, usize> = effects.iter().enumerate().map(|(k, e)| (s.resolve(*e), k)).collect();
+    let piece = |k: usize| -> Option<Piece> {
+        let n = s.node(effects[k]);
+        let v = s.resolve(*n.ins.get(1)?);
+        let value = s.node(v);
+        let whole = |i: u32| s.code.get(s.code.partition_point(|c| c.ip32() < i)).is_some_and(|c| c.mnemonic() == iced_x86::Mnemonic::Mov);
+        let one = n.kind == Kind::Store && value.kind == Kind::Load && value.size == 4 && users.get(&v) == Some(&1) && whole(n.addr) && whole(value.addr);
+        let load = *place.get(&v).filter(|_| one)?;
+        Some(Piece { store: k, load: Some(load), to: apart(s, n.ins[0]), from: apart(s, value.ins[0]), size: 4 })
+    };
+    let pieces: Vec<Piece> = (0..effects.len()).filter_map(piece).collect();
+    for p in &pieces {
+        if done.contains(&effects[p.store]) {
+            continue;
+        }
+        let find = |n: i64| pieces.iter().find(|q| q.to == (p.to.0, p.to.1 + n) && q.from == (p.from.0, p.from.1 + n));
+        if find(-4).is_some() {
+            continue;
+        }
+        let run: Vec<&Piece> = (0..64).map_while(|k| find(4 * k)).collect();
+        done.extend(run.iter().map(|q| effects[q.store]));
+        let own = |k: usize| run.iter().any(|q| q.store == k || q.load == Some(k));
+        let (first, last) = (run.iter().filter_map(|q| q.load).min()?, run.iter().map(|q| q.store).max()?);
+        // Two of the program's own numbers next to each other are often just that.
+        let least = if p.from.0 == From::Nothing || p.to.0 == From::Nothing { 3 } else { 2 };
+        if run.len() < least || (first..=last).all(own) {
+            continue;
+        }
+        // Whether something in the way has to do with a word.
+        let meets = |k: usize, at: (From, i64), written: bool| {
+            let e = s.node(effects[k]);
+            match e.kind {
+                _ if own(k) => false,
+                Kind::Load if !written => false,
+                Kind::Load | Kind::Store => {
+                    let other = apart(s, e.ins[0]);
+                    let size = if e.kind == Kind::Store { i64::from(s.node(e.ins[1]).size) } else { i64::from(e.size) };
+                    let frame = |f: From| f == From::Stack;
+                    if other.0 == at.0 { other.1 < at.1 + 4 && at.1 < other.1 + size } else { !frame(other.0) && !frame(at.0) }
+                }
+                Kind::Mark(..) => false,
+                _ => true,
+            }
+        };
+        let between = |a: usize, b: usize| a.min(b) + 1..a.max(b);
+        let fits = |t: usize| {
+            run.iter().all(|q| !between(q.load.unwrap_or(t), t).any(|k| meets(k, q.from, false)) && !between(q.store, t).any(|k| meets(k, q.to, true)))
+        };
+        let Some(to) = run.iter().map(|q| q.store).filter(|t| fits(*t)).min() else { continue };
+        let mut out = Vec::with_capacity(effects.len());
+        for (k, e) in effects.iter().enumerate() {
+            if k == to {
+                out.extend(run.iter().flat_map(|q| [q.load.map(|l| effects[l]), Some(effects[q.store])]).flatten());
+            } else if !own(k) {
+                out.push(*e);
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
 /// Two words read and then both written next to each other are something of eight bytes copied:
 /// where registers have four, a compiler moves its halves together.
 pub fn halves(s: &mut Ssa) {

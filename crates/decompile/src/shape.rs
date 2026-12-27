@@ -87,6 +87,8 @@ pub struct Shape {
     pub frame: HashMap<u32, i32>,
     /// Calls through a pointer: words of arguments, and whether the callee takes them off.
     pub indirect: HashMap<u32, (u32, bool)>,
+    /// Calls through a register that has an import's address: the compiler looks it up once.
+    pub through: HashMap<u32, u32>,
     /// Pushes that keep a register's old value.
     pub saves: BTreeSet<u32>,
     /// The depth on return, when paths disagree or the count is off.
@@ -117,6 +119,10 @@ pub struct Shapes {
     /// Functions that put what a comparison came to in a byte whose register wasn't cleared for it, as
     /// is done for a `bool`.
     pub bytes: BTreeSet<u32>,
+    /// How far each function goes into what it's given ([`crate::reach`]).
+    pub reach: crate::reach::Reach,
+    /// The bytes there are at least from each place in each function's frame that a callee goes into.
+    pub rooms: BTreeMap<u32, BTreeMap<i32, i32>>,
 }
 
 /// What a pushed word is for.
@@ -127,6 +133,10 @@ enum Word {
     Local,
 }
 
+/// A walk: how many words too few are left at a return, the guessed calls, and what one of them has
+/// to take instead for a later call to have enough.
+type Walked = (Shape, i32, Vec<(u32, u32, bool)>, Option<(u32, u32)>);
+
 #[derive(Debug, Clone, Default)]
 struct State {
     words: Vec<Word>,
@@ -134,6 +144,10 @@ struct State {
     /// Registers changed since the entry.
     written: u32,
     float: i32,
+    /// Words taken off that were never there.
+    under: i32,
+    /// The import whose address each register has.
+    imports: BTreeMap<Register, u32>,
 }
 
 impl State {
@@ -143,7 +157,7 @@ impl State {
 
     fn pop(&mut self, bytes: i32) {
         for _ in 0..bytes / 4 {
-            self.words.pop();
+            self.under += i32::from(self.words.pop().is_none());
         }
     }
 
@@ -195,7 +209,11 @@ fn fills(i: &Instruction) -> bool {
 /// A value put in a register by an instruction that reads it for nothing: `or eax, -1`, `sbb eax, eax`.
 fn makes(i: &Instruction) -> bool {
     match i.mnemonic() {
-        Mnemonic::Or => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Immediate8to32 && i.immediate(1) == u64::MAX,
+        Mnemonic::Or => {
+            let ones = matches!(i.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate8to16) && i.immediate(1) == u64::MAX
+                || i.op1_kind() == OpKind::Immediate8 && i.immediate8() == u8::MAX;
+            i.op0_kind() == OpKind::Register && ones
+        }
         Mnemonic::Sbb => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register(),
         _ => false,
     }
@@ -213,7 +231,12 @@ pub fn call_target(p: &Program, i: &Instruction) -> Target {
     if i.is_call_near() || i.is_jmp_short_or_near() {
         return Target::Direct(i.near_branch32());
     }
-    if i.op0_kind() == OpKind::Memory
+    import_at(p, i, 0)
+}
+
+/// The import whose place an operand reads.
+fn import_at(p: &Program, i: &Instruction, op: u32) -> Target {
+    if i.op_kind(op) == OpKind::Memory
         && i.memory_base() == Register::None
         && i.memory_index() == Register::None
         && p.image.imports.contains_key(&i.memory_displacement32())
@@ -248,6 +271,9 @@ impl Shapes {
                         Target::Direct(t) if code.contains_key(&t) => _ = to.insert(t),
                         _ => own |= 1 | 2 | 4,
                     }
+                } else if i.flow_control() == FlowControl::IndirectBranch && table_of(i).is_none() {
+                    // It goes on somewhere else.
+                    own |= 1 | 2 | 4;
                 }
                 for r in factory.info(i).used_registers() {
                     if matches!(r.access(), OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite) {
@@ -271,12 +297,23 @@ impl Shapes {
     }
 
     pub fn new(p: &Program, imports: &HashMap<String, u32>) -> Self {
+        Self::beside(p, imports, &[])
+    }
+
+    /// The same, with the library files the program comes with.
+    pub fn beside(p: &Program, imports: &HashMap<String, u32>, modules: &[crate::reach::Module]) -> Self {
         let mut s = Self::default();
+        let mut outside = crate::reach::Reach::new();
         for e in p.functions.keys() {
             s.protos.insert(*e, Proto { returns: !p.never.contains(e), ..Proto::default() });
         }
         for (slot, i) in &p.image.imports {
-            s.protos.insert(*slot, facts::import(i, imports));
+            let mut pr = facts::import(i, imports);
+            if let Some(e) = modules.iter().find(|m| m.name.eq_ignore_ascii_case(&i.library)).and_then(|m| m.exports.get(&i.name)) {
+                pr.gives = e.fraction.unwrap_or(pr.gives);
+                outside.insert(*slot, e.reach.clone());
+            }
+            s.protos.insert(*slot, pr);
         }
         for (e, name) in &p.names {
             if let Some(known) =
@@ -303,7 +340,7 @@ impl Shapes {
             }
         }
         s.pops(p, &code);
-        if p.object {
+        if p.object || p.visual {
             s.find_writes(p, &code);
         }
         // What a function returns or reads can hang on what it calls, a few levels down.
@@ -389,6 +426,9 @@ impl Shapes {
         if p.object {
             s.order(&code);
         }
+        if p.visual && !p.object {
+            (s.reach, s.rooms) = crate::reach::find(p, &s, &outside);
+        }
         s
     }
 
@@ -456,8 +496,15 @@ impl Shapes {
     fn walk(&self, p: &Program, f: &Function, code: &[Instruction]) -> Shape {
         let mut guess: HashMap<u32, (u32, bool)> = HashMap::new();
         let mut best: Option<Shape> = None;
-        for _ in 0..6 {
-            let (sh, off, order) = self.walk_with(p, f, code, &guess);
+        let mut tries = 0;
+        while tries < 6 {
+            let (sh, off, order, short) = self.walk_with(p, f, code, &guess);
+            // One before a call that then had too few took what was waiting for that.
+            if let Some((at, n)) = short {
+                guess.insert(at, (n, true));
+                continue;
+            }
+            tries += 1;
             let done = off == 0;
             if best.is_none() || done {
                 best = Some(sh);
@@ -477,7 +524,8 @@ impl Shapes {
     }
 
     /// One walk; also how many words too few are left at a return, and the guessed calls.
-    fn walk_with(&self, p: &Program, f: &Function, code: &[Instruction], guess: &HashMap<u32, (u32, bool)>) -> (Shape, i32, Vec<(u32, u32, bool)>) {
+    fn walk_with(&self, p: &Program, f: &Function, code: &[Instruction], guess: &HashMap<u32, (u32, bool)>) -> Walked {
+        let mut short = None;
         let chosen = self.protos.get(&f.entry).map_or(0, |p| p.chosen);
         let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.ip32(), k)).collect();
         let mut sh = Shape::default();
@@ -485,6 +533,9 @@ impl Shapes {
         let (mut off, mut order) = (0, Vec::new());
         // How many fractions are kept at each instruction, and whether two ways to one disagree.
         let (mut fractions, mut uneven): (HashMap<u32, i32>, bool) = (HashMap::new(), false);
+        // One whose old value is kept is had back, in a function that ends by doing so.
+        let kept: BTreeSet<Register> = code.iter().filter(|i| i.mnemonic() == Mnemonic::Pop).map(Instruction::op0_register).collect();
+        let back = |r: Register| !p.visual || kept.contains(&r) || !kept.iter().any(|k| facts::is_kept(*k));
         let mut todo = vec![(f.entry, State::default())];
         while let Some((mut at, mut st)) = todo.pop() {
             while let Some(&k) = index.get(&at) {
@@ -506,9 +557,18 @@ impl Shapes {
                         Register::EBP => st.ebp,
                         _ => None,
                     };
-                    if let Some(b) =
-                        base.filter(|_| m.index() == Register::None && matches!(m.access(), OpAccess::Read | OpAccess::ReadWrite | OpAccess::CondRead))
-                    {
+                    if let Some(b) = base.filter(|_| {
+                        // One that's only written for what the function ends with a jump to is there
+                        // all the same.
+                        let leaves = |i: &Instruction| match i.flow_control() {
+                            FlowControl::IndirectBranch => table_of(i).is_none(),
+                            FlowControl::UnconditionalBranch => !(f.entry..f.end).contains(&i.near_branch32()),
+                            _ => false,
+                        };
+                        let last = || code[k..].iter().take(6).find(|i| i.flow_control() != FlowControl::Next).is_some_and(leaves);
+                        let written = p.visual && m.access() == OpAccess::Write && last();
+                        m.index() == Register::None && (written || matches!(m.access(), OpAccess::Read | OpAccess::ReadWrite | OpAccess::CondRead))
+                    }) {
                         let k = b + m.displacement() as i32;
                         if k >= 4 {
                             let n = m.memory_size().size() as u32;
@@ -531,7 +591,10 @@ impl Shapes {
                 }
                 match i.mnemonic() {
                     Mnemonic::Push => {
-                        let saves = i.op0_kind() == OpKind::Register && facts::is_kept(i.op0_register()) && (st.written | chosen) & bit(i.op0_register()) == 0;
+                        let saves = i.op0_kind() == OpKind::Register
+                            && facts::is_kept(i.op0_register())
+                            && (st.written | chosen) & bit(i.op0_register()) == 0
+                            && back(i.op0_register());
                         if saves {
                             sh.saves.insert(at);
                         }
@@ -539,9 +602,7 @@ impl Shapes {
                     }
                     Mnemonic::Pushad => st.words.extend([Word::Local; 8]),
                     Mnemonic::Popad => st.pop(32),
-                    Mnemonic::Pop => {
-                        st.words.pop();
-                    }
+                    Mnemonic::Pop => st.pop(4),
                     Mnemonic::Sub if by_number(i).is_some() => {
                         let n = by_number(i).unwrap_or_default();
                         // Room for a floating-point argument is an argument.
@@ -598,11 +659,30 @@ impl Shapes {
                     st.ebp = None;
                 }
                 st.written |= written;
+                if p.visual {
+                    st.imports.retain(|r, _| bit(*r) & written == 0);
+                    if i.mnemonic() == Mnemonic::Mov
+                        && i.op0_kind() == OpKind::Register
+                        && let Target::Import(slot) = import_at(p, i, 1)
+                    {
+                        st.imports.insert(i.op0_register(), slot);
+                    }
+                }
                 // Less is more there: that's where the top is.
                 st.float -= i.fpu_stack_increment_info().increment();
                 match i.flow_control() {
                     FlowControl::Call | FlowControl::IndirectCall => {
-                        let known = match call_target(p, i) {
+                        let target = match call_target(p, i) {
+                            Target::Pointer if i.op0_kind() == OpKind::Register => {
+                                st.imports.get(&i.op0_register()).map_or(Target::Pointer, |s| Target::Import(*s))
+                            }
+                            t => t,
+                        };
+                        if let (Target::Import(slot), OpKind::Register) = (target, i.op0_kind()) {
+                            sh.through.insert(at, slot);
+                        }
+                        st.imports.retain(|r, _| bit(*r) & 7 == 0);
+                        let known = match target {
                             Target::Direct(t) | Target::Import(t) => self.protos.get(&t),
                             Target::Pointer => None,
                         };
@@ -627,6 +707,20 @@ impl Shapes {
                             } else {
                                 c.stack - c.pops / 4
                             };
+                            let lacks = c.stack.saturating_sub(st.pending());
+                            if p.visual
+                                && !p.object
+                                && !c.varargs
+                                && lacks > 0
+                                // They're taken off again, so there are as many.
+                                && (c.pops > 0 || cleaned(code.get(k + 1..).unwrap_or(&[])).is_some_and(|n| n >= c.stack))
+                                && short.is_none()
+                                && let Some((last, n, true)) = order.last()
+                                && *last < at
+                                && lacks <= *n
+                            {
+                                short = Some((*last, n - lacks));
+                            }
                             st.pop(c.pops as i32);
                             // The caller takes these off later; no other call gets them.
                             for w in st.words.iter_mut().rev().take(taken as usize) {
@@ -692,6 +786,8 @@ impl Shapes {
                             if off == 0 {
                                 off = st.words.len() as i32;
                             }
+                        } else if p.visual && st.under > 0 && off == 0 {
+                            off = -st.under;
                         }
                         break;
                     }
@@ -705,7 +801,7 @@ impl Shapes {
             sh.float_at_return = Some(0);
         }
         // Too many words left means a call took more; the sum is over the guessed calls.
-        (sh, -off, order)
+        (sh, -off, order, short)
     }
 
     fn absorb(&mut self, shapes: &BTreeMap<u32, Shape>) -> bool {
@@ -1175,7 +1271,7 @@ impl Shapes {
             }
         }
         if p.visual {
-            floats.retain(|t| p.functions.contains_key(t) && taken.get(t).is_some_and(|(n, all)| 2 * n > *all));
+            floats.retain(|t| (p.functions.contains_key(t) || p.image.imports.contains_key(t)) && taken.get(t).is_some_and(|(n, all)| 2 * n > *all));
             // What a function that gives a fraction on another way ends with a jump to gives one too.
             loop {
                 let gives = |t: &u32| floats.contains(t) || self.protos.get(t).is_some_and(|p| p.gives == Gives::Float);

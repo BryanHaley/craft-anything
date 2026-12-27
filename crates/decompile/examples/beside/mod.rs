@@ -73,6 +73,10 @@ struct State {
 /// What a run needs to know of the program.
 pub struct Known {
     protos: BTreeMap<u32, Proto>,
+    /// The registers each function may change, a bit for each.
+    writes: BTreeMap<u32, u32>,
+    /// The arguments that are smaller than a word: the function and which, and the bytes.
+    sizes: BTreeMap<(u32, u32), u32>,
     /// Words and callee's pops, and whether a fraction is taken, for calls through pointers.
     indirect: BTreeMap<u32, (u32, bool, bool)>,
     imports: BTreeSet<u32>,
@@ -130,6 +134,13 @@ impl Known {
             .collect();
         Self {
             protos: s.shapes.protos.clone(),
+            writes: s.shapes.writes.clone(),
+            sizes: s
+                .shapes
+                .shapes
+                .iter()
+                .flat_map(|(e, h)| h.args.iter().filter(|a| *a.1 < 4 && a.0 % 4 == 0).map(|a| ((*e, (*a.0 / 4 - 1) as u32), *a.1)))
+                .collect(),
             indirect,
             imports: image.imports.keys().copied().collect(),
             runs,
@@ -290,8 +301,14 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
         _ => 7,
     };
     let _ = uc.reg_write(X::EAX, u64::from(gives));
-    let _ = uc.reg_write(X::ECX, u64::from(LEFT));
-    let _ = uc.reg_write(X::EDX, u64::from(gives >> 31));
+    // One that's looked into leaves what it doesn't use alone.
+    let writes = known.writes.get(&to).copied().unwrap_or(u32::MAX);
+    if writes & 2 != 0 {
+        let _ = uc.reg_write(X::ECX, u64::from(LEFT));
+    }
+    if writes & 4 != 0 {
+        let _ = uc.reg_write(X::EDX, u64::from(gives >> 31));
+    }
     let _ = uc.reg_write(X::ESP, u64::from(args + pops));
     if float {
         let f = [0.5f32, 2.0, -3.0, 40.0][(k + trial as usize) % 4];
@@ -311,6 +328,8 @@ struct Outcome {
     eax: u32,
     edx: u32,
     st0: f64,
+    /// How many numbers are on the floating-point stack.
+    fractions: u32,
     esp: u32,
     kept: [u32; 4],
     pages: BTreeMap<u32, Vec<u8>>,
@@ -415,6 +434,7 @@ fn run(known: &Arc<Known>, (entry, start): (u32, u32), own: Vec<Range<u32>>, fil
         eax: register(&uc, Register::EAX),
         edx: register(&uc, Register::EDX),
         st0: extended(&st),
+        fractions: (8 - (uc.reg_read(X::FPSW).unwrap_or(0) as u32 >> 11 & 7)) % 8,
         esp: register(&uc, Register::ESP),
         kept: if over { [0; 4] } else { std::array::from_fn(|k| now[k] ^ kept[k]) },
         pages,
@@ -479,7 +499,9 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
             for (n, (p, q)) in a.given.iter().zip(&b.given).enumerate() {
                 // What the last call left in a register is nobody's argument.
                 let left = [LEFT, LEFT & 0xff, LEFT & 0xffff].contains(p) || p >> 8 == LEFT >> 8;
-                if !left && !like(known, &mut places, *p, *q) {
+                // What's above a small argument is whatever was there.
+                let small = known.sizes.get(&(a.to, n as u32)).filter(|_| (n as u32) < a.how.words).map_or(u32::MAX, |b| (1 << (8 * b)) - 1);
+                if !left && *p & small != *q & small && !like(known, &mut places, *p, *q) {
                     let what = format!("call {k} of {:x}: argument {n} is {q:x} for {p:x}", a.to);
                     if floats(*p, *q) {
                         doubt.get_or_insert(what);
@@ -509,6 +531,11 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
         let over = x.calls.last().is_some_and(|c| c.how.ends) || x.calls.len() > 400;
         if !over && x.esp != y.esp || x.kept != [0; 4] && x.kept != y.kept || x.kept == [0; 4] && y.kept != [0; 4] {
             return bad(format!("the stack or a register isn't put back: {:x} for {:x}, {:x?} for {:x?}", y.esp, x.esp, y.kept, x.kept));
+        }
+        // What works on numbers there takes them off, which isn't done here.
+        let takes = x.calls.iter().any(|c| known.protos.get(&c.to).is_some_and(|p| p.floats > 0));
+        if !over && !takes && x.fractions != y.fractions {
+            return bad(format!("{} fractions are left for {}", y.fractions, x.fractions));
         }
         for (p, a) in &x.pages {
             let other = fill.page(*p);

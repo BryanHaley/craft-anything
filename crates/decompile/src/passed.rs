@@ -232,6 +232,20 @@ fn one(list: &mut Vec<Stmt>, at: usize, (v, words, written): (Var, u32, bool), (
     };
     let Some(last) = (at..call).rposition(|k| touches(&list[k])).map(|k| at + k + 1) else { return };
     let mut from = at;
+    // Another object's life that starts meanwhile has nothing to do with it.
+    for k in at..last {
+        let starts = |x: &Stmt| matches!(x, Stmt::Mark(m, true) if *m < ROOM);
+        if starts(&list[k]) && list[at..k].iter().all(|x| starts(x) || !matches!(x, Stmt::Mark(..))) {
+            let mark = list.remove(k);
+            list.insert(from, mark);
+            from += 1;
+        }
+    }
+    // Nor has what's put in the function's other objects first.
+    let elsewhere = |x: &Stmt| matches!(x, Stmt::Store(_, to, _, _) if matches!(crate::raise::apart(to).0, Expr::Local(w, _) if w != v));
+    let clear = |x: &Stmt| matches!(x, Stmt::Set(..) | Stmt::Store(..)) && !touches(x);
+    let first = (from..last).find(|k| !clear(&list[*k])).unwrap_or(last);
+    from = (from..first).rposition(|k| elsewhere(&list[k])).map_or(from, |k| from + k + 1);
     // Whether all there is of a variable is among the statements that make it.
     let own = |from: usize| {
         let (mut mine, mut used) = (BTreeMap::new(), BTreeMap::new());

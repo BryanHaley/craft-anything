@@ -304,7 +304,20 @@ pub fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
         }
         // Something is left on the floating-point stack.
         let mut st = s.blocks.iter().filter_map(|b| if let End::Return { st0, .. } = b.end { Some(s.resolve(st0)) } else { None }).peekable();
-        if gives.is_none() && st.peek().is_some() && st.all(|v| !matches!(s.node(v).kind, Kind::Entry(_) | Kind::Undef)) {
+        let there = |v: Id| {
+            // On every way there, where ways join.
+            let (mut todo, mut seen) = (vec![v], HashSet::new());
+            while let Some(v) = todo.pop() {
+                let v = s.resolve(v);
+                match s.node(v).kind {
+                    Kind::Entry(_) | Kind::Undef => return false,
+                    Kind::Phi if s.visual && seen.insert(v) => todo.extend(&s.node(v).ins),
+                    _ => {}
+                }
+            }
+            true
+        };
+        if gives.is_none() && st.peek().is_some() && st.all(there) {
             gives = Some(Ty::Float(4));
         }
         gives = match (choices.gives, gives) {
@@ -387,6 +400,14 @@ fn leaves(s: &Ssa) -> Option<Ty> {
             Kind::Text(_) if !s.code.is_empty() => {
                 let used = bare.nodes.iter().enumerate().any(|(k, n)| live.get(k) == Some(&true) && n.ins.iter().any(|i| s.resolve(*i) == id));
                 some |= !used || copied_for_return(s, id);
+            }
+            // Its low byte is there because all of it is.
+            Kind::Op(OpCode::Subpiece) if s.visual && s.constant(n.ins[1]) == Some(0) => todo.push(n.ins[0]),
+            // Ways that join here with a byte each.
+            Kind::Op(OpCode::Piece) if s.visual && s.node(n.ins[1]).size == 1 && s.node(n.ins[1]).kind == Kind::Phi => {
+                size = 1;
+                some |= copied_for_return(s, id);
+                todo.extend(&s.node(n.ins[1]).ins);
             }
             // Only its low byte was set.
             Kind::Op(OpCode::Piece) if s.node(n.ins[1]).size == 1 => {
@@ -514,12 +535,16 @@ pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instr
         if let Stmt::Store(_, _, Expr::Var(v), _) = &trial[k]
             && uses.get(v) == Some(&1)
             && let Some(j) = trial[..k].iter().rposition(|s| matches!(s, Stmt::Set(x, _) if x == v))
-            && let Stmt::Set(_, e @ Expr::At(Ty::Int(..), _)) = &trial[j]
+            && let Stmt::Set(_, e @ Expr::At(ty @ Ty::Int(..), from)) = &trial[j]
             && let Stmt::Store(_, to, _, _) = &trial[k]
             && trial[j + 1..k].iter().all(|s| match s {
                 Stmt::Set(_, Expr::Call(_)) => false,
                 Stmt::Set(..) => true,
-                Stmt::Store(_, other, _, _) => apart(other).0 == apart(to).0,
+                Stmt::Store(t, other, _, _) => {
+                    // Not one that changes what the load reads.
+                    let ((a, i), (b, j)) = (apart(from), apart(other));
+                    b == apart(to).0 && (a != b || i + i64::from(ty.size()) <= j || j + i64::from(t.size()) <= i)
+                }
                 _ => false,
             })
         {
@@ -1195,6 +1220,8 @@ impl<'a> Raise<'a> {
             Kind::Op(_) if self.p.object && self.on_the_way(id) => true,
             // Loaded and widened by one instruction, and used after what may change the place.
             Kind::Op(OpCode::Int(IntOp::Extension(_))) if self.p.visual && self.loaded_wide(n) && !self.reaches(id, n.at, n.block, &points) => true,
+            // Worked out before something in the way of what it was read from, and used after that.
+            Kind::Op(OpCode::Float(_)) if self.p.visual && self.done_before(id, &points) => true,
             // Its halves are looked at where it's kept.
             Kind::Op(OpCode::Float(_)) if self.p.object && self.halved(id) => true,
             // Its bits are looked at one by one: it has to be somewhere.
@@ -1554,6 +1581,41 @@ impl<'a> Raise<'a> {
             Kind::Op(_) if depth < 12 => n.ins.iter().filter_map(|i| self.begun(*i, depth + 1)).min(),
             _ => None,
         }
+    }
+
+    /// Whether a value was worked out from memory before something that may change it is done, and is
+    /// used once after that.
+    fn done_before(&self, id: Id, points: &[Point]) -> bool {
+        let n = &self.s.nodes[id as usize];
+        let [(b, to)] = points else { return false };
+        // Put in four bytes, it's worked out whole.
+        let rounds = n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) && n.size == 4;
+        if *b != n.block || n.ins.len() != 2 && !rounds {
+            return false;
+        }
+        let read = |x: Id| self.s.nodes[x as usize].kind == Kind::Load;
+        let mut loads = Vec::new();
+        let mut todo = n.ins.clone();
+        while let Some(x) = todo.pop() {
+            let x = self.s.resolve(x);
+            if self.s.nodes[x as usize].kind == Kind::Op(OpCode::Float(FloatOp::IntToFloat)) {
+                return false;
+            }
+            if read(x) {
+                loads.push(x);
+            } else if matches!(self.s.nodes[x as usize].kind, Kind::Op(_)) && loads.len() < 16 {
+                todo.extend(&self.s.nodes[x as usize].ins);
+            }
+        }
+        let late = |c: &u32| {
+            let e = self.s.blocks[*b as usize].effects.iter().map(|e| self.s.node(*e)).find(|e| e.at == *c);
+            *c < *to && e.is_some_and(|e| e.addr > n.addr)
+        };
+        let after: Vec<u32> = self.clobbers[*b as usize].iter().copied().filter(late).collect();
+        loads.iter().any(|l| {
+            let l = &self.s.nodes[*l as usize];
+            l.block == *b && after.iter().any(|c| *c > l.at)
+        })
     }
 
     /// Whether a value is worked out from another.
@@ -2395,6 +2457,12 @@ impl<'a> Raise<'a> {
             .cstr(a)
             .filter(|_| !filled)
             .filter(|s| !points(s))
+            // A table of functions, whose addresses can spell something.
+            .filter(|s| {
+                !(self.p.visual
+                    && a.is_multiple_of(4)
+                    && (0..s.len() as u32 / 4 + 1).any(|k| self.p.image.u32(a + 4 * k).is_some_and(|f| self.p.functions.contains_key(&f))))
+            })
             .filter(|s| s.len() >= 2 && s.bytes().all(|c| (0x20..0x7f).contains(&c) || matches!(c, b'\n' | b'\t' | b'\r')))
         {
             return Expr::Text(s.into_bytes(), a);

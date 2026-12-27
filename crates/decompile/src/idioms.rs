@@ -1,6 +1,8 @@
 //! Library functions Visual C++ writes out where they're called, as loops of their own.
 
-use crate::pcode::{IntOp, OpCode};
+use crate::copies::apart;
+use crate::image::Image;
+use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode};
 use crate::shape::clears;
 use crate::ssa::{End, Id, Kind, Ssa, Text};
 use iced_x86::{Instruction, Mnemonic};
@@ -14,6 +16,99 @@ pub fn find(s: &mut Ssa) {
     if some {
         s.settle();
     }
+}
+
+/// Whole numbers without a sign made fractions: they're loaded as if they had one, and where that
+/// came out below nothing, two to the power of 32 is added.
+pub fn unsigned(s: &mut Ssa, image: &Image) {
+    let mut some = false;
+    for h in 0..s.blocks.len() {
+        some |= from_unsigned(s, h, image);
+    }
+    if some {
+        s.settle();
+    }
+}
+
+fn from_unsigned(s: &mut Ssa, h: usize, image: &Image) -> bool {
+    let End::If { cond, yes, no } = s.blocks[h].end else { return false };
+    let adds = |s: &Ssa, c: usize, j: usize| s.blocks[c].preds == [h] && s.blocks[c].phis.is_empty() && matches!(s.blocks[c].end, End::To(t) if t == j);
+    let (more, join) = if adds(s, no, yes) {
+        (no, yes)
+    } else if adds(s, yes, no) {
+        (yes, no)
+    } else {
+        return false;
+    };
+    let mut c = s.node(cond);
+    while c.kind == Kind::Op(OpCode::Bool(BoolOp::Negate)) {
+        c = s.node(c.ins[0]);
+    }
+    if c.kind != Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Signed))) || s.constant(c.ins[1]) != Some(0) {
+        return false;
+    }
+    let tested = s.resolve(c.ins[0]);
+    // The size of the constant that's added, where it's that.
+    let far = |i: Id| -> Option<u32> {
+        let mut n = s.node(i);
+        while n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) {
+            n = s.node(n.ins[0]);
+        }
+        let at = s.constant(*n.ins.first().filter(|_| n.kind == Kind::Load)?)? as u32;
+        let is = match n.size {
+            4 => image.u32(at)? == 0x4f80_0000,
+            8 => image.u32(at)? == 0 && image.u32(at + 4)? == 0x41f0_0000,
+            _ => false,
+        };
+        is.then_some(n.size)
+    };
+    let ways = |b: usize| s.blocks[join].preds.iter().position(|p| *p == b);
+    let (Some(plain), Some(added)) = (ways(h), ways(more)) else { return false };
+    let mut found = None;
+    for p in &s.blocks[join].phis {
+        let p = s.resolve(*p);
+        let n = s.node(p);
+        let (Some(a), Some(b)) = (n.ins.get(plain), n.ins.get(added)) else { return false };
+        let (a, b) = (s.resolve(*a), s.resolve(*b));
+        if a == b {
+            continue;
+        }
+        let (from, sum) = (s.node(a), s.node(b));
+        let ([x], [y, z]) = (&from.ins[..], &sum.ins[..]) else { return false };
+        let x = s.resolve(*x);
+        let same = |x: Id| {
+            let (l, t) = (s.node(x), s.node(tested));
+            x == tested || l.kind == Kind::Load && t.kind == Kind::Load && l.size == t.size && apart(s, l.ins[0]) == apart(s, t.ins[0])
+        };
+        let size = if s.resolve(*y) == a { far(*z) } else { far(*y).filter(|_| s.resolve(*z) == a) };
+        let is = from.kind == Kind::Op(OpCode::Float(FloatOp::IntToFloat)) && sum.kind == Kind::Op(OpCode::Float(FloatOp::Add)) && same(x);
+        let Some(size) = size.filter(|_| is && found.is_none()) else { return false };
+        found = Some((p, a, x, size));
+    }
+    let Some((phi, whole, x, size)) = found else { return false };
+    if !s.blocks[more].effects.iter().all(|e| s.node(*e).kind == Kind::Load) {
+        return false;
+    }
+    let (addr, wide) = (s.node(whole).addr, s.node(whole).size);
+    let small = s.raw(Kind::Math(crate::bits::FROM_UNSIGNED), vec![x], size, addr, h as u32);
+    let new = s.derived(OpCode::Float(FloatOp::FloatToFloat), vec![small], wide, whole);
+    let alone = s.blocks[join].preds.len() == 2;
+    for p in s.blocks[join].phis.clone() {
+        let p = s.resolve(p);
+        s.nodes[p as usize].ins[plain] = if p == phi { new } else { s.nodes[p as usize].ins[plain] };
+        s.nodes[p as usize].ins.remove(added);
+    }
+    if alone {
+        s.moved[phi as usize] = new;
+        s.blocks[join].phis.retain(|p| *p != phi);
+    }
+    s.blocks[join].preds.remove(added);
+    let b = &mut s.blocks[h];
+    b.succs = vec![join];
+    b.end = End::To(join);
+    let b = &mut s.blocks[more];
+    (b.effects, b.preds, b.succs, b.end) = (Vec::new(), Vec::new(), Vec::new(), End::Stop);
+    true
 }
 
 /// `strlen` where registers have eight bytes: a number that starts one below zero counts up to the zero.

@@ -1,9 +1,10 @@
 //! Small programs as Visual C++ links them, written as machine code by hand: what one function's
 //! code says of another only shows with both.
 
-use craft_anything_decompile::image::{Image, Section};
+use craft_anything_decompile::image::{Image, Import, Section};
 use craft_anything_decompile::program::Program;
-use craft_anything_decompile::shape::Shapes;
+use craft_anything_decompile::reach::{ECX, Export, Module};
+use craft_anything_decompile::shape::{Gives, Shapes};
 use craft_anything_decompile::{Studied, decompile};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -15,6 +16,11 @@ const DATA: u32 = 0x0040_9000;
 struct Code {
     bytes: Vec<u8>,
     starts: BTreeSet<u32>,
+    /// By the slot each one's address is in.
+    imports: BTreeMap<u32, Import>,
+    modules: Vec<Module>,
+    /// What the data starts with.
+    data: Vec<u8>,
 }
 
 impl Code {
@@ -39,14 +45,25 @@ impl Code {
         self
     }
 
+    /// `name` from a library file, at the start of the data.
+    fn import(&mut self, name: &str) {
+        self.imports.insert(DATA, Import { library: "Engine.dll".into(), name: name.into() });
+    }
+
     /// The source of one of the functions.
     fn source(&self, entry: u32) -> String {
         let size = self.bytes.len() as u32;
         let text = Section { name: ".text".into(), va: AT, size, offset: 0, raw: size, code: true, writable: false };
-        let data = Section { name: ".data".into(), va: DATA, size: 256, offset: 0, raw: 0, code: false, writable: true };
-        let image = Image { data: self.bytes.clone(), base: 0x0040_0000, sections: vec![text, data], ..Image::default() };
+        let data = Section { name: ".data".into(), va: DATA, size: 256, offset: size, raw: self.data.len() as u32, code: false, writable: true };
+        let image = Image {
+            data: [&self.bytes[..], &self.data].concat(),
+            base: 0x0040_0000,
+            sections: vec![text, data],
+            imports: self.imports.clone(),
+            ..Image::default()
+        };
         let program = Program::new(image, &self.starts, BTreeMap::new());
-        let shapes = Shapes::new(&program, &HashMap::new());
+        let shapes = Shapes::beside(&program, &HashMap::new(), &self.modules);
         let s = Studied { program, shapes, list: self.starts.iter().copied().collect() };
         decompile(&s, &[entry]).remove(0).1
     }
@@ -275,4 +292,203 @@ fn an_argument_read_before_those_after_it_was_a_variable() {
         s.lines().rfind(|l| l.contains(&format!("sub_{callee:08x}("))).unwrap_or_default().to_string()
     };
     assert!(!call(early).contains("DAT_") && call(inline).contains("DAT_"), "{}\n{}", call(early), call(inline));
+}
+
+/// What a callee goes into is one object, though the caller uses a part of it by itself.
+#[test]
+fn a_local_goes_as_far_as_a_callee_goes_into_it() {
+    let mut c = Code::default();
+    let deep = c.function();
+    // mov dword [ecx], 0; mov dword [ecx+4], 0; mov dword [ecx+8], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc7, 0x41, 4, 0, 0, 0, 0, 0xc7, 0x41, 8, 0, 0, 0, 0, 0xc3]);
+    let through = c.function();
+    // jmp deep
+    c.put(&[0xe9]);
+    let next = AT + c.bytes.len() as u32 + 4;
+    c.put(&deep.wrapping_sub(next).to_le_bytes());
+    let f = c.function();
+    // sub esp, 12; mov dword [esp+4], 5; lea ecx, [esp]; call through; mov eax, [esp+4]; add esp, 12; ret
+    c.put(&[0x83, 0xec, 12, 0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0x8d, 0x0c, 0x24]).call(through).put(&[0x8b, 0x44, 0x24, 4, 0x83, 0xc4, 12, 0xc3]);
+    let s = c.source(f);
+    let store = s.lines().find(|l| l.contains("= 5;")).unwrap_or_default();
+    assert!(store.contains("o0") && !s.contains("o1"), "{s}");
+}
+
+/// The library file a program comes with says what a function from it gives, and how far it goes.
+#[test]
+fn a_library_file_says_what_its_functions_do() {
+    let mut c = Code::default();
+    c.import("@Length@4");
+    let f = c.function();
+    // sub esp, 12; mov dword [esp+4], 5; lea ecx, [esp]; call [DATA]; mov eax, [esp+4]; mov [DATA+8], eax; fstp dword [DATA+4]; add esp, 12; ret
+    c.put(&[0x83, 0xec, 12, 0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0x8d, 0x0c, 0x24, 0xff, 0x15]).put(&DATA.to_le_bytes());
+    c.put(&[0x8b, 0x44, 0x24, 4, 0xa3]).put(&(DATA + 8).to_le_bytes()).put(&[0xd9, 0x1d]).put(&(DATA + 4).to_le_bytes()).put(&[0x83, 0xc4, 12, 0xc3]);
+    let alone = c.source(f);
+    let export = Export { reach: BTreeMap::from([(ECX, 12)]), fraction: Some(Gives::Float) };
+    c.modules.push(Module { name: "engine.dll".into(), exports: BTreeMap::from([("@Length@4".into(), export)]) });
+    let s = c.source(f);
+    let store = |s: &str| s.lines().find(|l| l.contains("= 5;")).unwrap_or_default().to_string();
+    assert!(s.contains("float __fastcall Length") && !alone.contains("float __fastcall Length"), "{alone}\n{s}");
+    assert!(store(&s).contains("o0") && !store(&alone).contains("o0"), "{alone}\n{s}");
+}
+
+/// The compiler looks an import's address up once for several calls.
+#[test]
+fn a_call_through_a_register_with_an_imports_address_is_of_the_import() {
+    let mut c = Code::default();
+    c.import("_Sound@4");
+    let f = c.function();
+    // push esi; mov esi, [DATA]; push 1; call esi; push 2; call esi; pop esi; ret
+    c.put(&[0x56, 0x8b, 0x35]).put(&DATA.to_le_bytes()).put(&[0x6a, 1, 0xff, 0xd6, 0x6a, 2, 0xff, 0xd6, 0x5e, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("Sound(1)") && s.contains("Sound(2)"), "{s}");
+}
+
+/// What the compiler knows a callee leaves alone it keeps there.
+#[test]
+fn a_register_a_callee_leaves_alone_has_its_value_after_the_call() {
+    let mut c = Code::default();
+    let callee = c.function();
+    // inc dword [DATA]; ret
+    c.put(&[0xff, 0x05]).put(&DATA.to_le_bytes()).put(&[0xc3]);
+    let f = c.function();
+    // call; mov dword [ecx+4], 1; ret
+    c.call(callee).put(&[0xc7, 0x41, 4, 1, 0, 0, 0, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("this->field_4 = 1;"), "{s}");
+}
+
+/// A fraction that's there on one way out only isn't what a function gives.
+#[test]
+fn a_fraction_on_one_way_out_is_not_a_result() {
+    let mut c = Code::default();
+    let f = c.function();
+    // mov eax, [esp+4]; test eax, eax; je out; fld dword [esp+8]; fstp dword [eax]; out: ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x85, 0xc0, 0x74, 6, 0xd9, 0x44, 0x24, 8, 0xd9, 0x18, 0xc3]);
+    let s = c.source(f);
+    assert!(!head(&s, f).starts_with("float "), "{s}");
+}
+
+/// A helper takes its numbers where no argument is, so it has to be known; the compiler's own
+/// library has its code.
+#[test]
+fn a_helper_is_found_in_the_compilers_library() -> std::io::Result<()> {
+    let code: Vec<u8> = (1..=40).collect();
+    let mut object = vec![0x4c, 0x01, 1, 0, 0, 0, 0, 0];
+    let (raw, links) = (60u32, 100u32);
+    object.extend((links + 10).to_le_bytes());
+    object.extend([1, 0, 0, 0, 0, 0, 0, 0]);
+    // The section: its name, two sizes in memory, the size, where it is, where its links are, how many.
+    object.extend([0; 16]);
+    [40, raw, links, 0, 1, 0].iter().for_each(|n: &u32| object.extend(n.to_le_bytes()));
+    object.extend(&code);
+    object.extend([8, 0, 0, 0, 0, 0, 0, 0, 6, 0]);
+    object.extend(b"__CIpow\0");
+    object.extend([0, 0, 0, 0, 1, 0, 0x20, 0, 2, 0]);
+    let mut library = b"!<arch>\n".to_vec();
+    library.extend([b' '; 60]);
+    library.extend(1u32.to_be_bytes());
+    library.extend(84u32.to_be_bytes());
+    library.extend(b"__CIpow\0");
+    library.extend([b' '; 60]);
+    library.extend(&object);
+    let folder = std::env::temp_dir().join(format!("craft-helper-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(folder.join("libc.lib"), &library)?;
+    let found = craft_anything_decompile::facts::helper_code(std::slice::from_ref(&folder));
+    std::fs::remove_dir_all(&folder)?;
+    let [(name, found)] = &found[..] else { panic!("{found:?}") };
+    let filled: Vec<usize> = found.iter().enumerate().filter(|b| b.1.is_none()).map(|b| b.0).collect();
+    assert!(*name == "__CIpow" && filled == [8, 9, 10, 11], "{found:?}");
+    Ok(())
+}
+
+/// Bringing a structure's words together doesn't take what was read before something was stored
+/// there past that.
+#[test]
+fn a_load_stays_before_the_store_that_changes_it() {
+    let mut c = Code::default();
+    let f = c.function();
+    // mov eax, [ecx+8]; mov edx, [esp+4]; mov [ecx+8], edx; mov [ecx+12], eax; lea eax, [ecx+64]; add ecx, 32;
+    c.put(&[0x8b, 0x41, 8, 0x8b, 0x54, 0x24, 4, 0x89, 0x51, 8, 0x89, 0x41, 12, 0x8d, 0x41, 64, 0x83, 0xc1, 32]);
+    // mov edx, [eax]; mov [ecx], edx; mov edx, [eax+4]; mov [ecx+4], edx; mov eax, [eax+8]; mov [ecx+8], eax; ret 4
+    c.put(&[0x8b, 0x10, 0x89, 0x11, 0x8b, 0x50, 4, 0x89, 0x51, 4, 0x8b, 0x40, 8, 0x89, 0x41, 8, 0xc2, 4, 0]);
+    let s = c.source(f);
+    let changes = s.find("field_8 = ").unwrap_or(usize::MAX);
+    let reads = s.find("= this->field_8;").unwrap_or(usize::MAX);
+    assert!(s.contains("S12") && reads < changes, "{s}");
+}
+
+/// A register's old value is kept to be had back; one that's only pushed is an argument, and came
+/// from the caller.
+#[test]
+fn a_pushed_register_nobody_puts_back_is_an_argument() {
+    let mut c = Code::default();
+    c.import("_Send@4");
+    let f = c.function();
+    // push ebp; mov ebp, [DATA]; push ebx; call ebp; push ebx; call ebp; pop ebp; ret
+    c.put(&[0x55, 0x8b, 0x2d]).put(&DATA.to_le_bytes()).put(&[0x53, 0xff, 0xd5, 0x53, 0xff, 0xd5, 0x5d, 0xc3]);
+    let s = c.source(f);
+    assert!(s.matches("Send(a1)").count() == 2, "{s}");
+}
+
+/// A word pushed for a later call isn't the one's in between, though that's all there is to see at it.
+#[test]
+fn a_word_pushed_for_a_later_call_is_left_for_it() {
+    let mut c = Code::default();
+    let outer = c.function();
+    // mov eax, [esp+4]; add eax, [esp+8]; ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x03, 0x44, 0x24, 8, 0xc3]);
+    let f = c.function();
+    // sub esp, 8; push esi; mov esi, ecx; mov eax, [esp+16]; push eax; mov ecx, [esi]; mov edx, [ecx]; call [edx+4]; push eax; call outer; add esp, 8; pop esi; add esp, 8; ret 4
+    c.put(&[0x83, 0xec, 8, 0x56, 0x8b, 0xf1, 0x8b, 0x44, 0x24, 16, 0x50, 0x8b, 0x0e, 0x8b, 0x11, 0xff, 0x52, 4, 0x50]).call(outer);
+    c.put(&[0x83, 0xc4, 8, 0x5e, 0x83, 0xc4, 8, 0xc2, 4, 0]);
+    let s = c.source(f);
+    assert!(s.contains("->call()"), "{s}");
+}
+
+/// Numbers of a local moved through registers for whole numbers are a structure being copied, also
+/// where the compiler put other work in between.
+#[test]
+fn a_local_copied_word_by_word_is_a_structure() {
+    let mut c = Code::default();
+    let f = c.function();
+    // sub esp, 12; mov eax, [esp+20]; mov ecx, [eax]; mov edx, [eax+4]; mov eax, [eax+8]; mov [esp+4], edx; fld dword [esp+4];
+    c.put(&[0x83, 0xec, 12, 0x8b, 0x44, 0x24, 20, 0x8b, 0x08, 0x8b, 0x50, 4, 0x8b, 0x40, 8, 0x89, 0x54, 0x24, 4, 0xd9, 0x44, 0x24, 4]);
+    // mov [esp], ecx; mov [esp+8], eax; fmul dword [esp]; mov eax, [esp+16]; mov ecx, eax; fstp dword [esp+4];
+    c.put(&[0x89, 0x0c, 0x24, 0x89, 0x44, 0x24, 8, 0xd8, 0x0c, 0x24, 0x8b, 0x44, 0x24, 16, 0x8b, 0xc8, 0xd9, 0x5c, 0x24, 4]);
+    // mov edx, [esp]; mov [ecx], edx; mov edx, [esp+4]; mov [ecx+4], edx; mov edx, [esp+8]; mov [ecx+8], edx; add esp, 12; ret
+    c.put(&[0x8b, 0x14, 0x24, 0x89, 0x11, 0x8b, 0x54, 0x24, 4, 0x89, 0x51, 4, 0x8b, 0x54, 0x24, 8, 0x89, 0x51, 8, 0x83, 0xc4, 12, 0xc3]);
+    let s = c.source(f);
+    assert!(s.matches("*(S12 *)").count() == 4 && !s.contains("o1"), "{s}");
+}
+
+/// A number without a sign is made a fraction in two steps, which is one conversion.
+#[test]
+fn two_to_the_32_added_below_nothing_is_a_conversion_from_unsigned() {
+    let mut c = Code { data: 0x4f80_0000u32.to_le_bytes().to_vec(), ..Code::default() };
+    let f = c.function();
+    // fild dword [esp+4]; mov eax, [esp+4]; test eax, eax; jge out; fadd dword [DATA]; out: ret
+    c.put(&[0xdb, 0x44, 0x24, 4, 0x8b, 0x44, 0x24, 4, 0x85, 0xc0, 0x7d, 6, 0xd8, 0x05]).put(&DATA.to_le_bytes()).put(&[0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("(unsigned int)") && !s.contains("if ("), "{s}");
+}
+
+/// Words pushed for several later calls are each left for theirs.
+#[test]
+fn calls_in_between_leave_what_each_later_one_takes() {
+    let mut c = Code::default();
+    let up = c.function();
+    // mov eax, [esp+4]; mov ecx, [ecx+4]; mov [eax], ecx; ret 4
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x8b, 0x49, 4, 0x89, 0x08, 0xc2, 4, 0]);
+    let scaled = c.function();
+    // mov eax, [esp+4]; add eax, [esp+8]; ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x03, 0x44, 0x24, 8, 0xc3]);
+    let f = c.function();
+    // push ecx; push esi; mov esi, ecx; push 5; lea eax, [esp+8]; push eax; mov edx, [esi]; mov ecx, esi; call [edx+8];
+    c.put(&[0x51, 0x56, 0x8b, 0xf1, 0x6a, 5, 0x8d, 0x44, 0x24, 8, 0x50, 0x8b, 0x16, 0x8b, 0xce, 0xff, 0x52, 8]);
+    // mov ecx, eax; call up; push eax; call scaled; add esp, 8; pop esi; pop ecx; ret
+    c.put(&[0x8b, 0xc8]).call(up).put(&[0x50]).call(scaled).put(&[0x83, 0xc4, 8, 0x5e, 0x59, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("->call()") && s.contains(", 5)"), "{s}");
 }

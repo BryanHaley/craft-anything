@@ -50,6 +50,7 @@ pub mod pool;
 pub mod print;
 pub mod program;
 pub mod raise;
+pub mod reach;
 pub mod reals;
 pub mod report;
 pub mod rest;
@@ -348,6 +349,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
         })
         .collect();
     let copied = !raise::copied_stores(&linked.code).is_empty();
+    let linked_calls: Vec<u32> = linked.code.iter().filter(|i| i.is_call_near() || i.is_jmp_near()).map(iced_x86::Instruction::near_branch32).collect();
     while objects && skip.len() < guard.states.len() {
         let mut x = linked.clone();
         let mut kept = BTreeSet::new();
@@ -360,8 +362,17 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
         let mut out = written(s, &x, choices, Some(&guard));
         news(&mut out, &guard, &entered, &mut left);
         out.things.retain(|k, _| !skip.contains(k));
+        // One that's called for every object there is here wasn't where this function could see it.
+        let calls = |by: u32| linked_calls.iter().filter(|c| **c == by).count();
+        let called: BTreeSet<u32> = out
+            .things
+            .values()
+            .map(|t| t.by)
+            .filter(|by| calls(*by) >= guard.states.iter().filter(|s| matches!(s.1, Some(Act::Destroy(_, b)) if b == *by)).count())
+            .collect();
         for (k, t) in &mut out.things {
-            t.code = if kept.contains(k) { &destructors.kept } else { &destructors.source }.get(&t.by).cloned();
+            let written = if kept.contains(k) { &destructors.kept } else { &destructors.source };
+            t.code = written.get(&t.by).filter(|_| !s.program.visual || !called.contains(&t.by)).cloned();
             // The way it was written shows here, where the compiler put it into something else.
             if let Some(d) = t.code.as_mut().filter(|_| copied) {
                 raise::assign_inside(&mut Arc::make_mut(d).body, |_| true);
