@@ -84,8 +84,9 @@ fn where_a_last_jump_goes_starts_a_function() {
 /// ARM code may go back before it saves anything, and numbers of any size may stand before the next function.
 #[test]
 fn an_early_return_does_not_end_a_function_and_numbers_do_not_start_one() {
-    // cmp r0, r1; bxeq lr; push {r3, lr}; pop {r3, lr}; bx lr; a number of eight bytes; push {r4, lr}; pop {r4, lr}; bx lr
-    let code = [0xe150_0001u32, 0x012f_ff1e, 0xe92d_4008, 0xe8bd_4008, 0xe12f_ff1e, 0x0028_0000, 0, 0xe92d_4010, 0xe8bd_4010, 0xe12f_ff1e];
+    // cmp r0, r1; moveq r0, #1; bxeq lr; mov r1, #0; push {r3, lr}; pop {r3, lr}; bx lr; a number of eight bytes; push {r4, lr}; pop {r4, lr}; bx lr
+    let code =
+        [0xe150_0001u32, 0x03a0_0001, 0x012f_ff1e, 0xe3a0_1000, 0xe92d_4008, 0xe8bd_4008, 0xe12f_ff1e, 0x0028_0000, 0, 0xe92d_4010, 0xe8bd_4010, 0xe12f_ff1e];
     let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
-    assert_eq!(found("arm", false, &code), [(0, 20), (28, 12)]);
+    assert_eq!(found("arm", false, &code), [(0, 28), (36, 12)]);
 }

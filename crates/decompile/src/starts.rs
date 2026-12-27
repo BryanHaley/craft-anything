@@ -169,6 +169,11 @@ impl<'a> Finder<'a> {
         self.lifter.processor.name == "arm" && self.program.image.u32(a).is_some_and(|w| w & 0xffff_4000 == 0xe92d_4000)
     }
 
+    /// Whether ARM code has a branch there, and not something that's only done on a condition.
+    fn branches(&self, a: u32) -> bool {
+        self.program.image.u32(a).is_some_and(|w| w >> 24 & 15 == 10)
+    }
+
     /// Functions that others go on in.
     fn jumped_to(&mut self) -> bool {
         let away: BTreeSet<u32> = self.bodies.values().flat_map(|b| b.away.iter().copied()).collect();
@@ -602,9 +607,9 @@ impl<'a> Finder<'a> {
             let next = code.instructions.get(&at).map_or(0, |n| at + n);
             match o.code {
                 OpCode::Call if v.space == Space::Ram && to != next => body.calls.push(to),
-                // One that isn't done is passed over: that goes nowhere.
+                // Instructions that aren't done are passed over: that goes nowhere, only a branch does.
                 OpCode::Branch | OpCode::BranchConditional
-                    if v.space == Space::Ram && (!own(to) || to != a && u64::from(to) != o.addr + 4 && self.keeps_its_way(to)) =>
+                    if v.space == Space::Ram && (!own(to) || to != a && self.branches(o.addr as u32) && self.keeps_its_way(to)) =>
                 {
                     body.away.push(to);
                     body.maybe.extend((o.code == OpCode::BranchConditional || skips.contains(&o.addr)).then_some(to));
