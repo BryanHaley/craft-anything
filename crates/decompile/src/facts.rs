@@ -185,6 +185,14 @@ pub fn later_proto(name: &str) -> Option<Proto> {
     })
 }
 
+/// `__chkstk` finds room on the stack for as many bytes as eax has, and changes no other register:
+/// how many, where the code before the call says.
+pub fn room(code: &[iced_x86::Instruction]) -> Option<u32> {
+    use iced_x86::{FlowControl, Mnemonic, OpKind, Register};
+    let sets = code.iter().rev().take(8).take_while(|i| i.flow_control() == FlowControl::Next).find(|i| i.op0_register() == Register::EAX)?;
+    (sets.mnemonic() == Mnemonic::Mov && sets.op1_kind() == OpKind::Immediate32).then(|| sets.immediate32())
+}
+
 pub fn helper(name: &str) -> Option<Helper> {
     HELPERS.iter().find(|h| h.0 == name).map(|h| h.1)
 }

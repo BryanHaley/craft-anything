@@ -825,7 +825,7 @@ fn stays(rest: &[Stmt], v: Var, e: &Expr, total: Option<&usize>) -> bool {
         each_stmt(one, &mut |s| match s {
             Stmt::Set(x, _) if *x == v => sets += 1,
             Stmt::Set(x, _) => quiet &= !uses(e, *x),
-            Stmt::Store(..) | Stmt::CopyAll(..) | Stmt::CopySteps(..) | Stmt::Scope(..) | Stmt::Give(_) => quiet = false,
+            Stmt::Store(..) | Stmt::CopyAll(..) | Stmt::CopySteps(..) | Stmt::Scope(..) | Stmt::Give(_) | Stmt::Pass(..) => quiet = false,
             _ => {}
         });
         // What a plain statement changes comes after it used the value.

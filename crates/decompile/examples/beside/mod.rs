@@ -1,0 +1,555 @@
+//! A program's functions beside what was made of them, once linked at places of their own in the
+//! same program: both run in an emulator from the same registers and memory. A call isn't run but
+//! noted, and gives back a number that depends only on how many there were. What each called, what
+//! it passed, what it left in memory and what it gave back is compared.
+
+use craft_anything_decompile::shape::{Gives, Proto, chosen_in, float_taken};
+use craft_anything_decompile::split::Split;
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+use std::sync::Arc;
+use unicorn_engine::{Arch, HookType, Mode, Prot, RegisterX86 as X, Unicorn};
+
+/// Where a function made is, and all of its object.
+#[derive(Debug, Clone)]
+pub struct Made {
+    pub entry: u32,
+    pub at: u32,
+    pub object: Range<u32>,
+}
+
+const PAGE: u32 = 0x1000;
+const SCRATCH: u32 = 0x2000_0000;
+const SIZE: u32 = 0x1_0000;
+const STACK: Range<u32> = 0x3000_0000..0x3010_0000;
+const TOP: u32 = 0x300f_0000;
+const END: u32 = 0x0ee0_0000;
+/// `fld dword ptr [HOLD]; jmp [HOLD + 4]`: a call that gives a fraction back.
+const STUB: u32 = END + 0x100;
+const HOLD: u32 = END + 0x800;
+/// What a call leaves in ecx.
+const LEFT: u32 = 0x5151_5151;
+const STEPS: usize = 30_000;
+pub const TRIALS: u32 = 12;
+
+/// How a call is made: words on the stack, bytes the callee takes off, ecx and edx used, the
+/// registers of its own choosing, whether it gives a fraction, and whether it comes back.
+#[derive(Debug, Clone, Default)]
+struct How {
+    words: u32,
+    pops: u32,
+    registers: Vec<Register>,
+    float: bool,
+    ends: bool,
+    /// Nobody says what's in ecx.
+    loose: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Called {
+    to: u32,
+    how: How,
+    given: Vec<u32>,
+    ecx: u32,
+}
+
+struct State {
+    own: Vec<Range<u32>>,
+    /// The function, and where it is here.
+    itself: (u32, u32),
+    split: Arc<Known>,
+    /// The original's calls, where this is the other run.
+    before: Option<Vec<Called>>,
+    calls: Vec<Called>,
+    code: HashMap<u32, Instruction>,
+    fill: Fill,
+    lazy: BTreeSet<u32>,
+    over: bool,
+    wrong: Option<String>,
+    steps: usize,
+}
+
+/// What a run needs to know of the program.
+pub struct Known {
+    protos: BTreeMap<u32, Proto>,
+    /// Words and callee's pops, and whether a fraction is taken, for calls through pointers.
+    indirect: BTreeMap<u32, (u32, bool, bool)>,
+    imports: BTreeSet<u32>,
+    /// Library code small enough to just run.
+    runs: BTreeSet<u32>,
+    functions: BTreeSet<u32>,
+    sections: Vec<(u32, u32, Vec<u8>, bool)>,
+    made: (u32, Vec<u8>),
+}
+
+/// Library functions that do sums or copy memory: whether one is called or put in place is for the compiler.
+const PLAIN: &[&str] = &[
+    "ftol",
+    "all",
+    "aull",
+    "chkstk",
+    "alloca",
+    "EH_prolog",
+    "security_check",
+    "memcpy",
+    "memset",
+    "memmove",
+    "memcmp",
+    "strlen",
+    "strcpy",
+    "strcmp",
+    "strcat",
+    "CI",
+    "fabs",
+    "floor",
+    "ceil",
+    "sqrt",
+];
+
+impl Known {
+    pub fn new(s: &Split, made: (u32, Vec<u8>)) -> Self {
+        let p = &s.program;
+        let mut indirect = BTreeMap::new();
+        for f in p.functions.values() {
+            let Some(shape) = s.shapes.shapes.get(&f.entry) else { continue };
+            let code = p.instructions(f);
+            for (k, i) in code.iter().enumerate() {
+                if let Some((n, callee)) = shape.indirect.get(&i.ip32()) {
+                    indirect.insert(i.ip32(), (*n, *callee, float_taken(&code[k + 1..])));
+                }
+            }
+        }
+        let bare = |n: &str| n.trim_start_matches(['_', '@']).split('@').next().unwrap_or_default().to_string();
+        let runs = p.names.iter().filter(|(_, n)| PLAIN.iter().any(|w| bare(n).starts_with(w))).map(|(a, _)| *a).collect();
+        let image = &p.image;
+        let sections = image
+            .sections
+            .iter()
+            .map(|x| (x.va, x.size.max(x.raw), image.data.get(x.offset as usize..(x.offset + x.raw) as usize).unwrap_or_default().to_vec(), x.writable))
+            .collect();
+        Self {
+            protos: s.shapes.protos.clone(),
+            indirect,
+            imports: image.imports.keys().copied().collect(),
+            runs,
+            functions: p.functions.keys().copied().collect(),
+            sections,
+            made,
+        }
+    }
+}
+
+/// Numbers that look random and are the same every time.
+#[derive(Clone, Copy)]
+struct Fill {
+    trial: u32,
+}
+
+fn mix(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ x >> 16
+}
+
+impl Fill {
+    /// What's at an address nothing else says anything of: addresses, small numbers and fractions.
+    fn word(self, at: u32) -> u32 {
+        let r = mix(at ^ self.trial.wrapping_mul(0x9e37_79b9));
+        let floats = if self.trial % 3 == 1 { 3 } else { 1 };
+        match r % 8 {
+            k if k < floats => (((r >> 8) % 4001) as f32 / 20.0 - 100.0).to_bits(),
+            k if k < floats + 1 => (r >> 8) % 3,
+            k if k < floats + 2 => (r >> 8) % 300,
+            _ => SCRATCH + SIZE / 4 + (r >> 8) % (SIZE / 2) / 16 * 16,
+        }
+    }
+
+    fn page(self, at: u32) -> Vec<u8> {
+        (0..PAGE / 4).flat_map(|k| self.word(at + 4 * k).to_le_bytes()).collect()
+    }
+}
+
+type Emulator<'a> = Unicorn<'a, State>;
+
+fn word(uc: &Emulator<'_>, at: u32) -> u32 {
+    let mut b = [0; 4];
+    if uc.mem_read(u64::from(at), &mut b).is_err() {
+        return uc.get_data().fill.word(at & !3);
+    }
+    u32::from_le_bytes(b)
+}
+
+fn register(uc: &Emulator<'_>, r: Register) -> u32 {
+    let x = match r.full_register32() {
+        Register::EAX => X::EAX,
+        Register::ECX => X::ECX,
+        Register::EDX => X::EDX,
+        Register::EBX => X::EBX,
+        Register::ESP => X::ESP,
+        Register::EBP => X::EBP,
+        Register::ESI => X::ESI,
+        Register::EDI => X::EDI,
+        _ => return 0,
+    };
+    uc.reg_read(x).unwrap_or(0) as u32
+}
+
+fn held(uc: &Emulator<'_>, i: &Instruction) -> u32 {
+    match i.op0_kind() {
+        OpKind::Register => register(uc, i.op0_register()),
+        OpKind::Memory => {
+            let base = register(uc, i.memory_base());
+            let index = register(uc, i.memory_index()).wrapping_mul(i.memory_index_scale());
+            word(uc, base.wrapping_add(index).wrapping_add(i.memory_displacement32()))
+        }
+        _ => i.near_branch32(),
+    }
+}
+
+/// Each instruction: one that leaves the function's own code for another's is a call.
+fn step(uc: &mut Emulator<'_>, at: u32) {
+    let d = uc.get_data_mut();
+    d.steps += 1;
+    if d.over || !d.own.iter().any(|r| r.contains(&at)) {
+        return;
+    }
+    let i = if let Some(i) = d.code.get(&at) {
+        *i
+    } else {
+        let mut b = [0u8; 16];
+        let _ = uc.mem_read(u64::from(at), &mut b);
+        let i = Decoder::with_ip(32, &b, u64::from(at), DecoderOptions::NONE).decode();
+        uc.get_data_mut().code.insert(at, i);
+        i
+    };
+    let call = matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
+    let jump = matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::ConditionalBranch);
+    if !call && !jump {
+        return;
+    }
+    let to = held(uc, &i);
+    let d = uc.get_data();
+    if d.own.iter().any(|r| r.contains(&to)) && !(call && d.itself.1 == to) || d.split.runs.contains(&to) {
+        return;
+    }
+    if i.flow_control() == FlowControl::ConditionalBranch {
+        // Taken out of the function, it's as good as a call; where it isn't, nothing happens here.
+        return;
+    }
+    let to = if to == d.itself.1 { d.itself.0 } else { to };
+    let known = d.split.clone();
+    let k = d.calls.len();
+    let trial = d.fill.trial;
+    let esp = register(uc, Register::ESP);
+    // After a jump, the way back is on the stack already.
+    let (back, args) = if call { (i.next_ip32(), esp) } else { (word(uc, esp), esp + 4) };
+    let d = uc.get_data();
+    let mut how = match known.protos.get(&to).filter(|_| known.imports.contains(&to) || known.functions.contains(&to)) {
+        Some(p) => {
+            let mut registers: Vec<Register> = if p.chosen != 0 { chosen_in(p.chosen).collect() } else { Vec::new() };
+            registers.extend(
+                [(p.ecx, Register::ECX), (p.edx, Register::EDX)].into_iter().filter(|r| r.0 && !registers.contains(&r.1)).map(|r| r.1).collect::<Vec<_>>(),
+            );
+            How { words: p.stack, pops: p.pops, registers, float: p.gives == Gives::Float, ends: !p.returns, loose: false }
+        }
+        None => match known.indirect.get(&at) {
+            Some((n, callee, float)) => How { words: *n, pops: if *callee { 4 * n } else { 0 }, float: *float, loose: true, ..How::default() },
+            None => How { loose: true, ..How::default() },
+        },
+    };
+    if let Some(before) = &d.before {
+        match before.get(k) {
+            Some(b) if b.to == to => how = b.how.clone(),
+            b => {
+                let m = b.map_or_else(|| format!("calls {to:x} after all of the original's {k}"), |b| format!("call {k} is {to:x} for {:x}", b.to));
+                let d = uc.get_data_mut();
+                (d.over, d.wrong) = (true, Some(m));
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
+    }
+    let mut given: Vec<u32> = (0..how.words).map(|n| word(uc, args + 4 * n)).collect();
+    given.extend(how.registers.iter().map(|r| register(uc, *r)));
+    let (pops, float, ends) = (how.pops, how.float, how.ends);
+    let ecx = register(uc, Register::ECX);
+    let d = uc.get_data_mut();
+    d.calls.push(Called { to, how, given, ecx });
+    if ends || d.calls.len() > 400 {
+        d.over = true;
+        let _ = uc.emu_stop();
+        return;
+    }
+    let gives = match (k as u32 + trial) % 4 {
+        0 => 0,
+        1 => 1,
+        2 => SCRATCH + SIZE / 2 + 64 * (k as u32 % 16),
+        _ => 7,
+    };
+    let _ = uc.reg_write(X::EAX, u64::from(gives));
+    let _ = uc.reg_write(X::ECX, u64::from(LEFT));
+    let _ = uc.reg_write(X::EDX, u64::from(gives >> 31));
+    let _ = uc.reg_write(X::ESP, u64::from(args + pops));
+    if float {
+        let f = [0.5f32, 2.0, -3.0, 40.0][(k + trial as usize) % 4];
+        let _ = uc.mem_write(u64::from(HOLD), &f.to_bits().to_le_bytes());
+        let _ = uc.mem_write(u64::from(HOLD + 4), &back.to_le_bytes());
+        let _ = uc.reg_write(X::EIP, u64::from(STUB));
+    } else {
+        let _ = uc.reg_write(X::EIP, u64::from(back));
+    }
+}
+
+struct Outcome {
+    finished: bool,
+    stopped: String,
+    calls: Vec<Called>,
+    wrong: Option<String>,
+    eax: u32,
+    edx: u32,
+    st0: f64,
+    esp: u32,
+    kept: [u32; 4],
+    pages: BTreeMap<u32, Vec<u8>>,
+}
+
+fn run(known: &Arc<Known>, (entry, start): (u32, u32), own: Vec<Range<u32>>, fill: Fill, before: Option<Vec<Called>>) -> Option<Outcome> {
+    let state = State {
+        own,
+        itself: (entry, start),
+        split: known.clone(),
+        before,
+        calls: Vec::new(),
+        code: HashMap::new(),
+        fill,
+        lazy: BTreeSet::new(),
+        over: false,
+        wrong: None,
+        steps: 0,
+    };
+    let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, state).ok()?;
+    let t = fill.trial;
+    let up = |n: u32| n.next_multiple_of(PAGE);
+    let mut watched = Vec::new();
+    for (va, size, bytes, writable) in &known.sections {
+        uc.mem_map(u64::from(*va), u64::from(up(*size)), Prot::ALL).ok()?;
+        uc.mem_write(u64::from(*va), bytes).ok()?;
+        if *writable {
+            // What starts as nothing holds something by the time most functions run.
+            let from = if t.is_multiple_of(3) { *va + up(bytes.len() as u32) } else { *va };
+            for p in (from..*va + up(*size)).step_by(PAGE as usize).filter(|_| t > 0) {
+                uc.mem_write(u64::from(p), &fill.page(p)).ok()?;
+            }
+            watched.extend((*va..*va + up(*size)).step_by(PAGE as usize));
+        }
+    }
+    for slot in &known.imports {
+        uc.mem_write(u64::from(*slot), &slot.to_le_bytes()).ok()?;
+    }
+    uc.mem_map(u64::from(known.made.0), u64::from(up(known.made.1.len() as u32)), Prot::ALL).ok()?;
+    uc.mem_write(u64::from(known.made.0), &known.made.1).ok()?;
+    uc.mem_map(u64::from(SCRATCH), u64::from(SIZE), Prot::ALL).ok()?;
+    for p in (SCRATCH..SCRATCH + SIZE).step_by(PAGE as usize) {
+        uc.mem_write(u64::from(p), &fill.page(p)).ok()?;
+        watched.push(p);
+    }
+    uc.mem_map(u64::from(STACK.start), u64::from(STACK.end - STACK.start), Prot::ALL).ok()?;
+    // A local nobody set reads the same wherever it is.
+    let unset = [0, SCRATCH + SIZE / 2, 1, 0x4000_0000][t as usize % 4];
+    uc.mem_write(u64::from(STACK.start), &unset.to_le_bytes().repeat((TOP - STACK.start) as usize / 4)).ok()?;
+    uc.mem_map(u64::from(END), u64::from(PAGE), Prot::ALL).ok()?;
+    let mut stub = vec![0xd9, 0x05];
+    stub.extend(HOLD.to_le_bytes());
+    stub.extend([0xff, 0x25]);
+    stub.extend((HOLD + 4).to_le_bytes());
+    uc.mem_write(u64::from(STUB), &stub).ok()?;
+    let argument = |k: u32| {
+        let r = mix(k ^ (t + 1).wrapping_mul(0x51ab_3377));
+        match (r % 8, t % 3) {
+            (0..=4, 0) | (0..=2, _) => SCRATCH + SIZE / 4 + SIZE / 64 * k,
+            (5, _) => ((r >> 8) % 100) as f32 as u32,
+            (_, 1) => (((r >> 8) % 401) as f32 / 4.0 - 50.0).to_bits(),
+            _ => (r >> 8) % (4 << t.min(8)),
+        }
+    };
+    uc.mem_write(u64::from(TOP), &END.to_le_bytes()).ok()?;
+    for k in 0..24 {
+        uc.mem_write(u64::from(TOP + 4 * (k + 1)), &argument(k).to_le_bytes()).ok()?;
+    }
+    let mine = SCRATCH + SIZE / 4;
+    for (k, r) in [X::ECX, X::EDX, X::EAX, X::EBX, X::ESI, X::EDI, X::EBP].into_iter().enumerate() {
+        uc.reg_write(r, u64::from(if k == 0 { mine } else { argument(32 + k as u32) })).ok()?;
+    }
+    uc.reg_write(X::ESP, u64::from(TOP)).ok()?;
+    let saved = |uc: &Emulator<'_>| [Register::EBX, Register::ESI, Register::EDI, Register::EBP].map(|r| register(uc, r));
+    let kept = saved(&uc);
+    uc.add_code_hook(1, 0, |uc, at, _| step(uc, at as u32)).ok()?;
+    uc.add_mem_hook(HookType::MEM_READ_UNMAPPED | HookType::MEM_WRITE_UNMAPPED, 1, 0, |uc, _, at, size, _| {
+        let fill = uc.get_data().fill;
+        for p in [at as u32 & !(PAGE - 1), (at as u32).wrapping_add(size as u32 - 1) & !(PAGE - 1)] {
+            if uc.get_data().lazy.len() < 64 && uc.mem_map(u64::from(p), u64::from(PAGE), Prot::ALL).is_ok() {
+                let _ = uc.mem_write(u64::from(p), &fill.page(p));
+                uc.get_data_mut().lazy.insert(p);
+            }
+        }
+        uc.get_data().lazy.len() < 64
+    })
+    .ok()?;
+    let ran = uc.emu_start(u64::from(start), u64::from(END), 0, STEPS);
+    let at = uc.reg_read(X::EIP).unwrap_or(0) as u32;
+    let d = uc.get_data_mut();
+    let (over, steps, calls, wrong) = (d.over, d.steps, std::mem::take(&mut d.calls), d.wrong.take());
+    watched.extend(d.lazy.iter().copied().filter(|p| *p != 0));
+    let pages = watched.into_iter().filter_map(|p| Some((p, uc.mem_read_as_vec(u64::from(p), PAGE as usize).ok()?))).collect();
+    let mut st = [0u8; 10];
+    let _ = uc.reg_read_long(X::ST0).map(|b| st.copy_from_slice(&b[..10.min(b.len())]));
+    let now = saved(&uc);
+    Some(Outcome {
+        finished: ran.is_ok() && (over && wrong.is_none() || at == END),
+        stopped: format!("{ran:?} at {at:x} after {steps} steps"),
+        wrong,
+        calls,
+        eax: register(&uc, Register::EAX),
+        edx: register(&uc, Register::EDX),
+        st0: extended(&st),
+        esp: register(&uc, Register::ESP),
+        kept: if over { [0; 4] } else { std::array::from_fn(|k| now[k] ^ kept[k]) },
+        pages,
+    })
+}
+
+fn extended(b: &[u8; 10]) -> f64 {
+    let m = u64::from_le_bytes(b[..8].try_into().unwrap_or_default());
+    let e = i32::from(u16::from_le_bytes([b[8], b[9]]) & 0x7fff);
+    let v = m as f64 * 2f64.powi(e - 16383 - 63);
+    if b[9] & 0x80 != 0 { -v } else { v }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Verdict {
+    Unknown,
+    Same,
+    /// Only something nobody can be sure counts wasn't the same.
+    Doubt,
+    Different,
+}
+
+/// Whether two numbers are the same thing in the two.
+fn like(known: &Known, places: &mut BTreeMap<u32, u32>, a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    if STACK.contains(&a) && STACK.contains(&b) {
+        return *places.entry(a).or_insert(b) == b;
+    }
+    // A constant of the made object's own.
+    let (from, bytes) = &known.made;
+    let Some(new) = b.checked_sub(*from).and_then(|o| bytes.get(o as usize..)) else { return false };
+    let old = known.sections.iter().find_map(|s| a.checked_sub(s.0).and_then(|o| s.2.get(o as usize..)).filter(|b| !b.is_empty()));
+    let n = new.iter().position(|c| *c == 0).map_or(8, |n| n + 1).min(new.len());
+    old.is_some_and(|o| o.get(..n) == Some(&new[..n]))
+}
+
+fn near(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits() || (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1e-3) || !a.is_finite() && !b.is_finite()
+}
+
+fn floats(a: u32, b: u32) -> bool {
+    let (x, y) = (f64::from(f32::from_bits(a)), f64::from(f32::from_bits(b)));
+    x.abs() > 1e-6 && x.abs() < 1e30 && near(x, y)
+}
+
+/// Run both, and say what's the first thing that isn't the same.
+pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String) {
+    let Some(f) = s.program.functions.get(&m.entry) else { return (Verdict::Unknown, 0, String::new()) };
+    let gives = s.shapes.protos.get(&m.entry).map_or(Gives::Nothing, |p| p.gives);
+    let whole = f.entry..f.end;
+    let (mut doubt, mut ran) = (None, 0);
+    for trial in 0..TRIALS {
+        let fill = Fill { trial };
+        let Some(x) = run(known, (m.entry, m.entry), Vec::from([whole.clone()]), fill, None) else { continue };
+        let Some(y) = run(known, (m.entry, m.at), vec![m.at..m.object.end, m.object.start..m.at], fill, Some(x.calls.clone())) else { continue };
+        let mut places = BTreeMap::new();
+        let bad = |w: String| (Verdict::Different, trial, format!("trial {trial}: {w}"));
+        // What's called, and with what, as far as both got.
+        for (k, (a, b)) in x.calls.iter().zip(&y.calls).enumerate() {
+            for (n, (p, q)) in a.given.iter().zip(&b.given).enumerate() {
+                // What the last call left in a register is nobody's argument.
+                let left = [LEFT, LEFT & 0xff, LEFT & 0xffff].contains(p) || p >> 8 == LEFT >> 8;
+                if !left && !like(known, &mut places, *p, *q) {
+                    let what = format!("call {k} of {:x}: argument {n} is {q:x} for {p:x}", a.to);
+                    if floats(*p, *q) {
+                        doubt.get_or_insert(what);
+                    } else {
+                        return bad(what);
+                    }
+                }
+            }
+            if a.how.loose && !like(known, &mut places, a.ecx, b.ecx) {
+                doubt.get_or_insert(format!("call {k} of {:x}: ecx is {:x} for {:x}", a.to, b.ecx, a.ecx));
+            }
+        }
+        if !x.finished {
+            // It went astray on numbers it can't have; the other one may do so somewhere else.
+            continue;
+        }
+        if let Some(w) = y.wrong {
+            return bad(w);
+        }
+        if !y.finished {
+            return bad(format!("{} for {}", y.stopped, x.stopped));
+        }
+        ran += 1;
+        if x.calls.len() != y.calls.len() {
+            return bad(format!("{} calls for {}", y.calls.len(), x.calls.len()));
+        }
+        let over = x.calls.last().is_some_and(|c| c.how.ends) || x.calls.len() > 400;
+        if !over && x.esp != y.esp || x.kept != [0; 4] && x.kept != y.kept || x.kept == [0; 4] && y.kept != [0; 4] {
+            return bad(format!("the stack or a register isn't put back: {:x} for {:x}, {:x?} for {:x?}", y.esp, x.esp, y.kept, x.kept));
+        }
+        for (p, a) in &x.pages {
+            let other = fill.page(*p);
+            let b = y.pages.get(p).unwrap_or(&other);
+            for (o, (a, b)) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).enumerate() {
+                let (a, b) = (u32::from_le_bytes(*a), u32::from_le_bytes(*b));
+                if !like(known, &mut places, a, b) {
+                    let what = format!("memory at {:x} is {b:x} for {a:x}", p + 4 * o as u32);
+                    if floats(a, b) {
+                        doubt.get_or_insert(what);
+                    } else {
+                        return bad(what);
+                    }
+                }
+            }
+        }
+        if let Some((p, b)) = y.pages.iter().find(|(p, b)| !x.pages.contains_key(p) && **b != fill.page(**p)) {
+            let o = b.iter().zip(fill.page(*p)).position(|(a, b)| *a != b).unwrap_or(0);
+            return bad(format!("memory at {:x} is written", p + o as u32));
+        }
+        let mask = match gives {
+            Gives::Int(1) => 0xff,
+            Gives::Int(2) => 0xffff,
+            Gives::Int(_) | Gives::Long => u32::MAX,
+            _ => 0,
+        };
+        if !over {
+            if (x.eax ^ y.eax) & mask != 0 && !like(known, &mut places, x.eax, y.eax) {
+                return bad(format!("gives {:x} for {:x}", y.eax & mask, x.eax & mask));
+            }
+            if gives == Gives::Long && x.edx != y.edx {
+                return bad(format!("gives {:x}:{:x} for {:x}:{:x}", y.edx, y.eax, x.edx, x.eax));
+            }
+            if gives == Gives::Float && !near(x.st0, y.st0) {
+                return bad(format!("gives {} for {}", y.st0, x.st0));
+            }
+        }
+    }
+    match doubt {
+        Some(w) => (Verdict::Doubt, ran, w),
+        None if ran == 0 => (Verdict::Unknown, 0, String::new()),
+        None => (Verdict::Same, ran, String::new()),
+    }
+}

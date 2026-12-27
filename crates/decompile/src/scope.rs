@@ -2,6 +2,7 @@
 //! original destroys it, an argument with a destructor, or a part of the class whose constructor
 //! or destructor this is.
 
+use crate::passed::ROOM;
 use crate::raise::add;
 use crate::tree::{Bin, Call, Expr, INT, RETURNED, Role, Slot, Source, Stmt, Ty, Var, Where, Who, Whole, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +14,7 @@ pub type Bad = (usize, &'static str);
 pub fn scopes(s: &mut Source) -> Result<(), Bad> {
     let mut body = std::mem::take(&mut s.body);
     let known: BTreeSet<usize> = s.things.keys().copied().collect();
-    each_body_mut(&mut body, &mut |b| b.retain(|x| !matches!(x, Stmt::Mark(k, _) if !known.contains(k))));
+    each_body_mut(&mut body, &mut |b| b.retain(|x| !matches!(x, Stmt::Mark(k, _) if !known.contains(k) && *k < ROOM)));
     let last = body.last().filter(|x| matches!(x, Stmt::Return(_))).cloned();
     let n = body.len();
     early(&mut body[..n - usize::from(last.is_some())], &last.unwrap_or(Stmt::Return(None)));
@@ -567,7 +568,7 @@ impl Run {
 /// Declare each local object where it begins, with the statements that made it as its
 /// constructor.
 fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>, fixed: &BTreeSet<Var>) -> Result<(), Bad> {
-    while let Some((at, k)) = list.iter().enumerate().find_map(|(i, x)| if let Stmt::Mark(k, true) = x { Some((i, *k)) } else { None }) {
+    while let Some((at, k)) = list.iter().enumerate().find_map(|(i, x)| if let Stmt::Mark(k, true) = x { Some((i, *k)).filter(|x| x.1 < ROOM) } else { None }) {
         let Some(Where::Local(object)) = s.things.get(&k).map(|t| t.at) else { return Err((k, "not a local")) };
         let mut r = Run { k, ..Run::default() };
         let mut alive = Some(true);
@@ -867,7 +868,7 @@ fn keep(list: &mut Vec<Stmt>, known: &mut Vec<(Expr, Expr)>, s: &mut Source) {
 
 /// Rewrite a constructor's statements to be about its own object: `own` gives what a place in
 /// the object is from inside, and the function's own object is another there.
-fn inside(make: &mut Vec<Stmt>, own: impl Fn(&Expr) -> Option<Expr>) {
+pub(crate) fn inside(make: &mut Vec<Stmt>, own: impl Fn(&Expr) -> Option<Expr>) {
     each_expr_mut(make, &mut |e| {
         if *e == Expr::This {
             *e = Expr::Outer;

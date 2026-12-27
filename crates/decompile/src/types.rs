@@ -339,6 +339,10 @@ pub struct Types {
     pub layouts: Vec<Layout>,
     args: HashMap<(u32, u32), usize>,
     gives: HashMap<u32, usize>,
+    /// Functions that give a byte that's only ever true or false.
+    pub bools: BTreeSet<u32>,
+    /// The arguments functions use as fractions, by how many come before each: not the object.
+    pub fractions: BTreeSet<(u32, usize)>,
     globals: HashMap<u32, usize>,
     /// What each variable that holds an address points to.
     plain: HashMap<(u32, Var), usize>,
@@ -912,4 +916,63 @@ fn followed(sources: &[Source], own: &BTreeSet<u32>) -> HashSet<(u32, u32)> {
             return out;
         }
     }
+}
+
+/// The arguments functions use as fractions. A caller that only hands on what's in memory doesn't
+/// show it.
+pub fn fractions(sources: &[Source]) -> BTreeSet<(u32, usize)> {
+    let of = |s: &Source| {
+        let is = |p: &(Ty, Option<Var>)| p.1.map_or(p.0, |v| s.vars.get(v).map_or(p.0, |x| x.ty)) == Ty::Float(4);
+        s.params.iter().enumerate().filter(|(_, p)| is(p)).map(|(k, _)| (s.entry, k)).collect::<Vec<_>>()
+    };
+    sources.iter().flat_map(of).collect()
+}
+
+/// The functions that give back what a comparison came to, or another such function, wherever they return.
+///
+/// Not one whose code shows the comparison made a byte and no more.
+pub fn bools(sources: &[Source], bytes_only: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let bytes = |s: &&Source| matches!(s.gives, Some(Ty::Int(1, _) | Ty::Bool));
+    let mut out: BTreeSet<u32> = sources.iter().filter(bytes).filter(|s| !bytes_only.contains(&s.entry)).map(|s| s.entry).collect();
+    loop {
+        let before = out.len();
+        let kept: BTreeSet<u32> = sources.iter().filter(|s| out.contains(&s.entry) && truth(s, &out)).map(|s| s.entry).collect();
+        out = kept;
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
+/// Whether all a function returns is true or false, and some of it can only be that.
+fn truth(s: &Source, known: &BTreeSet<u32>) -> bool {
+    let (mut all, mut sure) = (true, false);
+    let mut sets: HashMap<Var, Vec<Expr>> = HashMap::new();
+    let mut todo: Vec<Expr> = Vec::new();
+    each_stmt(&s.body, &mut |x| match x {
+        Stmt::Set(v, e) => sets.entry(*v).or_default().push(e.clone()),
+        Stmt::Return(Some(e)) => todo.push(e.clone()),
+        Stmt::Return(None) => all = false,
+        _ => {}
+    });
+    let mut seen = HashSet::new();
+    while let Some(e) = todo.pop() {
+        match e {
+            Expr::Cast(Ty::Int(1, _), x) => todo.push(*x),
+            Expr::Num(0 | 1, _) => {}
+            Expr::Choose(_, a, b) => todo.extend([*a, *b]),
+            Expr::Var(v) if matches!(s.vars.get(v).map(|x| &x.role), Some(Role::Local)) => {
+                if seen.insert(v) {
+                    match sets.get(&v) {
+                        Some(l) => todo.extend(l.iter().cloned()),
+                        None => all = false,
+                    }
+                }
+            }
+            Expr::Call(c) if matches!(c.who, Who::At { at, .. } if known.contains(&at)) => sure = true,
+            e if e.ty(&s.vars) == Ty::Bool => sure = true,
+            _ => all = false,
+        }
+    }
+    all && sure
 }

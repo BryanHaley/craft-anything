@@ -182,7 +182,7 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
                 let size = if e.kind == Kind::Store { i64::from(s.node(e.ins[1]).size) } else { i64::from(e.size) };
                 matches!(e.kind, Kind::Store | Kind::Load) && other == base && (at + size <= start || at >= start + bytes)
             };
-            let early = s.object && !quiet && l.len() == 1 && (first..=last).all(|k| ours(k) || gone[k] || apart_from(k));
+            let early = !s.code.is_empty() && !quiet && l.len() == 1 && (first..=last).all(|k| ours(k) || gone[k] || apart_from(k));
             if !(quiet || early) || !once {
                 continue;
             }

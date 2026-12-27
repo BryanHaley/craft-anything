@@ -4,7 +4,10 @@
 //! firstpass <split> list
 //! firstpass <split> score <folder of <entry>.c or .cpp> [entries file]
 //! firstpass <split> show <entry> [file]
+//! firstpass <split> beside <program with what was made> <where each is> [entries file]
 //! ```
+
+mod beside;
 
 use craft_anything_decompile::split::Split;
 use craft_anything_decompile::{compiler::Unit, score};
@@ -21,6 +24,7 @@ fn main() {
     match arg(1) {
         "list" => list(&split),
         "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
+        "beside" => run_beside(&split, arg(2), arg(3), arg(4)),
         "show" => show(&split, arg(2), arg(3)),
         "write" => write(&split, Path::new(arg(2)), arg(3)),
         "search" => look(&split, Path::new(arg(2)), arg(3), arg(4)),
@@ -41,7 +45,7 @@ fn main() {
             let r = craft_anything_decompile::search::fronted(&split, &entries(&split, arg(2)));
             for (e, r) in &r {
                 match r {
-                    Ok(n) => println!("{e:08x} ok {:.0}", 100.0 * n.share()),
+                    Ok(n) => println!("{e:08x} ok {:.0} {} {} {}", 100.0 * n.share(), n.strict, n.out_of, n.exact),
                     Err(m) => println!("{e:08x} {m}"),
                 }
             }
@@ -55,6 +59,32 @@ fn main() {
         "pcode" => pcode(&split, arg(2)),
         _ => eprintln!("list | score | show | pcode"),
     }
+}
+
+/// Whether each function made does what the original's does. `places` has a line for each: its entry,
+/// where it is in `program`, and where its object starts and ends there.
+fn run_beside(s: &Split, program: &str, places: &str, file: &str) {
+    use rayon::prelude::*;
+    let Some(image) = std::fs::read(program).ok().and_then(craft_anything_decompile::image::Image::pe) else { return eprintln!("{program} isn't a program") };
+    let Some(own) = image.sections.last() else { return };
+    let bytes = image.data.get(own.offset as usize..(own.offset + own.raw) as usize).unwrap_or_default().to_vec();
+    let known = std::sync::Arc::new(beside::Known::new(s, (own.va, bytes)));
+    let want: std::collections::BTreeSet<u32> = entries(s, file).into_iter().collect();
+    let made: Vec<beside::Made> = std::fs::read_to_string(places)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let n: Vec<u32> = l.split_whitespace().filter_map(|w| u32::from_str_radix(w, 16).ok()).collect();
+            let [entry, at, from, to] = n[..] else { return None };
+            want.contains(&entry).then_some(beside::Made { entry, at, object: from..to })
+        })
+        .collect();
+    let mut counts: BTreeMap<beside::Verdict, usize> = BTreeMap::new();
+    for (m, (v, ran, why)) in made.iter().zip(made.par_iter().map(|m| beside::compare(s, &known, m)).collect::<Vec<_>>()) {
+        *counts.entry(v).or_default() += 1;
+        println!("{:08x}\t{v:?}\t{ran}/{}\t{why}", m.entry, beside::TRIALS);
+    }
+    eprintln!("{counts:?}");
 }
 
 fn list(s: &Split) {

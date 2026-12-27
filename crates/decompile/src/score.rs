@@ -180,7 +180,7 @@ pub fn address_in(name: &str) -> Option<u32> {
         n = theirs;
     }
     let (head, hex) = n.rsplit_once('_')?;
-    if !matches!(head, "sub" | "DAT" | "g" | "vt" | "C") || hex.len() != 8 {
+    if !matches!(head, "sub" | "DAT" | "g" | "vt" | "C" | "P") || hex.len() != 8 {
         return None;
     }
     u32::from_str_radix(hex, 16).ok()

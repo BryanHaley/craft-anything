@@ -1285,7 +1285,7 @@ impl Shaper<'_> {
             let mut body = Vec::new();
             if latch != h {
                 // What's done on the way back would be left out by a `continue`.
-                let bare = self.edge(latch, h).is_empty() || !(self.together || self.p.object || self.p.wide);
+                let bare = self.edge(latch, h).is_empty() || !(self.together || self.p.visual || self.p.wide);
                 let next = (bare && self.b[latch].body.is_empty()).then_some(latch);
                 let mut inner = around.inside(next, follow, Some(h));
                 if next.is_none() {

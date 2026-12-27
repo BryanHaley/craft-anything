@@ -10,7 +10,7 @@ use crate::program::Program;
 use crate::shape::{Convention, Gives, Proto, Shapes, Target};
 use crate::ssa::{Callee, End, Id, Kind, Loc, Node, Ssa, Text, is_float};
 use crate::tree::{Bin, Call, Expr, INT, Role, Slot, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole};
-use iced_x86::{Instruction, OpKind, Register};
+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Where something happens: a block, and the place in it.
@@ -36,6 +36,8 @@ pub struct Choices {
     pub object: bool,
     /// Its class has virtual functions, when it looks like a constructor or destructor of one.
     pub table: bool,
+    /// Read what a call takes before the call is written, not among its arguments.
+    pub before: bool,
     pub habits: Habits,
 }
 
@@ -164,7 +166,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         gives = Some(Ty::Float(8));
     }
     // What's above a byte given back is nobody's.
-    if p.object && matches!(gives, Some(Ty::Int(1 | 2, _))) {
+    if p.visual && matches!(gives, Some(Ty::Int(1 | 2, _))) {
         s.settle();
     }
     let live = s.live();
@@ -219,8 +221,10 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     let asked = (s.step > 1 && choices.habits.merges && !choices.habits.alone).then(|| crate::short::asked(&s, &p.image));
     let (anew, kept) = crate::short::stores(&s, &p.image);
     let source = Source {
+        gathered: false,
         entry: s.entry,
         top: s.top,
+        buffer: r.objects.iter().find(|o| Some(o.0) == s.buffer).map(|o| o.2),
         places: r.objects.iter().map(|(a, _, v)| (*v, *a)).collect(),
         homes: r.homes(),
         far: std::collections::BTreeSet::new(),
@@ -351,7 +355,7 @@ fn leaves(s: &Ssa) -> Option<Ty> {
                 .iter()
                 .rev()
                 .find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX);
-            if last.is_some_and(|i| i.op0_register() == Register::AL && (i.mnemonic() == iced_x86::Mnemonic::Mov || s.object && crate::shape::clears(i))) {
+            if last.is_some_and(|i| i.op0_register() == Register::AL && (i.mnemonic() == iced_x86::Mnemonic::Mov || crate::shape::clears(i))) {
                 size = 1;
             }
         }
@@ -378,8 +382,9 @@ fn leaves(s: &Ssa) -> Option<Ty> {
                 todo.extend(&n.ins);
             }
             Kind::Gave(_) => some |= copied_for_return(s, id),
+            Kind::Entry(Loc::Slot(_)) if s.visual && always(s, id) => some = true,
             // It's kept for what it does; what it gives is what counts here.
-            Kind::Text(_) if s.object => {
+            Kind::Text(_) if !s.code.is_empty() => {
                 let used = bare.nodes.iter().enumerate().any(|(k, n)| live.get(k) == Some(&true) && n.ins.iter().any(|i| s.resolve(*i) == id));
                 some |= !used || copied_for_return(s, id);
             }
@@ -501,7 +506,7 @@ pub fn apart(e: &Expr) -> (Expr, i64) {
 /// both sides start at the place itself: that's how the compiler does it.
 ///
 /// `uses` counts where each variable is read: a word may go through one of its own.
-pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instruction]) {
+pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instruction], visual: Option<bool>) {
     // Bring each word's load to its store first, on a copy that's kept only if it helps.
     let mut trial = body.clone();
     let mut k = 0;
@@ -529,7 +534,7 @@ pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instr
     }
     let count = |b: &[Stmt]| b.iter().filter(|s| matches!(s, Stmt::CopyAll(..))).count();
     let before = count(body);
-    join_runs(&mut trial, code);
+    join_runs(&mut trial, code, visual);
     if count(&trial) > before {
         *body = trial;
     }
@@ -573,6 +578,86 @@ pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instr
     }
 }
 
+/// The stores of a value the code goes on with a copy of, in another register: that's what's left
+/// of an assignment that is itself the value wanted, as in `--p->count > 0`.
+pub fn copied_stores(code: &[Instruction]) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    let whole = |i: &Instruction| i.mnemonic() == Mnemonic::Mov && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register;
+    for (k, i) in code.iter().enumerate().filter(|(_, i)| whole(i)) {
+        let (to, from) = (i.op0_register(), i.op1_register());
+        let near = &code[k + 1..code.len().min(k + 4)];
+        let looks =
+            |t: &Instruction| t.mnemonic() == Mnemonic::Test && t.op1_register() == to || t.mnemonic() == Mnemonic::Cmp && t.op1_kind() == OpKind::Register;
+        if !near.iter().any(|t| t.op_count() == 2 && t.op0_register() == to && looks(t)) {
+            continue;
+        }
+        let store = near.iter().chain(code[k.saturating_sub(2)..k].iter());
+        let stores = |s: &&Instruction| s.mnemonic() == Mnemonic::Mov && s.op0_kind() == OpKind::Memory && s.op1_register() == from;
+        out.extend(store.filter(stores).map(Instruction::ip32));
+    }
+    out
+}
+
+/// The stores of a register that another was just copied to, and that nothing else reads.
+fn copied_to_store(code: &[Instruction]) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    let whole =
+        |i: &Instruction| i.mnemonic() == Mnemonic::Mov && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register().size() == 4;
+    for (k, i) in code.iter().enumerate().filter(|(_, i)| whole(i)) {
+        let (to, from) = (i.op0_register(), i.op1_register());
+        if from == Register::ESP || to == Register::EBP {
+            continue;
+        }
+        for j in &code[k + 1..code.len().min(k + 5)] {
+            let is = |x: Register| x != Register::None && x.full_register32() == to;
+            if j.flow_control() != iced_x86::FlowControl::Next || is(j.memory_base()) || is(j.memory_index()) {
+                break;
+            }
+            if j.mnemonic() == Mnemonic::Mov && j.op0_kind() == OpKind::Memory && j.op1_register() == to {
+                if wanted_after(code, j.ip32(), to, true) == Some(false) {
+                    out.insert(j.ip32());
+                }
+                break;
+            }
+            if (0..j.op_count()).any(|k| j.op_kind(k) == OpKind::Register && is(j.op_register(k))) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Put an assignment where its value is tested, for those stores that were `written` there.
+pub fn assign_inside(body: &mut Vec<Stmt>, written: impl Fn(u32) -> bool) {
+    let mut uses: HashMap<Var, u32> = HashMap::new();
+    crate::tree::each_expr(body, &mut |e| {
+        if let Expr::Var(v) = e {
+            *uses.entry(*v).or_default() += 1;
+        }
+    });
+    crate::tree::each_body_mut(body, &mut |b| {
+        let mut k = 0;
+        while k + 2 < b.len() {
+            if let [Stmt::Set(v, x), Stmt::Store(t, p, Expr::Var(w), at), Stmt::If(c, ..)] = &b[k..k + 3]
+                && v == w
+                && written(*at)
+                && uses.get(v) == Some(&2)
+                && let Expr::Bin(o, a, n) = c
+                && **a == Expr::Var(*v)
+                && matches!(**n, Expr::Num(..))
+            {
+                let set = Expr::Assign(Box::new(Expr::At(*t, Box::new(p.clone()))), Box::new(x.clone()));
+                let now = Expr::Bin(*o, Box::new(set), n.clone());
+                if let Stmt::If(c, ..) = &mut b[k + 2] {
+                    *c = now;
+                }
+                b.drain(k..k + 2);
+            }
+            k += 1;
+        }
+    });
+}
+
 fn reads(b: &[Stmt], v: Var) -> bool {
     let mut found = false;
     crate::tree::each_expr(b, &mut |e| found |= *e == Expr::Var(v) || matches!(e, Expr::Local(x, _) if *x == v));
@@ -597,7 +682,35 @@ fn reached(code: &[Instruction], at: u32) -> Option<Reached> {
     Some(Reached { to: place(store)?, from: place(load)? })
 }
 
-fn join_runs(body: &mut Vec<Stmt>, code: &[Instruction]) {
+/// Whether a register still counts after an instruction: a structure's copy has pointers of its own,
+/// so one that's wanted afterwards was used for one member after another. `None` where the ways part
+/// before that shows.
+fn wanted_after(code: &[Instruction], at: u32, r: Register, gives: bool) -> Option<bool> {
+    let k = code.partition_point(|i| i.ip32() <= at);
+    let r = r.full_register32();
+    for i in code.get(k..).unwrap_or(&[]).iter().take(40) {
+        let is = |x: Register| x != Register::None && x.full_register32() == r;
+        let sets = i.op_count() > 0 && i.op0_kind() == OpKind::Register && is(i.op0_register());
+        let moves = matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Lea | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Pop);
+        if is(i.memory_base())
+            || is(i.memory_index())
+            || (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Register && is(i.op_register(k)) && !(k == 0 && moves))
+        {
+            return Some(!crate::shape::clears(i));
+        }
+        match i.flow_control() {
+            iced_x86::FlowControl::Next if !sets => {}
+            iced_x86::FlowControl::Next => return Some(false),
+            iced_x86::FlowControl::Return => return Some(r == Register::EAX && gives),
+            iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall if r != Register::ECX && crate::facts::is_kept(r) => {}
+            iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall if r != Register::ECX => return Some(false),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn join_runs(body: &mut Vec<Stmt>, code: &[Instruction], visual: Option<bool>) {
     let parts = |s: &Stmt| -> Option<(Expr, i64, Expr, i64, u32, Reached)> {
         let Stmt::Store(t, to, Expr::At(u, from), at) = s else { return None };
         if t.size() != u.size() || t.is_float() || u.is_float() {
@@ -637,7 +750,21 @@ fn join_runs(body: &mut Vec<Stmt>, code: &[Instruction]) {
             }
         }
         let told = [whole(first.to, j), whole(first.from, m)];
-        if n >= 2 && size >= 4 && !told.contains(&Some(false)) {
+        let last = if let Some(Stmt::Store(_, _, _, at)) = body.get((k + n).saturating_sub(1)) { *at } else { 0 };
+        let start = if let Stmt::Store(_, _, _, at) = &body[k] { *at } else { 0 };
+        // The last word can go through the register that pointed at them.
+        let gone = |r: Register| {
+            let (a, b) = (code.partition_point(|i| i.ip32() <= start), code.partition_point(|i| i.ip32() < last));
+            code.get(a..b).unwrap_or(&[]).iter().any(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == r)
+        };
+        let kept = |(r, d): (Register, i64)| {
+            d == 0
+                && !matches!(r, Register::ESP | Register::EBP | Register::None)
+                && !gone(r)
+                && visual.is_some_and(|gives| wanted_after(code, last, r, gives) == Some(true))
+        };
+        let kept = n >= 2 && (kept(first.to) || kept(first.from));
+        if n >= 2 && size >= 4 && !told.contains(&Some(false)) && !kept {
             let s = Stmt::CopyAll(size as u32, add(a, j), add(b, m));
             body.splice(k..k + n, [s]);
         }
@@ -645,11 +772,40 @@ fn join_runs(body: &mut Vec<Stmt>, code: &[Instruction]) {
     }
 }
 
+/// Whether every return gives back one value, which the code went out of its way to have in eax:
+/// what it needed before that went to another register.
+fn always(s: &Ssa, id: Id) -> bool {
+    use iced_x86::Mnemonic::{Lea, Mov};
+    let to = |i: &Instruction| {
+        if matches!(i.mnemonic(), Mov | Lea) && i.op0_kind() == OpKind::Register { i.op0_register().full_register32() } else { Register::None }
+    };
+    let first = s.code.iter().map(to).find(|r| matches!(r, Register::EAX | Register::ECX | Register::EDX));
+    first.is_some_and(|r| r != Register::EAX)
+        && s.blocks.iter().all(|b| match b.end {
+            End::Return { eax, .. } => s.resolve(eax) == id,
+            End::Tail(_) => false,
+            _ => true,
+        })
+}
+
 /// `mov eax, r` right before the return.
 fn copied_for_return(s: &Ssa, id: Id) -> bool {
-    s.blocks.iter().any(|b| {
-        let End::Return { eax, .. } = b.end else { return false };
-        if s.resolve(eax) != id {
+    let given = |b: &crate::ssa::Block| matches!(b.end, End::Return { eax, .. } if s.resolve(eax) == id);
+    // Where ways join at the return, one of them may have put it there.
+    let joined = |k: usize| {
+        let b = &s.blocks[k];
+        s.visual
+            && b.succs.iter().any(|t| {
+                let t = &s.blocks[*t];
+                let End::Return { eax, .. } = t.end else { return false };
+                let sets = |i: &Instruction| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX;
+                s.node(eax).kind == Kind::Phi
+                    && s.node(eax).ins.iter().any(|i| s.resolve(*i) == id)
+                    && !s.code.get(t.code.clone()).unwrap_or(&[]).iter().any(sets)
+            })
+    };
+    s.blocks.iter().enumerate().any(|(k, b)| {
+        if !given(b) && !joined(k) {
             return false;
         }
         use iced_x86::Mnemonic;
@@ -659,7 +815,7 @@ fn copied_for_return(s: &Ssa, id: Id) -> bool {
             read |= is(i.memory_base()) || is(i.memory_index()) || (1..i.op_count()).any(|k| is(i.op_register(k)));
             if i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX {
                 return i.mnemonic() == Mnemonic::Mov
-                    && (i.op1_kind() == OpKind::Register || s.object && !read && matches!(i.memory_base(), Register::EBP | Register::ESP))
+                    && (i.op1_kind() == OpKind::Register || !read && matches!(i.memory_base(), Register::EBP | Register::ESP))
                     || matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Lea) && i.next_ip32() > b.start;
             }
         }
@@ -754,7 +910,8 @@ impl<'a> Raise<'a> {
                 {
                     todo.push(id as Id);
                 }
-                if n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) {
+                let worked_out = |i: Id| self.p.visual && matches!(self.s.nodes[i as usize].kind, Kind::Op(OpCode::Int(_)));
+                if n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) && !worked_out(n.ins[0]) {
                     todo.push(n.ins[0]);
                 } else if let (Kind::Op(OpCode::Float(o)), true) = (&n.kind, self.s.code.is_empty())
                     && *o != FloatOp::IntToFloat
@@ -796,6 +953,36 @@ impl<'a> Raise<'a> {
                     todo.extend(n.ins.iter().filter(|i| matches!(self.s.nodes[**i as usize].size, 4 | 8)));
                 }
             }
+        }
+        if self.p.visual {
+            // A number that's only copied goes through the floating-point stack when it's one of its kind.
+            let through = |a: u32| {
+                let k = self.s.code.partition_point(|i| i.ip32() < a);
+                self.s.code.get(k).is_some_and(|i| i.ip32() == a && matches!(i.mnemonic(), iced_x86::Mnemonic::Fst | iced_x86::Mnemonic::Fstp))
+            };
+            let stores = self.s.nodes.iter().enumerate().filter(|(id, n)| self.live[*id] && n.kind == Kind::Store && through(n.addr));
+            todo.extend(
+                stores
+                    .map(|(_, n)| n.ins[1])
+                    .filter(|v| matches!(self.s.nodes[*v as usize].kind, Kind::Entry(_) | Kind::Load) && self.s.nodes[*v as usize].size == 4),
+            );
+            // So does one that's copied to another register for nothing but to be stored from there.
+            let copied = copied_to_store(&self.s.code);
+            let stores = self.s.nodes.iter().enumerate().filter(|(id, n)| self.live[*id] && n.kind == Kind::Store && copied.contains(&n.addr));
+            let only = |v: &Id| {
+                self.users[*v as usize].iter().all(|u| match u {
+                    User::Node(u) => {
+                        let u = &self.s.nodes[*u as usize];
+                        u.kind == Kind::Store && u.ins[0] != *v || matches!(u.kind, Kind::Call(_) | Kind::Op(OpCode::Float(_)))
+                    }
+                    _ => false,
+                })
+            };
+            todo.extend(
+                stores
+                    .map(|(_, n)| n.ins[1])
+                    .filter(|v| matches!(self.s.nodes[*v as usize].kind, Kind::Entry(_) | Kind::Load) && self.s.nodes[*v as usize].size == 4 && only(v)),
+            );
         }
         while let Some(id) = todo.pop() {
             if self.floats.insert(id) || matches!(self.s.nodes[id as usize].kind, Kind::Phi) && self.s.nodes[id as usize].size != 10 {
@@ -880,7 +1067,7 @@ impl<'a> Raise<'a> {
                 User::Node(n) => {
                     let node = &self.s.nodes[n as usize];
                     // What a call is given is worked out before it, wherever its result is written.
-                    let given = (self.p.object || self.p.wide || self.choices.habits.rooms) && matches!(node.kind, Kind::Call(_));
+                    let given = (self.p.visual && !self.choices.before || self.p.wide || self.choices.habits.rooms) && matches!(node.kind, Kind::Call(_));
                     if self.stands(n) || given { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
                 }
             }
@@ -938,7 +1125,7 @@ impl<'a> Raise<'a> {
         let points = self.points(id);
         let phi = self.users[id as usize].iter().any(|u| matches!(u, User::Phi(_)));
         let keep = match &n.kind {
-            Kind::Const(_) if self.p.object && phi => self.users[id as usize].iter().any(|u| matches!(u, User::Phi(b) if self.s.put_early(id, *b))),
+            Kind::Const(_) if self.p.visual && phi => self.users[id as usize].iter().any(|u| matches!(u, User::Phi(b) if self.s.put_early(id, *b))),
             Kind::Const(_) if self.choices.habits.elses_first && points.len() == 1 && self.held_over(id, points[0]) => true,
             Kind::Const(_)
             | Kind::Stack(_)
@@ -954,6 +1141,8 @@ impl<'a> Raise<'a> {
             Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
             Kind::Load | Kind::Op(_) if self.s.variables.contains(&id) => true,
             Kind::Load if self.choices.habits.rooms && self.before_whom(id) => true,
+            Kind::Load | Kind::Gave(_) if self.p.visual && self.before_pushes(id) => true,
+            Kind::Load if self.p.visual && self.divides_a_constant(id) => true,
             Kind::Load if self.choices.habits.rooms && self.read_both_ways(id) => false,
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) if self.choices.habits.rooms && self.signed_for_nothing(id) => true,
             Kind::Gave(_) if self.s.step > 1 && self.s.variables.contains(&id) => true,
@@ -994,15 +1183,18 @@ impl<'a> Raise<'a> {
                 phi || !self.reaches(id, c.at, c.block, &points)
             }
             Kind::Op(_) if phi => true,
+            // Its bits are read as a fraction: they have to be somewhere.
+            Kind::Op(OpCode::Int(_)) if self.p.visual && self.read_as_fraction(id) => true,
             Kind::Op(OpCode::Int(IntOp::Add))
                 if self.choices.habits.rooms && (self.worked_out_apart(id) || points.len() > 1 && !self.places_only(id, 0) && self.sum_of_one_read(n)) =>
             {
                 true
             }
+            Kind::Op(OpCode::Int(IntOp::Add)) if self.p.visual && self.choices.pointers && self.pointer_apart(id) => true,
             Kind::Op(OpCode::Int(IntOp::Add)) if self.choices.habits.elses_first && points.iter().any(|p| self.held_over(id, *p)) => true,
             Kind::Op(_) if self.p.object && self.on_the_way(id) => true,
             // Loaded and widened by one instruction, and used after what may change the place.
-            Kind::Op(OpCode::Int(IntOp::Extension(_))) if self.p.object && self.loaded_wide(n) && !self.reaches(id, n.at, n.block, &points) => true,
+            Kind::Op(OpCode::Int(IntOp::Extension(_))) if self.p.visual && self.loaded_wide(n) && !self.reaches(id, n.at, n.block, &points) => true,
             // Its halves are looked at where it's kept.
             Kind::Op(OpCode::Float(_)) if self.p.object && self.halved(id) => true,
             // Its bits are looked at one by one: it has to be somewhere.
@@ -1039,7 +1231,7 @@ impl<'a> Raise<'a> {
         let n = self.node(id);
         let rest = n.ins.first().map(|i| self.node(*i))?;
         let left = matches!(rest.kind, Kind::Op(OpCode::Subpiece) | Kind::Undef);
-        (self.p.object && n.kind == Kind::Op(OpCode::Piece) && n.size == 4 && left).then(|| self.s.resolve(n.ins[1]))
+        (self.p.visual && n.kind == Kind::Op(OpCode::Piece) && n.size == 4 && left).then(|| self.s.resolve(n.ins[1]))
     }
 
     /// Whether a load of less than a whole register leaves zeros above it.
@@ -1161,7 +1353,7 @@ impl<'a> Raise<'a> {
         let plain = |k: usize| n.ins.get(k).is_some_and(|i| matches!(self.s.nodes[*i as usize].kind, Kind::Const(_)));
         match op {
             // Loaded and widened by one instruction: the variable has the whole.
-            OpCode::Int(IntOp::Extension(_)) if self.p.object && self.loaded_wide(n) => false,
+            OpCode::Int(IntOp::Extension(_)) if self.p.visual && self.loaded_wide(n) => false,
             OpCode::Int(IntOp::Extension(_)) | OpCode::Subpiece | OpCode::Copy | OpCode::Float(FloatOp::FloatToFloat) => true,
             OpCode::Int(IntOp::Add | IntOp::Subtract) if plain(1) && self.p.object && self.only_tested(id, 0) => true,
             // Each time an address is needed it's worked out in the load itself; a number that's
@@ -1206,6 +1398,99 @@ impl<'a> Raise<'a> {
             }
             _ => false,
         })
+    }
+
+    /// Whether what a call takes was there before what's to the right of it was worked out. What's
+    /// written among the arguments comes after those to the right of it.
+    fn before_pushes(&self, id: Id) -> bool {
+        let [User::Node(u)] = self.users[id as usize][..] else { return false };
+        let u = &self.s.nodes[u as usize];
+        let Kind::Call(c) = &u.kind else { return false };
+        if self.early(id, u, c) {
+            return true;
+        }
+        // One loaded before another that was is no different.
+        let n = &self.s.nodes[id as usize];
+        n.kind == Kind::Load
+            && u.ins.iter().skip(1).any(|i| {
+                let x = &self.s.nodes[*i as usize];
+                x.kind == Kind::Load && x.block == n.block && n.addr < x.addr && self.users[*i as usize].len() == 1 && self.early(*i, u, c)
+            })
+    }
+
+    fn early(&self, id: Id, u: &Node, c: &Callee) -> bool {
+        let n = &self.s.nodes[id as usize];
+        let (own, all) = (u.ins.iter().skip(1).position(|i| *i == id), u.ins.len() - 1);
+        let words = c.proto.stack as usize;
+        // Those in registers come first.
+        let right = own.map_or(words, |k| (all - k - 1).min(words));
+        if n.block != u.block || right == 0 || words > all {
+            return false;
+        }
+        let (a, b) = (self.s.code.partition_point(|i| i.ip32() <= n.addr), self.s.code.partition_point(|i| i.ip32() < u.addr));
+        let between = self.s.code.get(a..b).unwrap_or(&[]);
+        let calls = |i: &Instruction| matches!(i.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall);
+        let pushes: Vec<usize> = between.iter().enumerate().filter(|(_, i)| i.mnemonic() == Mnemonic::Push).map(|i| i.0).collect();
+        if between.iter().any(calls) || pushes.len() != words {
+            return false;
+        }
+        if matches!(n.kind, Kind::Gave(_)) {
+            // What a call hands back may be the object made for this one.
+            return !self.node(n.ins[0]).ins.iter().skip(1).any(|i| matches!(self.node(*i).kind, Kind::Stack(_)));
+        }
+        // The compiler moves a load up past a push or two, or past what's done to the first of them.
+        right > 3
+            || pushes.iter().take(right).enumerate().any(|(nth, k)| {
+                let r = between[*k].op0_register();
+                let makes = |i: &Instruction| {
+                    (nth > 0 || i.mnemonic() == Mnemonic::Mov)
+                        && i.op_count() > 0
+                        && i.op0_kind() == OpKind::Register
+                        && i.op0_register().full_register32() == r
+                };
+                r != Register::None && between[..*k].iter().any(makes)
+            })
+    }
+
+    /// Whether a fraction was loaded, and then a constant divided by it or made less by it: written
+    /// at one go the constant is loaded first.
+    fn divides_a_constant(&self, id: Id) -> bool {
+        let n = &self.s.nodes[id as usize];
+        let k = self.s.code.partition_point(|i| i.ip32() < n.addr);
+        let [load, next, ..] = self.s.code.get(k..).unwrap_or(&[]) else { return false };
+        load.ip32() == n.addr
+            && load.mnemonic() == Mnemonic::Fld
+            && matches!(next.mnemonic(), Mnemonic::Fdivr | Mnemonic::Fsubr)
+            && next.op0_kind() == OpKind::Memory
+            && next.memory_base() == Register::None
+            && self.users[id as usize].len() == 1
+    }
+
+    fn read_as_fraction(&self, id: Id) -> bool {
+        let reads = |n: &Node| n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) && n.ins[0] == id;
+        self.s.nodes[id as usize].size == 4 && self.users[id as usize].iter().any(|u| matches!(u, User::Node(n) if reads(&self.s.nodes[*n as usize])))
+    }
+
+    /// Whether an address was a pointer of its own: one place is read or written through it, whose
+    /// instruction would have had the number in it, or it was worked out before a test it's only used after.
+    fn pointer_apart(&self, id: Id) -> bool {
+        let n = &self.s.nodes[id as usize];
+        if self.s.constant(n.ins[1]).is_none() || matches!(self.node(n.ins[0]).kind, Kind::Stack(_) | Kind::Const(_)) {
+            return false;
+        }
+        let k = self.s.code.partition_point(|i| i.ip32() < n.addr);
+        let Some(i) = self.s.code.get(k).filter(|i| i.ip32() == n.addr) else { return false };
+        if !matches!(i.mnemonic(), iced_x86::Mnemonic::Lea | iced_x86::Mnemonic::Add) || i.op0_kind() != OpKind::Register || i.op0_register().size() != 4 {
+            return false;
+        }
+        let [User::Node(u)] = self.users[id as usize][..] else { return false };
+        let u = &self.s.nodes[u as usize];
+        let through = matches!(u.kind, Kind::Load | Kind::Store) && u.ins[0] == id && u.addr != n.addr;
+        let later = matches!(u.kind, Kind::Call(_)) && u.block != n.block && self.s.blocks[n.block as usize].succs.len() > 1;
+        // One whose place is also used by itself is the compiler's own, for an address written twice.
+        let place = place_of(self.s, id);
+        let itself = |x: &Node| matches!(x.kind, Kind::Load | Kind::Store) && x.ins[0] != id && place_of(self.s, x.ins[0]) == place;
+        through || later && !self.s.nodes.iter().enumerate().any(|(k, x)| self.live[k] && itself(x))
     }
 
     /// Whether an address has its number added in an instruction of its own though it needn't have.
@@ -2266,7 +2551,7 @@ impl<'a> Raise<'a> {
     fn signed(&self, e: Expr) -> Expr {
         match e.ty(&self.vars) {
             // It's a whole `int` with a sign once anything is done with it.
-            Ty::Int(1 | 2, false) if self.p.object => e,
+            Ty::Int(1 | 2, false) if self.p.visual => e,
             Ty::Int(n @ 1..=4, false) => Expr::cast(Ty::Int(n, true), e),
             _ => e,
         }
@@ -2301,7 +2586,7 @@ impl<'a> Raise<'a> {
             }
             // All of a value's sign bits.
             OpCode::Subpiece
-                if self.p.object
+                if self.p.visual
                     && let Some(x) = self.sign_above(n) =>
             {
                 Expr::bin(Bin::Shr, self.signed(self.value(x)), Expr::num(31))
@@ -2331,7 +2616,7 @@ impl<'a> Raise<'a> {
                     return Expr::At(int, Box::new(at));
                 }
                 // Part of a number of the other kind is part of where it's kept.
-                if let (Expr::Var(v), true) = (&x, self.p.object && x.ty(&self.vars).is_float()) {
+                if let (Expr::Var(v), true) = (&x, self.p.visual && x.ty(&self.vars).is_float()) {
                     return Expr::At(int, Box::new(Expr::Local(*v, k as i32)));
                 }
                 // What widening put above a word is refused by how far it's shifted.
@@ -2349,7 +2634,7 @@ impl<'a> Raise<'a> {
             OpCode::Int(o) => match o {
                 IntOp::Add => self.sum(n),
                 IntOp::Subtract
-                    if self.p.object
+                    if self.p.visual
                         && let Some(x) = self.without_sign(n) =>
                 {
                     let args = vec![self.value(x)];
@@ -2543,6 +2828,7 @@ impl<'a> Raise<'a> {
                         if n.size >= 10 {
                             return if x.ty(&self.vars).is_float() { x } else { self.as_float(x, self.node(n.ins[0]).size) };
                         }
+                        let x = if x.ty(&self.vars).is_float() || !self.p.visual { x } else { self.as_float(x, self.node(n.ins[0]).size) };
                         if x.ty(&self.vars) == Ty::Float(n.size) { x } else { Expr::cast(Ty::Float(n.size), x) }
                     }
                     FloatOp::Round if self.s.code.is_empty() => call("rint"),
@@ -2570,7 +2856,7 @@ impl<'a> Raise<'a> {
     /// How far a shift goes: a processor looks at a register's low byte, the source at the whole.
     fn count(&self, n: &Node) -> Expr {
         let c = self.node(n.ins[1]);
-        if self.p.object {
+        if self.p.visual {
             // The instruction looks only at a byte of the number.
             let whole = c.kind == Kind::Op(OpCode::Subpiece) && self.s.constant(c.ins[1]) == Some(0) && self.node(c.ins[0]).size == 4;
             let x = if whole { self.arg(c, 0) } else { self.arg(n, 1) };
@@ -2590,6 +2876,7 @@ impl<'a> Raise<'a> {
         match e {
             Expr::Num(v, _) if size == 4 && f32::from_bits(v as u32).is_finite() => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
             Expr::At(_, p) => Expr::At(Ty::Float(size), p),
+            e @ Expr::Var(_) if self.p.visual && size == 4 && e.ty(&self.vars).size() == 4 => Expr::Un(Un::Bits, Box::new(e)),
             e => Expr::cast(Ty::Float(size), e),
         }
     }
@@ -2618,6 +2905,15 @@ impl<'a> Raise<'a> {
             && !matches!(e, Expr::Num(..))
         {
             return if s == IntSign::Unsigned && sign { Expr::cast(Ty::Int(size, false), e) } else { e };
+        }
+        // Compared as it is, before it's widened to an `int`, it has a sign of its own.
+        if self.p.visual
+            && s == IntSign::Signed
+            && size < 4
+            && let Ty::Int(own @ (1 | 2), false) = e.ty(&self.vars)
+            && !matches!(e, Expr::Num(..))
+        {
+            return Expr::cast(Ty::Int(own, true), e);
         }
         if s == IntSign::Unsigned { self.unsigned(e) } else { self.signed(e) }
     }
@@ -2732,7 +3028,7 @@ impl<'a> Raise<'a> {
             return None;
         }
         let zero = Box::new(Expr::num(0));
-        if self.p.object
+        if self.p.visual
             && let Expr::Bin(o @ (Bin::Sub | Bin::Add), x, y) = &a
             && x.ty(&self.vars) == Ty::Bool
             && matches!((o, &**y), (Bin::Sub, Expr::Num(1, _)) | (Bin::Add, Expr::Num(-1, _)))
@@ -2820,7 +3116,7 @@ impl<'a> Raise<'a> {
         let to = ins.next().unwrap_or(0);
         let copied = self.copies.iter().find(|c| std::ptr::eq(self.node(c.0), n)).map(|c| (c.1 - 1, c.2));
         // One widened for the call is passed as a whole number.
-        let widened = |i: Id| self.p.object && self.node(i).size == 4 && matches!(self.node(i).kind, Kind::Op(OpCode::Int(IntOp::Extension(_))));
+        let widened = |i: Id| self.p.visual && self.node(i).size == 4 && matches!(self.node(i).kind, Kind::Op(OpCode::Int(IntOp::Extension(_))));
         let small = |e: &Expr| matches!(e.ty(&self.vars), Ty::Int(1 | 2, _));
         let mut args: Vec<Expr> = ins
             .map(|i| match self.value(self.passed_small(i).unwrap_or(i)) {

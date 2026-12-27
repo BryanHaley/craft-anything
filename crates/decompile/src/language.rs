@@ -290,11 +290,16 @@ impl Language {
         if self.plus { "extern \"C\" " } else { "" }
     }
 
+    /// A type's name, a class's too.
+    pub fn named(&self, t: Ty) -> String {
+        t.class().unwrap_or_else(|| self.name(t).to_string())
+    }
+
     pub fn list(&self, types: &[Ty], varargs: bool) -> String {
-        let mut out: Vec<&str> = types.iter().map(|t| self.name(*t)).collect();
+        let mut out: Vec<String> = types.iter().map(|t| self.named(*t)).collect();
         if varargs {
             out.truncate(1);
-            out.push("...");
+            out.push("...".to_string());
         }
         out.join(", ")
     }

@@ -241,7 +241,7 @@ impl Any {
             crate::short::settle(&mut source, self.laid.missing.iter().find(|m| m.1 == "__fac").map(|m| *m.0));
         }
         if habits.plain && (whole || self.front.abi.flags) && !self.front.abi.homes {
-            shape_up(&mut source, &[]);
+            shape_up(&mut source, &[], false);
             kept_arguments(&mut source);
         }
         let own = crate::frames::temporaries(&source);
@@ -252,7 +252,7 @@ impl Any {
         if habits.plain && !whole && !self.language.short {
             crate::frames::joined(&mut source, &|v| own[v]);
         }
-        shape_up(&mut source, &[]);
+        shape_up(&mut source, &[], false);
         self.polish(&mut source)?;
         if self.short_of_arguments(&source) {
             return Err("a library function's arguments weren't all found".into());
