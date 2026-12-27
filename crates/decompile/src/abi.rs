@@ -30,6 +30,8 @@ pub struct Abi {
     /// The upper half of a result of two words.
     pub upper: Option<&'static str>,
     pub float: Option<&'static str>,
+    /// Its unit for fractions has none of eight bytes: those go where whole numbers of that size do.
+    pub single: bool,
     /// Registers a function leaves as they were.
     pub kept: &'static [&'static str],
     pub link: Option<&'static str>,
@@ -96,6 +98,7 @@ const BASE: Abi = Abi {
     result: "",
     upper: None,
     float: None,
+    single: false,
     kept: &[],
     link: None,
     zero: None,
@@ -149,6 +152,7 @@ const MIPS_EABI: Abi = Abi {
     floats: &["f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19"],
     shared: false,
     homes: false,
+    single: true,
     ..MIPS
 };
 

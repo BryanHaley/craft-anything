@@ -228,6 +228,21 @@ impl std::fmt::Debug for Lifter {
     }
 }
 
+/// Whether bytes are ARM's instruction for several registers for fractions with more of them than
+/// there are, as data may be: SLEIGH's definition reads on past them until it fails.
+fn runs_over(code: &[u8], thumb: bool) -> bool {
+    let Some(b) = code.first_chunk::<4>() else { return false };
+    let w = if thumb { u32::from_le_bytes([b[2], b[3], b[0], b[1]]) } else { u32::from_le_bytes(*b) };
+    let one = w >> 24 & 1 == 1 && w >> 21 & 1 == 0;
+    // In Thumb code only one that starts so is of four bytes.
+    if w & 0x0e00_0e00 != 0x0c00_0a00 || one || thumb && w >> 28 != 14 {
+        return false;
+    }
+    let (d, extra, words) = (w >> 12 & 15, w >> 22 & 1, w & 0xff);
+    let (first, count) = if w & 0x100 == 0 { (d << 1 | extra, words) } else { (extra << 4 | d, words / 2) };
+    count == 0 || first + count > 32
+}
+
 impl Lifter {
     pub fn new(processor: &'static Processor) -> Result<Self, String> {
         let sleigh = GhidraSleigh::builder()
@@ -256,6 +271,9 @@ impl Lifter {
     /// along with it when it's a jump that has one (MIPS). `code` starts at the
     /// instruction and should go on past it: a branch may take the next one with it.
     pub fn lift(&self, code: &[u8], addr: u64) -> Result<(Vec<Op>, u32), String> {
+        if matches!(self.processor.name, "arm" | "thumb") && runs_over(code, self.processor.name == "thumb") {
+            return Err(format!("{addr:x}: a list of registers that goes on after the last"));
+        }
         let mut bytes = [0; 16];
         bytes.iter_mut().zip(code).for_each(|(a, b)| *a = *b);
         if let Some(k) = self.known.borrow().get(&(addr, bytes)) {

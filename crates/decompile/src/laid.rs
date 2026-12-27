@@ -74,6 +74,9 @@ pub struct Laid {
     pub coff: bool,
     /// Which addresses hold Thumb code, where that changes.
     pub thumb: BTreeMap<u32, bool>,
+    /// Functions that were found never to come back by what's after calls of them, and single
+    /// calls that don't ([`crate::flow::site`]).
+    pub never: BTreeSet<u32>,
 }
 
 pub(crate) fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
@@ -111,6 +114,9 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Laid>, String> {
     if crate::omf::is(bytes) {
         return crate::omf::read(bytes);
     }
+    if crate::ecoff::is(bytes) {
+        return one(&crate::ecoff::as_elf(bytes)?).map(|l| vec![l]);
+    }
     if crate::xcoff::is(bytes) {
         return crate::xcoff::read(bytes).map(|l| vec![l]);
     }
@@ -141,6 +147,8 @@ fn rank(s: &object::Section<'_, '_>) -> Option<u8> {
         SectionKind::ReadOnlyData | SectionKind::ReadOnlyString | SectionKind::ReadOnlyDataWithRel => 1,
         SectionKind::Data | SectionKind::Tls => 2,
         SectionKind::UninitializedData | SectionKind::UninitializedTls | SectionKind::Common => 5,
+        // Some old assemblers leave out that it's in memory at all.
+        _ if matches!(name, ".rodata" | ".rdata") => 1,
         _ => return None,
     })
 }
@@ -211,8 +219,9 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
             let Some(base) = placed.get(&sec.0) else { continue };
             let own = f.section_by_index(sec).map_or(0, |x| x.address());
             let mut a = base.wrapping_add(s.address().wrapping_sub(own) as u32);
-            if processor == "arm" && matches!(name.split('.').next(), Some("$t" | "$a" | "$d")) {
-                if !name.starts_with("$d") {
+            // ARM's own tools mark other things in the code too: pointers to functions, calls by one.
+            if processor == "arm" && matches!(name.split('.').next(), Some("$t" | "$a" | "$d" | "$p" | "$f" | "$b" | "$m")) {
+                if name.starts_with("$t") || name.starts_with("$a") {
                     l.thumb.insert(a, name.starts_with("$t"));
                 }
                 continue;
@@ -502,6 +511,11 @@ pub(crate) fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String>
 }
 
 impl Laid {
+    /// What a register that small data is found from holds, where that's known.
+    pub fn held(&self, register: &str) -> Option<u32> {
+        self.bases.as_ref().map_or(Some(self.gp), |b| b.get(register).copied())
+    }
+
     /// How far a function's code goes: what the file says, or up to the next one.
     pub fn extent(&self, at: u32) -> u32 {
         let k = self.functions.partition_point(|f| f.at < at);

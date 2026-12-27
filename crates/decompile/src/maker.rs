@@ -138,7 +138,19 @@ impl Maker {
         let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || self.id.starts_with("agbcc") || clang;
         let has = |l: &str| flags.iter().any(|f| f == l);
         let level = flags.iter().rev().find_map(|f| f.strip_prefix("-O")).unwrap_or("0");
-        let version: Vec<u32> = self.version.split('.').map_while(|n| n.parse().ok()).collect();
+        // Sony's kits have numbers of their own; the compiler in each says which it is.
+        let own = [
+            ("psyq_2", "2.6.3"),
+            ("psyq3", "2.6.3"),
+            ("psyq4.0", "2.7.2"),
+            ("psyq4.1", "2.7.2"),
+            ("psyq4.3", "2.8.0"),
+            ("psyq4.4", "2.8.1"),
+            ("psyq4.5", "2.91.66"),
+            ("psyq4.6", "2.95.2"),
+        ];
+        let version = own.iter().find(|k| self.id.starts_with(k.0)).map_or(&*self.version, |k| k.1);
+        let version: Vec<u32> = version.split('.').map_while(|n| n.parse().ok()).collect();
         let since = |v: [u32; 2]| version[..] >= v[..];
         let modern = has("-std=c23")
             || has("-std=gnu23")
@@ -151,7 +163,7 @@ impl Maker {
             "mips" | "mipsel" | "mipsee" if gcc => Places::Up,
             // Seen by compiling two variables that have their addresses taken.
             _ if gcc && level != "0" && since(if clang { [3, 4] } else { [4, 6] }) => Places::Up,
-            _ if gcc => Places::Down,
+            _ if gcc || self.family == "ads" => Places::Down,
             _ => Places::Unknown,
         };
         // Compiled small samples say so for each: GCC's later scheduler, as Sony had it.
@@ -170,6 +182,11 @@ impl Maker {
             leaves: !processor.starts_with("mips"),
             last: !gcc && processor != "x64" || clang || gcc && since([3, 0]),
             echoes: visual || clang,
+            // Seen by compiling variables and arguments whose address is taken.
+            rooms: self.family == "ads",
+            // Seen by compiling the same condition written each way round.
+            elses_first: self.family == "ads" && !self.id.contains("thumb"),
+            second_first: self.family == "ads" && !self.id.contains("thumb"),
             counts: ido,
             places,
             scales: gcc && !is("clang") && places == Places::Up && !has("-O0"),
@@ -179,6 +196,10 @@ impl Maker {
             takes: self.convention() == Some("x86-visual"),
             apart: if visual && self.visual() >= Some(7) { VISUAL.habits.apart } else { "" },
             tails: gcc && !has("-O0"),
+            // Seen in small samples of each: 2.96 does it no more. x86 adds three at once, which hides it.
+            regroups: gcc && !clang && !version.is_empty() && !since([2, 96]) && processor.starts_with("mips"),
+            // Seen in small samples: a value kept in one variable is loaded into that one's register.
+            again: gcc && !clang && !has("-O0") && processor.starts_with("mips"),
             reverses: gcc && level != "0" && (clang || level != "1" && (processor.starts_with("mips") || !since([4, 0]))),
             // Seen by compiling an early `return` against a wrapped body.
             late: match level {
@@ -252,6 +273,7 @@ impl Maker {
             size,
             never,
             attributes: never.1.contains("attribute"),
+            moves: self.family == "ads" && flags.iter().any(|f| f.contains("/ropi")),
             aligns,
             ours,
             returns: self.family == "mpw",
@@ -291,6 +313,12 @@ impl Maker {
         Some(all.iter().map(|c| c.iter().flat_map(|a| if a == "{flags}" { flags.to_vec() } else { vec![fill(a)] }).collect()).collect())
     }
 
+    /// Whether the compiler is given the source as it is, with nothing in front that takes comments out.
+    fn bare(&self) -> bool {
+        let first = self.steps.as_ref().and_then(|s| s.first()).and_then(|c| c.first());
+        first.and_then(|p| p.rsplit(['/', '\\']).next()).is_some_and(|p| p.starts_with("cc1"))
+    }
+
     /// Compile each on its own: an object's bytes, or what the compiler said.
     pub fn compile(&self, units: &[Unit], flags: &[String], work: &Path) -> Vec<Result<Vec<u8>, String>> {
         let dir = work.join(format!("m{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -311,7 +339,8 @@ impl Maker {
         let at_once = self.all.as_ref();
         for (k, u) in units.iter().enumerate() {
             let name = format!("u{k}.{}", if u.cpp { "cpp" } else { "c" });
-            if let Err(e) = std::fs::write(dir.join(&name), &u.text) {
+            let text = if self.bare() { older_comments(&u.text) } else { u.text.clone() };
+            if let Err(e) = std::fs::write(dir.join(&name), text) {
                 return fail(format!("{name}: {e}"));
             }
             if at_once.is_some() {
@@ -348,6 +377,30 @@ impl Maker {
         out
     }
 
+    /// Put objects in a static library, with the toolchain's own tool: Visual C++'s `LIB`, which its
+    /// linker holds since version 7, or `ar`.
+    pub fn archive(&self, objects: &[Vec<u8>], work: &Path) -> Result<Vec<u8>, String> {
+        let first = self.link.as_ref().and_then(|l| l.first()).map(|a| self.fill(a, "")).ok_or("its description has no linker")?;
+        let (folder, _) = first.rsplit_once('/').unwrap_or(("", &first));
+        let dir = work.join(format!("a{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let names: Vec<String> = (0..objects.len()).map(|k| format!("u{k}.o")).collect();
+        for (n, o) in names.iter().zip(objects) {
+            std::fs::write(dir.join(n), o).map_err(|e| e.to_string())?;
+        }
+        let mut args: Vec<String> = if self.is_visual() {
+            vec![format!("{folder}/lib.exe"), "/nologo".into(), "/out:uout.o".into()]
+        } else {
+            vec![if self.is_linux() { "ar".into() } else { format!("{folder}/ar.exe") }, "rcs".into(), "uout.o".into()]
+        };
+        args.extend(names);
+        let commands = [vec![args]];
+        let said = if self.is_linux() { self.in_linux(&dir, &commands, true) } else { self.here(&dir, &commands) };
+        let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
     /// Link objects into a program, or a shared library: what the linker said, when it made none.
     pub fn link(&self, objects: &[Vec<u8>], shared: bool, flags: &[String], more: &[String], work: &Path) -> Result<Vec<u8>, String> {
         let Some(line) = &self.link else { return Err("its description has no linker".into()) };
@@ -370,6 +423,9 @@ impl Maker {
             // The compiler's driver comes first; what follows is the linker's.
             if self.id.starts_with("msvc") {
                 args.extend(["/DLL", "/NOENTRY", "/FORCE:UNRESOLVED"].map(String::from));
+            } else if self.id.contains("mingw") {
+                // A DLL says which library each thing it needs is in, so those are needed.
+                args.push("-shared".into());
             } else {
                 // What it needs of the system's is for whoever loads it to find.
                 args.extend(["-shared", "-nostdlib"].map(String::from));
@@ -531,4 +587,33 @@ pub fn joined(commands: &[Vec<Vec<String>>], from: usize) -> Option<Vec<String>>
     let mut whole = whole?;
     whole.extend(sources);
     Some(whole)
+}
+
+/// The same source for a compiler from before `//` started a comment in C.
+fn older_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        // As far as a comment, a text or a character goes.
+        let long = match c {
+            '/' if rest.starts_with("//") => {
+                rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+                continue;
+            }
+            '/' if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |k| k + 4),
+            '"' | '\'' => {
+                let mut kept = false;
+                let end = rest[1..].char_indices().find(|(_, x)| {
+                    let ends = !kept && (*x == c || *x == '\n');
+                    kept = !kept && *x == '\\';
+                    ends
+                });
+                end.map_or(rest.len(), |(k, x)| 1 + k + x.len_utf8())
+            }
+            c => c.len_utf8(),
+        };
+        out.push_str(&rest[..long]);
+        rest = &rest[long..];
+    }
+    out
 }

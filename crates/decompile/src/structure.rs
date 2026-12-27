@@ -4,9 +4,10 @@
 use crate::cases;
 use crate::program::Program;
 use crate::raise::{Out, Piece, Raised};
-use crate::tree::{Bin, Case, Expr, Loop, Stmt, Ty, each_body_mut, each_expr, each_stmt};
+use crate::tree::{Bin, Case, Expr, Loop, Stmt, Ty, Var, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+#[derive(Clone)]
 struct Shaper<'a> {
     p: &'a Program,
     /// See [`Raised::together`].
@@ -17,6 +18,8 @@ struct Shaper<'a> {
     plain: bool,
     /// See [`Raised::elses`].
     elses: HashMap<usize, u32>,
+    /// See [`crate::language::Habits::elses_first`].
+    elses_first: bool,
     b: Vec<Piece>,
     edges: HashMap<(usize, usize), Vec<Stmt>>,
     /// The block every way on from a block comes back together at.
@@ -85,6 +88,7 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         shares: r.shares,
         plain: r.plain,
         elses: r.elses.clone(),
+        elses_first: r.elses_first,
         b: r.blocks.clone(),
         edges: r.edges.clone(),
         joins: Vec::new(),
@@ -92,7 +96,7 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         loops: BTreeMap::new(),
         done: HashSet::new(),
         wanted: BTreeSet::new(),
-        budget: if p.object { 100_000 } else { 4000 },
+        budget: if p.object { 100_000 } else { (40 * r.blocks.len() as u32).max(4000) },
         still: r.still,
         tests_last: r.tests_last,
         hops: r.hops.clone(),
@@ -104,20 +108,18 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         s.fold_tests();
     }
     if r.picks {
-        crate::picks::find(&mut s.b, &mut s.edges, &r.early, (p.image.short, r.takes), r.asked.as_ref());
+        crate::picks::find(&mut s.b, &mut s.edges, &r.early, (p.image.short || r.elses_first, r.takes), r.asked.as_ref());
     }
     s.join_conditions();
-    s.dominators = dominators(&s.b);
-    s.joins = joins(&s.b, &if r.leaves { leaving(&s.b) } else { vec![false; s.b.len()] });
-    s.find_loops();
-    let mut out = Vec::new();
-    s.walk(Some(0), &Around::default(), &mut out);
-    // Blocks only reached by a `goto`.
-    for _ in 0..s.b.len() {
-        let next = (0..s.b.len()).find(|k| s.wanted.contains(&s.b[*k].start) && !s.done.contains(k));
-        let Some(k) = next else { break };
-        s.walk(Some(k), &Around::default(), &mut out);
+    if r.parts {
+        s.known_ways();
+        s.own_returns();
+        s.known_returns();
+        s.asked_again();
+        s.set_in_tests();
+        s = s.parted(r);
     }
+    let mut out = s.written(r);
     if p.image.short {
         mark_tests(&mut out);
     }
@@ -244,6 +246,424 @@ fn tree(n: usize, root: usize, next: &[Vec<usize>]) -> Vec<Option<usize>> {
     }
     dom[root] = None;
     dom
+}
+
+fn calls(e: &Expr) -> bool {
+    let mut found = false;
+    e.each(&mut |e| found |= matches!(e, Expr::Call(_) | Expr::Made(..)));
+    found
+}
+
+/// The jumps left.
+fn jumps(b: &[Stmt]) -> usize {
+    let mut n = 0;
+    each_stmt(b, &mut |s| n += usize::from(matches!(s, Stmt::Goto(_))));
+    n
+}
+
+/// The ways out written.
+fn returns(b: &[Stmt]) -> usize {
+    let mut n = 0;
+    each_stmt(b, &mut |s| n += usize::from(matches!(s, Stmt::Return(_))));
+    n
+}
+
+/// A block's statements after what's set on the way to it, with what only it reads written where it's read.
+fn with_edge(edge: Vec<Stmt>, mut body: Vec<Stmt>, out: &mut Out, only: &dyn Fn(Var) -> bool) -> Vec<Stmt> {
+    let mut kept: Vec<Stmt> = Vec::new();
+    for s in edge.into_iter().rev() {
+        let Stmt::Set(v, e) = &s else {
+            kept.insert(0, s);
+            continue;
+        };
+        let own = Expr::Var(*v);
+        let (mut reads, mut first) = (0, 0);
+        for (k, x) in body.iter().enumerate() {
+            each_expr(std::slice::from_ref(x), &mut |e| {
+                reads += usize::from(*e == own);
+                first += usize::from(k == 0 && *e == own);
+            });
+        }
+        let mut last = 0;
+        if let Out::Return(Some(e)) = &*out {
+            e.each(&mut |e| last += usize::from(*e == own));
+        }
+        let mut names = BTreeSet::new();
+        let mut memory = false;
+        e.each(&mut |x| match x {
+            Expr::Var(v) => {
+                names.insert(*v);
+            }
+            Expr::At(..) | Expr::Call(_) | Expr::Made(..) | Expr::Assign(..) | Expr::Step(..) | Expr::Stepped(..) => memory = true,
+            _ => {}
+        });
+        // What the others are set to can't be one it reads, nor what the block sets before.
+        let set = |b: &[Stmt]| b.iter().any(|s| matches!(s, Stmt::Set(x, _) if names.contains(x)));
+        let still = !set(&kept) && !set(&body);
+        let fits = still
+            && only(*v)
+            && if memory {
+                reads + last == 1 && (first == 1 || body.is_empty() && kept.is_empty())
+            } else {
+                reads + last > 0 && (reads + last == 1 || matches!(e, Expr::Num(..) | Expr::Var(_)))
+            };
+        if !fits {
+            kept.insert(0, s);
+            continue;
+        }
+        let e = e.clone();
+        let mut put = |x: &mut Expr| {
+            if *x == own {
+                *x = e.clone();
+            }
+        };
+        each_expr_mut(&mut body, &mut put);
+        if let Out::Return(Some(x)) = out {
+            x.each_mut(&mut put);
+        }
+    }
+    kept.append(&mut body);
+    kept
+}
+
+impl<'a> Shaper<'a> {
+    fn written(&mut self, r: &Raised) -> Vec<Stmt> {
+        self.dominators = dominators(&self.b);
+        self.joins = joins(&self.b, &if r.leaves { leaving(&self.b) } else { vec![false; self.b.len()] });
+        self.find_loops();
+        let mut out = Vec::new();
+        self.walk(Some(0), &Around::default(), &mut out);
+        // Blocks only reached by a `goto`.
+        for _ in 0..self.b.len() {
+            let next = (0..self.b.len()).find(|k| self.wanted.contains(&self.b[*k].start) && !self.done.contains(k));
+            let Some(k) = next else { break };
+            self.walk(Some(k), &Around::default(), &mut out);
+        }
+        out
+    }
+
+    /// The blocks with each of the short ones a jump would be needed to written out on every way to it,
+    /// as long as that leaves fewer jumps.
+    fn parted(self, r: &Raised) -> Self {
+        let mut best = self;
+        let tried = |s: &Self| {
+            let mut t = s.clone();
+            let out = t.written(r);
+            ((jumps(&out), returns(&out)), t.wanted, t.loops.keys().copied().collect::<BTreeSet<usize>>())
+        };
+        let (mut left, mut wanted, mut heads) = tried(&best);
+        let mut refused = BTreeSet::new();
+        for _ in 0..40 {
+            if best.b.len() > 600 {
+                break;
+            }
+            let short = |k: &usize| {
+                let p = &best.b[*k];
+                *k != 0
+                    && !best.done.contains(k)
+                    && !heads.contains(k)
+                    && !refused.contains(&p.start)
+                    && (wanted.contains(&p.start) && left.0 > 0 || best.numbered(*k))
+                    && p.preds.len() > 1
+                    // Of several alike the last is kept.
+                    && p.preds.iter().all(|q| best.b[*q].start < p.start)
+                    && p.body.len() <= 4
+                    && matches!(p.out, Out::To(_) | Out::Return(_) | Out::Stop)
+                    && p.body.iter().all(|s| matches!(s, Stmt::Set(..) | Stmt::Store(..) | Stmt::Do(_)))
+            };
+            let Some(k) = (0..best.b.len()).find(short) else { break };
+            let mut next = best.clone();
+            if best.numbered(k) {
+                next.numbers_on_the_way(k);
+            }
+            next.part(k);
+            let (n, w, h) = tried(&next);
+            // Without a jump less, one way out less will do.
+            if n.0 < left.0 || best.numbered(k) && n.0 == left.0 && n.1 < left.1 {
+                (best, left, wanted, heads) = (next, n, w, h);
+            } else {
+                refused.insert(best.b[k].start);
+            }
+        }
+        best
+    }
+
+    /// The variables a block stores, where that's all it does and it goes on to the one way out others go to
+    /// as well.
+    fn only_stores(&self, k: usize) -> Option<BTreeSet<Var>> {
+        let p = &self.b[k];
+        let Out::To(r) = p.out else { return None };
+        let mut read = BTreeSet::new();
+        each_expr(&p.body, &mut |e| read.extend(if let Expr::Var(v) = e { Some(*v) } else { None }));
+        let fits = !p.body.is_empty() && p.body.iter().all(|s| matches!(s, Stmt::Store(..))) && matches!(self.b[r].out, Out::Return(_));
+        (fits && self.b[r].preds.len() > 1).then_some(read)
+    }
+
+    /// The number a way to a block ends with setting a variable to for it.
+    fn number_for(&self, q: usize, k: usize, read: &BTreeSet<Var>) -> Option<Stmt> {
+        let on = self.edges.get(&(q, k)).filter(|e| e.len() == 1).and_then(|e| e.last());
+        let last = on.or_else(|| self.b[q].body.last())?;
+        matches!(last, Stmt::Set(v, Expr::Num(..)) if read.contains(v)).then(|| last.clone())
+    }
+
+    /// Whether a block only stores numbers that the ways to it set: each way may have stored its own.
+    fn numbered(&self, k: usize) -> bool {
+        let Some(read) = self.only_stores(k) else { return false };
+        self.b[k].preds.iter().filter(|q| self.number_for(**q, k, &read).is_some()).count() > 1
+    }
+
+    /// Have such numbers set on the way to the block itself, where nothing else reads them.
+    fn numbers_on_the_way(&mut self, k: usize) {
+        let Some(read) = self.only_stores(k) else { return };
+        for q in self.b[k].preds.clone() {
+            let Some(Stmt::Set(v, e)) = self.number_for(q, k, &read).filter(|_| !self.edges.contains_key(&(q, k))) else { continue };
+            let mut others = 0;
+            for (j, p) in self.b.iter().enumerate().filter(|(j, _)| *j != k) {
+                each_expr(&p.body, &mut |e| others += usize::from(*e == Expr::Var(v)));
+                if let Out::If(e, ..) | Out::Switch(e, _) | Out::Pick(e, ..) | Out::Return(Some(e)) = &p.out {
+                    e.each(&mut |e| others += usize::from(j != k && *e == Expr::Var(v)));
+                }
+            }
+            if others == 0 {
+                self.b[q].body.pop();
+                self.edges.insert((q, k), vec![Stmt::Set(v, e)]);
+            }
+        }
+    }
+
+    /// `if (c) { ...; if (c) goto on; } other; on:` asks what it knows: it was `if (c) ...; if (!c) other;`,
+    /// and the compiler has the first test go past the second.
+    fn asked_again(&mut self) {
+        for k in 0..self.b.len() {
+            let [p, q] = self.b[k].preds[..] else { continue };
+            for (p, q) in [(p, q), (q, p)] {
+                let (Out::If(c, y, n), Out::If(d, u, w)) = (self.b[p].out.clone(), self.b[q].out.clone()) else { continue };
+                let (away, on) = (if y == k { n } else { y }, if u == k { w } else { u });
+                let alike = c == d && (y == k) == (u == k) || c.clone().opposite() == d && (y == k) != (u == k);
+                let into = self.b[away].preds == [p] && p != q;
+                let plain = ![(p, k), (q, k), (q, on)].iter().any(|e| self.edges.contains_key(e)) && y != n && u != w;
+                let goes_on = matches!(self.b[k].out, Out::To(t) if t == on);
+                // Asked right after it was, it says the same.
+                let mut does = false;
+                c.each(&mut |e| does |= matches!(e, Expr::Call(_) | Expr::Made(..) | Expr::Assign(..) | Expr::Step(..) | Expr::Stepped(..)));
+                if !alike || !into || !plain || !goes_on || does || self.done.contains(&k) {
+                    continue;
+                }
+                let new = self.b.len();
+                self.b.push(Piece { start: self.b[q].start | 2, body: Vec::new(), out: Out::If(d, u, w), preds: vec![p, q] });
+                self.b[q].out = Out::To(new);
+                if let Out::If(_, y, n) = &mut self.b[p].out {
+                    *(if *y == k { y } else { n }) = new;
+                }
+                self.b[k].preds = vec![new];
+                self.b[on].preds.iter_mut().filter(|x| **x == q).for_each(|x| *x = new);
+                break;
+            }
+        }
+    }
+
+    /// What a condition was found to be on the way to a block, where nothing it reads changed since.
+    fn known(&self, c: &Expr, mut from: usize, mut to: usize) -> Option<bool> {
+        let (mut vars, mut memory, mut does) = (BTreeSet::new(), false, false);
+        c.each(&mut |e| match e {
+            Expr::Var(v) => {
+                vars.insert(*v);
+            }
+            Expr::At(..) => memory = true,
+            Expr::Call(_) | Expr::Made(..) | Expr::Assign(..) | Expr::Step(..) | Expr::Stepped(..) => does = true,
+            _ => {}
+        });
+        let changes = |s: &Stmt| match s {
+            Stmt::Set(v, e) => vars.contains(v) || memory && calls(e),
+            _ => memory,
+        };
+        for _ in 0..12 {
+            if does || self.edges.get(&(from, to)).is_some_and(|e| e.iter().any(changes)) {
+                return None;
+            }
+            match &self.b[from].out {
+                Out::If(d, y, n) if y != n => {
+                    if d == c {
+                        return Some(*y == to);
+                    }
+                    if d.clone().opposite() == *c {
+                        return Some(*n == to);
+                    }
+                }
+                Out::To(_) => {}
+                _ => return None,
+            }
+            let [up] = self.b[from].preds[..] else { return None };
+            if self.b[from].body.iter().any(changes) {
+                return None;
+            }
+            (from, to) = (up, from);
+        }
+        None
+    }
+
+    /// Instructions done on a condition with others between them ask it again: every way there knows.
+    fn known_ways(&mut self) {
+        for j in 0..self.b.len() {
+            let Out::If(c, yes, no) = self.b[j].out.clone() else { continue };
+            if self.done.contains(&j) || !self.b[j].body.is_empty() || yes == no || [yes, no].contains(&j) || self.b[j].preds.is_empty() {
+                continue;
+            }
+            let ways: Option<Vec<(usize, usize)>> = self.b[j].preds.iter().map(|p| self.known(&c, *p, j).map(|t| (*p, if t { yes } else { no }))).collect();
+            let Some(ways) = ways else { continue };
+            // What's set on the way out of here would have to go along.
+            if [yes, no].iter().any(|t| self.edges.contains_key(&(j, *t))) || ways.iter().any(|(p, _)| self.edges.contains_key(&(*p, j)) || *p == j) {
+                continue;
+            }
+            for (p, t) in ways {
+                match &mut self.b[p].out {
+                    Out::To(x) => *x = t,
+                    Out::If(_, a, b) => [a, b].into_iter().filter(|x| **x == j).for_each(|x| *x = t),
+                    _ => continue,
+                }
+                self.b[t].preds.push(p);
+            }
+            for t in [yes, no] {
+                self.b[t].preds.retain(|p| *p != j);
+            }
+            self.b[j].preds.clear();
+            self.b[j].out = Out::Stop;
+            self.done.insert(j);
+        }
+    }
+
+    /// A number just found to be nothing, and given back without being copied there, was written as
+    /// nothing: ADS leaves out setting a register to the nothing it has.
+    fn known_returns(&mut self) {
+        let mut ways: Vec<(usize, Expr, bool)> = Vec::new();
+        for k in 0..self.b.len() {
+            let Out::Return(Some(e @ Expr::Var(_))) = &self.b[k].out else { continue };
+            // `mov rd, rm`, on any condition.
+            let copied = self.p.image.u32(self.b[k].start & !3).is_some_and(|w| w & 0x0fff_0ff0 == 0x01a0_0000);
+            if self.done.contains(&k) {
+                continue;
+            }
+            // Or `movs r0, rm` as it was looked at.
+            let there = |w: u32| w & 0x0fef_fff0 == 0x01a0_0000 && w & 15 != 0;
+            let block = |p: &usize| (self.b[*p].start & !3..).step_by(4).map_while(|a| self.p.image.u32(a)).take(60).take_while(|w| w >> 25 & 7 != 5);
+            // But where a number goes there on the other way, `return x ? 1 : 0;` looks so too.
+            let either = |p: &usize| {
+                let all: Vec<u32> = block(p).collect();
+                all.windows(2).any(|w| w[0] & 0x0fff_fff0 == 0x01b0_0000 && w[0] & 15 != 0 && w[1] & 0x0fff_f000 == 0x03a0_0000 && w[1] >> 28 != 14)
+            };
+            let copied = copied || self.b[k].preds.iter().any(|p| block(p).any(there) && !either(p));
+            if copied || !self.b[k].body.is_empty() || self.b[k].preds.is_empty() {
+                ways.push((k, e.clone(), false));
+                continue;
+            }
+            let zero = Expr::bin(Bin::Eq, e.clone(), Expr::num(0));
+            let nothing = self.b[k].preds.iter().all(|p| self.known(&zero, *p, k) == Some(true));
+            ways.push((k, e.clone(), nothing));
+        }
+        // Where it's given back as something too, all ways go to one `return`.
+        for (k, e, _) in ways.iter().filter(|w| w.2) {
+            if ways.iter().all(|w| w.1 != *e || w.2) {
+                self.b[*k].out = Out::Return(Some(Expr::num(0)));
+            }
+        }
+    }
+
+    /// A loop's test that comes after its body and is jumped to at first is all that's done there: what
+    /// it sets is set inside it, as in `while ((c = f()) != 0)`.
+    fn set_in_tests(&mut self) {
+        for k in 0..self.b.len() {
+            let x = &self.b[k];
+            let Out::If(_, yes, no) = x.out else { continue };
+            let back = [yes, no].into_iter().find(|t| *t != k && self.b[*t].start < x.start);
+            let Some(back) = back.filter(|_| !x.body.is_empty() && !self.done.contains(&k)) else { continue };
+            let jumped = |p: &usize| matches!(self.b[*p].out, Out::To(t) if t == k) && self.b[*p].start < self.b[back].start;
+            if !x.preds.iter().any(jumped) {
+                continue;
+            }
+            if let Some(whole) = self.with_sets(k) {
+                self.b[k].body.clear();
+                self.b[k].out = Out::If(whole, yes, no);
+            }
+        }
+    }
+
+    /// Several ways that give back one number go through one block, and that on to where every way out
+    /// goes: it gives the number back itself.
+    fn own_returns(&mut self) {
+        for k in 0..self.b.len() {
+            let Out::To(r) = self.b[k].out else { continue };
+            let Out::Return(Some(Expr::Var(v))) = &self.b[r].out else { continue };
+            if self.done.contains(&k) || self.b[k].preds.len() < 2 || !self.b[r].body.is_empty() || self.b[r].preds.len() < 2 {
+                continue;
+            }
+            let all: Vec<&Stmt> = self.b[k].body.iter().chain(self.edges.get(&(k, r)).into_iter().flatten()).collect();
+            if let [Stmt::Set(x, n @ Expr::Num(..))] = all[..]
+                && x == v
+            {
+                self.b[k].out = Out::Return(Some(n.clone()));
+                self.b[k].body.clear();
+                self.b[r].preds.retain(|p| *p != k);
+                self.edges.remove(&(k, r));
+            }
+        }
+    }
+
+    /// Give each way to a block one of its own.
+    fn part(&mut self, k: usize) {
+        let old = self.b[k].clone();
+        let reads = |b: &[Stmt], v: Var| {
+            let mut found = false;
+            each_expr(b, &mut |e| found |= *e == Expr::Var(v) || matches!(e, Expr::Local(x, _) | Expr::Stepped(x, _) if *x == v));
+            found
+        };
+        // Read nowhere but here, on any way.
+        let others: Vec<&Piece> = self.b.iter().enumerate().filter(|(j, _)| *j != k && !self.done.contains(j)).map(|(_, p)| p).collect();
+        let ends = |o: &Out, v: Var| {
+            let mut found = false;
+            if let Out::If(e, ..) | Out::Switch(e, _) | Out::Pick(e, ..) | Out::Return(Some(e)) = o {
+                e.each(&mut |e| found |= *e == Expr::Var(v));
+            }
+            found
+        };
+        let edges: Vec<Vec<Stmt>> = self.edges.values().cloned().collect();
+        let only = |v: Var| !others.iter().any(|p| reads(&p.body, v) || ends(&p.out, v)) && !edges.iter().any(|e| reads(e, v));
+        let mut new = Vec::new();
+        for (n, from) in old.preds.iter().enumerate() {
+            let mut own = old.clone();
+            own.preds = vec![*from];
+            own.start = 0xf000_0000 + ((self.b.len() + n) as u32) * 4;
+            let edge = self.edges.get(&(*from, k)).cloned().unwrap_or_default();
+            own.body = with_edge(edge, own.body, &mut own.out, &only);
+            new.push((*from, own));
+        }
+        let on = succs(&old.out);
+        for (from, own) in new {
+            let at = self.b.len();
+            self.edges.remove(&(from, k));
+            match &mut self.b[from].out {
+                Out::To(t) => *t = at,
+                Out::If(_, a, b) => [a, b].into_iter().filter(|t| **t == k).for_each(|t| *t = at),
+                Out::Switch(_, t) => t.iter_mut().filter(|t| **t == k).for_each(|t| *t = at),
+                Out::Pick(_, t, d) => t.iter_mut().map(|t| &mut t.1).chain([d]).filter(|t| **t == k).for_each(|t| *t = at),
+                _ => {}
+            }
+            for t in &on {
+                self.b[*t].preds.push(at);
+                if let Some(e) = self.edges.get(&(k, *t)).cloned() {
+                    self.edges.insert((at, *t), e);
+                }
+            }
+            self.b.push(own);
+        }
+        for t in on {
+            self.b[t].preds.retain(|p| *p != k);
+            self.edges.remove(&(k, t));
+        }
+        self.b[k].preds.clear();
+        self.b[k].out = Out::Stop;
+        self.b[k].body.clear();
+        self.done.insert(k);
+    }
 }
 
 impl Shaper<'_> {
@@ -462,7 +882,9 @@ impl Shaper<'_> {
                 out.push(Stmt::Continue);
                 return None;
             }
+            // A jump to what's written nowhere has the function refused.
             if self.budget == 0 {
+                out.push(Stmt::Goto(self.b[b].start));
                 return None;
             }
             self.budget -= 1;
@@ -536,6 +958,74 @@ impl Shaper<'_> {
         self.edges.get(&(a, b)).cloned().unwrap_or_default()
     }
 
+    /// Whether each way is one instruction done on a condition, one after the other, from a compiler
+    /// that writes the `else` first; and then where both go on, if they do.
+    fn both_done_on_a_condition(&self, b: usize, yes: usize, no: usize) -> Option<Option<usize>> {
+        let on = |a: u32| self.p.image.u32(a).map(|w| w >> 28).filter(|c| *c < 14);
+        let (x, y) = (self.b.get(no)?, self.b.get(yes)?);
+        let (p, q) = (on(x.start)?, on(y.start)?);
+        let alone = x.preds == [b] && y.preds == [b] && !self.done.contains(&no) && !self.done.contains(&yes);
+        if !self.elses_first || !alone || y.start != x.start + 4 || p ^ q != 1 || on(y.start + 4).is_some_and(|c| c == p || c == q) {
+            return None;
+        }
+        self.both_go(x, y)
+    }
+
+    /// Where both ways lead to a `return` of their own, one instruction each on opposite conditions, one
+    /// after the other: whether the first of them is where `yes` leads. The first is the source's first.
+    fn first_returned(&self, c: &Expr, yes: usize, no: usize) -> Option<bool> {
+        if !self.elses_first {
+            return None;
+        }
+        let last = |mut k: usize| {
+            let mut steps = 0;
+            while let Out::To(t) = self.b[k].out {
+                if self.done.contains(&k) || self.b[k].preds.len() != 1 || self.loops.contains_key(&k) || steps > 20 {
+                    return None;
+                }
+                (k, steps) = (t, steps + 1);
+            }
+            let own = matches!(self.b[k].out, Out::Return(_)) && self.b[k].preds.len() == 1 && !self.done.contains(&k);
+            own.then_some((k, steps))
+        };
+        let ((x, m), (y, n)) = (last(yes)?, last(no)?);
+        let (p, q) = (self.b[x].start, self.b[y].start);
+        let on = |a: u32| self.p.image.u32(a).map(|w| w >> 28).filter(|c| *c < 14);
+        if m + n == 0 || p.abs_diff(q) != 4 || on(p)? ^ on(q)? != 1 {
+            return None;
+        }
+        // Given back after the other, the number the test was for would still be there and not be set.
+        let gives = |k: usize, x: &Expr| matches!(&self.b[k].out, Out::Return(Some(e)) if e == x);
+        match c {
+            Expr::Bin(Bin::Eq, a, k) if matches!(**a, Expr::Var(_)) && gives(x, k) => Some(true),
+            Expr::Bin(Bin::Ne, a, k) if matches!(**a, Expr::Var(_)) && gives(y, k) => Some(false),
+            _ => Some(p < q),
+        }
+    }
+
+    /// Whether several instructions are done on a condition and leave, and then one on the opposite:
+    /// where there's more than one the source's `if` comes first.
+    fn first_is_longer(&self, b: usize, yes: usize, no: usize) -> Option<Option<usize>> {
+        let on = |a: u32| self.p.image.u32(a).map(|w| w >> 28).filter(|c| *c < 14);
+        let (x, y) = (self.b.get(no)?, self.b.get(yes)?);
+        let (p, q) = (on(x.start)?, on(y.start)?);
+        let alone = x.preds == [b] && y.preds == [b] && !self.done.contains(&no) && !self.done.contains(&yes);
+        let run = y.start > x.start + 4 && (x.start..y.start).step_by(4).all(|a| on(a) == Some(p));
+        if !self.elses_first || !alone || !run || p ^ q != 1 {
+            return None;
+        }
+        self.both_go(x, y)
+    }
+
+    /// Where two ways go on together, if they do; none when only one of them leaves.
+    fn both_go(&self, x: &Piece, y: &Piece) -> Option<Option<usize>> {
+        match (&x.out, &y.out) {
+            (Out::Return(_), Out::Return(_)) => Some(None),
+            (Out::To(s), Out::To(t)) if s == t => Some(Some(*t)),
+            _ => None,
+        }
+    }
+
     /// A branch to `yes`, falling through to `no`.
     fn branch(&mut self, b: usize, c: Expr, (yes, no): (usize, usize), around: &Around, out: &mut Vec<Stmt>) -> Option<usize> {
         // A bounds check before a jump table.
@@ -547,7 +1037,58 @@ impl Shaper<'_> {
             self.done.insert(no);
             return self.a_switch(b, &v, &to, Some((c, yes)), around, out);
         }
+        if let Some(t) = self.both_done_on_a_condition(b, yes, no) {
+            let (mut first, mut second) = (self.edge(b, no), self.edge(b, yes));
+            let inner = around.until(t);
+            self.walk(Some(no), &inner, &mut first);
+            self.walk(Some(yes), &inner, &mut second);
+            if ends(&second) {
+                out.push(Stmt::If(c, second, Vec::new()));
+                out.extend(first);
+            } else {
+                out.push(Stmt::If(c, second, first));
+            }
+            return t;
+        }
+        if let Some(yes_first) = self.first_returned(&c, yes, no) {
+            let sides = if yes_first { (c, yes, no) } else { (c.opposite(), no, yes) };
+            let (mut first, mut second) = (self.edge(b, sides.1), self.edge(b, sides.2));
+            self.walk(Some(sides.1), around, &mut first);
+            self.walk(Some(sides.2), around, &mut second);
+            if ends(&first) {
+                out.push(Stmt::If(sides.0, first, Vec::new()));
+                out.extend(second);
+            } else {
+                out.push(Stmt::If(sides.0, first, second));
+            }
+            return None;
+        }
+        if let Some(t) = self.first_is_longer(b, yes, no) {
+            let (mut first, mut second) = (self.edge(b, no), self.edge(b, yes));
+            let inner = around.until(t);
+            self.walk(Some(no), &inner, &mut first);
+            self.walk(Some(yes), &inner, &mut second);
+            if ends(&first) {
+                out.push(Stmt::If(c.opposite(), first, Vec::new()));
+                out.extend(second);
+            } else {
+                out.push(Stmt::If(c.opposite(), first, second));
+            }
+            return t;
+        }
         let (mut first, mut second) = (self.edge(b, no), self.edge(b, yes));
+        // The way out that tests before this one go to as well ([`Self::like`]) is written here.
+        let own = self.b[no].start;
+        if self.wanted.contains(&own) && first.is_empty() && self.b[no].preds == [b] && !self.done.contains(&no) {
+            let written = self.way_out(no).map(|(body, e)| (body.to_vec(), e.clone()));
+            if let Some((body, e)) = written {
+                self.done.insert(no);
+                let list = [vec![Stmt::Label(own)], body, vec![Stmt::Return(Some(e))]].concat();
+                out.push(Stmt::If(c.opposite(), list, Vec::new()));
+                out.extend(second);
+                return Some(yes);
+            }
+        }
         // `continue` or `break` by itself is a jump of its own.
         if self.plain
             && first.is_empty()
@@ -573,6 +1114,39 @@ impl Shaper<'_> {
             }
             out.push(Stmt::If(c, second, Vec::new()));
             out.extend(first);
+            return Some(no);
+        }
+        // A number several ways give back before the rest of the code was a `return` on each.
+        if self.elses_first {
+            let early = |r: usize, on: usize| {
+                let after = |k: usize| {
+                    let bare = matches!(self.b[k].out, Out::Return(_)) && self.b[k].body.is_empty();
+                    !bare && self.b[k].start > self.b[r].start && (k == on || self.dominates(on, k))
+                };
+                let number = matches!(self.b[r].out, Out::Return(Some(Expr::Num(..)) | None)) && self.b[r].body.is_empty();
+                number && self.b[r].preds.len() > 1 && !around.stops.contains(&on) && !around.leaves(on) && (0..self.b.len()).any(after)
+            };
+            let side = if early(yes, no) { Some((yes, no, true)) } else { early(no, yes).then_some((no, yes, false)) };
+            if let Some((r, on, taken)) = side
+                && let Out::Return(e) = self.b[r].out.clone()
+            {
+                let (mut own, rest) = if taken { (second, first) } else { (first, second) };
+                own.push(Stmt::Return(e));
+                out.push(Stmt::If(if taken { c } else { c.opposite() }, own, Vec::new()));
+                out.extend(rest);
+                return Some(on);
+            }
+        }
+        // Tests that go to a way out like one written further on, which only the last falls into, were
+        // one condition with that.
+        if self.together
+            && self.shares
+            && first.is_empty()
+            && second.is_empty()
+            && let Some(own) = self.like(b, no, yes)
+        {
+            self.wanted.insert(self.b[own].start);
+            out.push(Stmt::If(c, vec![Stmt::Goto(self.b[own].start)], Vec::new()));
             return Some(no);
         }
         // One that also ends this list is reached by saying nothing, which is no way out.
@@ -643,6 +1217,32 @@ impl Shaper<'_> {
         end
     }
 
+    /// What a block does and gives back that only leaves the function, by itself or by the one place all
+    /// ways out with the same result go to.
+    fn way_out(&self, k: usize) -> Option<(&[Stmt], &Expr)> {
+        let x = &self.b[k];
+        let end = match x.out {
+            Out::To(t) if x.body.is_empty() && !self.edges.contains_key(&(k, t)) => t,
+            _ => k,
+        };
+        let Out::Return(Some(e)) = &self.b[end].out else { return None };
+        self.cheap(end).then_some((self.b[end].body.as_slice(), e))
+    }
+
+    /// The first way out from `no` on that's the same as `yes`, and that a test falls into.
+    fn like(&self, b: usize, no: usize, yes: usize) -> Option<usize> {
+        let given = self.way_out(yes)?;
+        (b + 1..yes).find(|k| {
+            let x = &self.b[*k];
+            let falls = |p: &usize| matches!(self.b[*p].out, Out::If(_, y, n) if n == *k && y != *k);
+            self.way_out(*k) == Some(given)
+                && matches!(x.preds.as_slice(), [p] if falls(p))
+                && !self.done.contains(k)
+                && self.dominates(no, *k)
+                && !self.edges.contains_key(&(x.preds[0], *k))
+        })
+    }
+
     /// Whether a branch goes to a way out of its own, and the other way ends in one too that says more
     /// than which value it is.
     fn turns_out(&self, b: usize, (yes, no): (usize, usize), around: &Around) -> bool {
@@ -684,7 +1284,9 @@ impl Shaper<'_> {
             let c = if yes == h { c } else { c.opposite() };
             let mut body = Vec::new();
             if latch != h {
-                let next = self.b[latch].body.is_empty().then_some(latch);
+                // What's done on the way back would be left out by a `continue`.
+                let bare = self.edge(latch, h).is_empty() || !(self.together || self.p.object || self.p.wide);
+                let next = (bare && self.b[latch].body.is_empty()).then_some(latch);
                 let mut inner = around.inside(next, follow, Some(h));
                 if next.is_none() {
                     inner.stops.push(latch);
@@ -887,7 +1489,9 @@ impl Shaper<'_> {
         out: &mut Vec<Stmt>,
     ) -> Option<usize> {
         let inside = around.header.and_then(|h| self.loops.get(&h));
-        let join = self.joins[b].filter(|j| inside.is_none_or(|l| l.blocks.contains(j) || Some(*j) == l.follow));
+        // A test in front of the choice only goes on to it.
+        let last = self.joins[b].filter(|j| self.b[*j].preds == [b] && matches!(self.b[*j].out, Out::Switch(..))).unwrap_or(b);
+        let join = self.joins[last].filter(|j| inside.is_none_or(|l| l.blocks.contains(j) || Some(*j) == l.follow));
         let join = self.common(b, &cases, default, join).or(join);
         let mut order: Vec<usize> = cases.keys().copied().collect();
         if let Some(d) = default.filter(|d| Some(*d) != join) {
@@ -919,8 +1523,9 @@ impl Shaper<'_> {
                 None => k += 1,
             }
         }
+        let on = !all_leave(&list);
         out.push(Stmt::Switch(value, list));
-        join
+        join.filter(|_| on)
     }
 }
 
@@ -981,6 +1586,19 @@ fn limit(c: &Expr) -> Option<i64> {
         },
         _ => None,
     }
+}
+
+/// Whether every case of a `switch` leaves some other way than to what comes after it.
+fn all_leave(list: &[Case]) -> bool {
+    fn breaks(b: &[Stmt]) -> bool {
+        b.iter().any(|s| match s {
+            Stmt::Break => true,
+            Stmt::If(_, a, b) => breaks(a) || breaks(b),
+            _ => false,
+        })
+    }
+    let last = |b: &[Stmt]| b.is_empty() || ends(b);
+    list.iter().any(|c| c.default) && list.iter().all(|c| last(&c.body) && !breaks(&c.body)) && list.last().is_some_and(|c| !c.body.is_empty())
 }
 
 /// Whether nothing after these statements runs.

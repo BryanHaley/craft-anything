@@ -3,7 +3,7 @@
 
 use crate::raise::{Out, Piece, Raised};
 use crate::structure::ends;
-use crate::tree::{Bin, Expr, INT, Loop, Stmt, Ty, Var, each_body_mut};
+use crate::tree::{Bin, Expr, INT, Loop, Stmt, Ty, Un, Var, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A name for a new block made from another: jumps go by them.
@@ -101,6 +101,14 @@ fn canon(e: &Expr) -> Expr {
             Expr::Bin(Bin::Mul, a, _) if matches!(*a, Expr::Num(0, _)) => *a,
             x => x,
         };
+        // More than none, without a sign, is any at all.
+        let none = |e: &Expr| matches!(e, Expr::Num(0, _)) || matches!(e, Expr::Cast(_, z) if matches!(**z, Expr::Num(0, _)));
+        if let Expr::Bin(Bin::Lt, a, b) = x
+            && let Expr::Cast(Ty::Int(4, false), n) = &**b
+            && none(a)
+        {
+            *x = Expr::bin(Bin::Ne, (**n).clone(), Expr::num(0));
+        }
     });
     e
 }
@@ -119,11 +127,14 @@ fn first_test(guard: &Expr, again: &Expr, sets: &[(Var, Expr)], body: &[Stmt]) -
     if entry == asked || shifted(&guard, &entry, body) {
         return Some(if entry == asked { again.clone() } else { guard });
     }
+    // One that asks for less, and is left before anything's done, had two tests: Visual C++ makes other
+    // code of `for (; a;) { if (b) break;`.
+    let left = matches!(again, Expr::Bin(Bin::Lt | Bin::Gt, ..)) && matches!(body.first(), Some(Stmt::If(_, out, _)) if matches!(out[..], [Stmt::Break]));
     for (v, e) in sets.iter().rev() {
         entry = canon(&with(&entry, *v, e));
         asked = canon(&with(&asked, *v, e));
         if entry == asked || entry == guard {
-            return Some(again.clone());
+            return (!left || !matches!(entry, Expr::Bin(Bin::Ne, ..))).then(|| again.clone());
         }
     }
     // Counted up to a number: "not there yet" is "less" when it starts below it.
@@ -407,6 +418,430 @@ fn in_step(b: &[Stmt], k: usize, any: bool) -> Option<(usize, Var, Expr)> {
     None
 }
 
+/// What comes after a `switch` that some cases leave the function from, when it goes by what each of the
+/// others set, was at the end of each of those: the compiler makes one of endings that are alike.
+pub fn own_tails(b: &mut Vec<Stmt>) {
+    let Some(k) = b.iter().rposition(|s| matches!(s, Stmt::Switch(..))) else { return };
+    let tail: Vec<Stmt> = b[k + 1..].to_vec();
+    let simple = |s: &Stmt| matches!(s, Stmt::Store(..) | Stmt::Set(..) | Stmt::Return(_));
+    if tail.is_empty() || tail.len() > 4 || !tail.iter().all(simple) {
+        return;
+    }
+    let mut looked = BTreeSet::new();
+    each_expr(&tail, &mut |x| {
+        if let Expr::Var(v) = x {
+            looked.insert(*v);
+        }
+    });
+    let Stmt::Switch(_, cases) = &mut b[k] else { return };
+    let last = cases.len().saturating_sub(1);
+    // Each case that goes on to it, and whether any goes anywhere else.
+    let (mut on, mut away) = (Vec::new(), false);
+    for (n, c) in cases.iter().enumerate() {
+        let inner = c.body.iter().take(c.body.len().saturating_sub(1)).chain(c.body.last().filter(|s| !matches!(s, Stmt::Break)));
+        let mut breaks = false;
+        for s in inner {
+            each_stmt(std::slice::from_ref(s), &mut |s| breaks |= matches!(s, Stmt::Break));
+        }
+        if breaks {
+            return;
+        }
+        match c.body.last() {
+            Some(Stmt::Break) => on.push(n),
+            Some(Stmt::Return(_)) => away = true,
+            _ if n == last && !ends(&c.body) => on.push(n),
+            _ => {}
+        }
+    }
+    let sets = |n: &usize| cases[*n].body.iter().any(|s| matches!(s, Stmt::Set(v, _) if looked.contains(v)));
+    if !away || on.len() < 2 || !on.iter().all(sets) {
+        return;
+    }
+    let returns = matches!(tail.last(), Some(Stmt::Return(_)));
+    for n in on {
+        let body = &mut cases[n].body;
+        if matches!(body.last(), Some(Stmt::Break)) {
+            body.pop();
+        }
+        body.extend(tail.iter().cloned());
+        if !returns {
+            body.push(Stmt::Break);
+        }
+    }
+    if !returns {
+        // Nothing comes after it now.
+        for c in cases.iter_mut() {
+            if let Some(s @ Stmt::Return(None)) = c.body.last_mut() {
+                *s = Stmt::Break;
+            }
+        }
+    }
+    b.truncate(k + 1);
+}
+
+/// A variable that's always set just before the one statement that takes it stands for what it's set
+/// to. With `late`, a store may have been moved behind others that have nothing to do with it.
+pub fn own_values(body: &mut Vec<Stmt>, late: bool) {
+    let mut total: BTreeMap<Var, usize> = BTreeMap::new();
+    each_expr(body, &mut |x| {
+        if let Expr::Var(v) | Expr::Local(v, _) = x {
+            *total.entry(*v).or_default() += 1;
+        }
+    });
+    // How often each is taken so, and whether it's ever past a store.
+    let mut near: BTreeMap<Var, (usize, bool)> = BTreeMap::new();
+    each_body_mut(body, &mut |b| {
+        for k in 0..b.len() {
+            if let Some((v, j)) = taken_after(b, k, late) {
+                let n = near.entry(v).or_default();
+                *n = (n.0 + 1, n.1 || b[k..j].iter().any(|s| matches!(s, Stmt::Store(..))));
+            }
+        }
+    });
+    let mine = |v: &Var| near.get(v).is_some_and(|n| (n.0 > 1 || n.1) && total.get(v) == Some(&n.0));
+    each_body_mut(body, &mut |b| {
+        let mut k = 0;
+        while k < b.len() {
+            let Some((v, j)) = taken_after(b, k, late).filter(|t| mine(&t.0)) else {
+                k += 1;
+                continue;
+            };
+            let Stmt::Set(_, e) = b.remove(k) else { return };
+            for x in b[j - 1].exprs_mut() {
+                *x = with(x, v, &e);
+            }
+            if b[k..j - 1].iter().any(|s| matches!(s, Stmt::Store(..))) {
+                let s = b.remove(j - 1);
+                b.insert(k, s);
+            }
+        }
+    });
+}
+
+/// The variable set at `k`, and the statement after it that takes it once.
+fn taken_after(b: &[Stmt], k: usize, late: bool) -> Option<(Var, usize)> {
+    let Stmt::Set(v, e) = &b[k] else { return None };
+    let calm = plain(e);
+    let used = |s: &Stmt| {
+        let mut n = 0;
+        s.exprs().iter().for_each(|x| x.each(&mut |x| n += usize::from(uses_itself(x, *v))));
+        n
+    };
+    let mut stores: Vec<&Expr> = Vec::new();
+    for (j, s) in b.iter().enumerate().skip(k + 1) {
+        match (used(s), s) {
+            (1, Stmt::Store(_, to, x, _)) if !stores.is_empty() => {
+                let own = *x == Expr::Var(*v) && stores.iter().all(|o| beside(o, to));
+                return own.then_some((*v, j));
+            }
+            (1, Stmt::Store(..) | Stmt::Do(_) | Stmt::Return(_)) => return Some((*v, j)),
+            (0, Stmt::Set(w, x)) if *w != *v && stores.is_empty() && !uses(e, *w) && still(x) && (calm || matches!(x, Expr::Num(..) | Expr::Var(_))) => {}
+            (0, Stmt::Store(_, to, Expr::Num(..), _)) if late => stores.push(to),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Working it out reads no memory and calls nothing.
+fn still(e: &Expr) -> bool {
+    let mut found = !plain(e);
+    e.each(&mut |x| found |= matches!(x, Expr::At(..)));
+    !found
+}
+
+/// Whether two places are different members of one thing.
+fn beside(a: &Expr, b: &Expr) -> bool {
+    let apart = |e: &Expr| match e {
+        Expr::Bin(Bin::Add, x, n) if matches!(**n, Expr::Num(..)) => ((**x).clone(), if let Expr::Num(n, _) = **n { n } else { 0 }),
+        e => (e.clone(), 0),
+    };
+    let ((x, n), (y, m)) = (apart(a), apart(b));
+    x == y && (n - m).abs() >= 4
+}
+
+/// A variable that every way sets and only one store takes is the store of a choice: SGI's compilers
+/// keep a variable in a register of its own, and a choice where the store finds it.
+pub fn chosen(body: &mut Vec<Stmt>) {
+    fn value(b: &[Stmt], v: Var) -> Option<Expr> {
+        match b {
+            [Stmt::Set(x, e)] if *x == v => Some(e.clone()),
+            [Stmt::If(c, yes, no)] => Some(Expr::Choose(Box::new(c.clone()), Box::new(value(yes, v)?), Box::new(value(no, v)?))),
+            _ => None,
+        }
+    }
+    let mut total: BTreeMap<Var, usize> = BTreeMap::new();
+    each_expr(body, &mut |x| {
+        if let Expr::Var(v) | Expr::Local(v, _) = x {
+            *total.entry(*v).or_default() += 1;
+        }
+    });
+    each_body_mut(body, &mut |b| {
+        for k in (1..b.len()).rev() {
+            let Stmt::Store(_, _, Expr::Var(v), _) = &b[k] else { continue };
+            let Some(e) = value(&b[k - 1..k], *v).filter(|e| matches!(e, Expr::Choose(..)) && total.get(v) == Some(&1)) else { continue };
+            if let Stmt::Store(_, _, x, _) = &mut b[k] {
+                *x = e;
+            }
+            b.remove(k - 1);
+            return;
+        }
+    });
+}
+
+/// See [`crate::language::Habits::regroups`]: the number goes with the other one of the two.
+pub fn regrouped(e: &mut Expr) {
+    // One with a number added, or its bits put in, and that number.
+    let apart = |x: &Expr, o: Bin| match x {
+        Expr::Bin(p, a, n) if matches!(**n, Expr::Num(..)) && !fixed(a) && (*p == o || (o, *p) == (Bin::Add, Bin::Sub)) => {
+            Some((*p, (**a).clone(), (**n).clone()))
+        }
+        _ => None,
+    };
+    let Expr::Bin(o @ (Bin::Add | Bin::Or | Bin::Xor), x, y) = &*e else { return };
+    if fixed(x) || fixed(y) {
+        return;
+    }
+    let new = match (apart(x, *o), apart(y, *o)) {
+        (Some((p, a, n)), None) => Expr::bin(*o, a, Expr::bin(p, (**y).clone(), n)),
+        (None, Some((p, b, n))) => Expr::bin(*o, Expr::bin(p, (**x).clone(), n), b),
+        _ => return,
+    };
+    *e = new;
+}
+
+/// Whether it's a number, or an address that is one.
+fn fixed(e: &Expr) -> bool {
+    match e {
+        Expr::Num(..) | Expr::Real(..) | Expr::Local(..) => true,
+        Expr::Cast(_, x) => fixed(x),
+        e => e.is_address(),
+    }
+}
+
+/// Where a function says whether two fractions are the same, there's another for whether they differ:
+/// the one asked is what the source had, and with it which way comes first. Such comparisons come as
+/// casts, so that their opposites can be told from them.
+pub fn asked(body: &mut Vec<Stmt>) {
+    let mine = |e: &Expr| matches!(e, Expr::Un(Un::No, x) if matches!(&**x, Expr::Cast(t, c) if *t == INT && matches!(**c, Expr::Bin(Bin::Eq | Bin::Ne, ..))));
+    first_asked(body, None, &mine);
+    each_expr_mut(body, &mut |e| match e {
+        Expr::Cast(t, c) if *t == INT && matches!(**c, Expr::Bin(Bin::Eq | Bin::Ne, ..)) => *e = std::mem::replace(&mut **c, Expr::num(0)),
+        Expr::Un(Un::No, c) if matches!(**c, Expr::Bin(Bin::Eq | Bin::Ne, ..)) => *e = std::mem::replace(&mut **c, Expr::num(0)).opposite(),
+        _ => {}
+    });
+}
+
+/// The same for one list of statements, which `then` comes after.
+fn first_asked(b: &mut Vec<Stmt>, then: Option<Stmt>, mine: &dyn Fn(&Expr) -> bool) {
+    let mut k = 0;
+    while k < b.len() {
+        let after = match &b[k + 1..] {
+            [] => then.clone(),
+            [s @ Stmt::Return(_)] => Some(s.clone()),
+            _ => None,
+        };
+        let inner = if matches!(b[k], Stmt::If(..)) { after.clone() } else { None };
+        for l in b[k].bodies_mut() {
+            first_asked(l, inner.clone(), mine);
+        }
+        let rest = k + 1 < b.len() && ends(&b[k + 1..]) && !b[k + 1..].iter().any(|s| matches!(s, Stmt::Label(_)));
+        let last = k + 1 == b.len();
+        k += 1;
+        let Stmt::If(c, yes, no) = &mut b[k - 1] else { continue };
+        if !mine(c) || no.is_empty() && !(ends(yes) && (rest || last && after.is_some())) {
+            continue;
+        }
+        let Expr::Un(_, x) = std::mem::replace(c, Expr::num(0)) else { continue };
+        *c = *x;
+        if !no.is_empty() {
+            std::mem::swap(yes, no);
+            continue;
+        }
+        let own = std::mem::take(yes);
+        let away = if last { after.into_iter().collect() } else { b.split_off(k) };
+        if let Stmt::If(_, yes, _) = &mut b[k - 1] {
+            *yes = away;
+        }
+        b.extend(own);
+    }
+}
+
+/// `if (a) goto l; v = e; if (b) { l: return x; }` is `if (a || b) return x;`, where what's worked out
+/// between the tests can be part of the second.
+pub fn either(body: &mut Vec<Stmt>) {
+    let mut more = true;
+    while more {
+        more = false;
+        let mut total: BTreeMap<Var, usize> = BTreeMap::new();
+        each_expr(body, &mut |x| {
+            if let Expr::Var(v) | Expr::Local(v, _) = x {
+                *total.entry(*v).or_default() += 1;
+            }
+        });
+        each_body_mut(body, &mut |b| {
+            if more {
+                return;
+            }
+            let Some((k, j, sets)) = (0..b.len()).rev().find_map(|k| joined(b, k, &total)) else { return };
+            let mut rest = b.split_off(j);
+            for (v, e) in sets.iter().rev() {
+                each_expr_mut(&mut rest, &mut |x| {
+                    if *x == Expr::Var(*v) {
+                        *x = e.clone();
+                    }
+                });
+            }
+            if let (Some(Stmt::If(second, ..)), Some(Stmt::If(first, ..))) = (rest.first_mut(), b.get(k)) {
+                *second = Expr::bin(Bin::Either, first.clone(), second.clone());
+            }
+            b.truncate(k);
+            b.append(&mut rest);
+            more = true;
+        });
+    }
+}
+
+/// `if (a) { if (b) x; } else x;` is `if (!a || b) x;`: only one test for both has one place to go to.
+pub fn two_ways(body: &mut Vec<Stmt>) {
+    let bare = |b: &[Stmt]| b.iter().filter(|s| !matches!(s, Stmt::Label(_))).cloned().collect::<Vec<_>>();
+    let labels = |b: &[Stmt]| {
+        let mut any = false;
+        each_stmt(b, &mut |s| any |= matches!(s, Stmt::Label(_)));
+        any
+    };
+    each_body_mut(body, &mut |b| {
+        for s in b {
+            let Stmt::If(a, yes, no) = s else { continue };
+            let inner = |x: &[Stmt], other: &[Stmt]| match x {
+                [Stmt::If(c, y, n)] if n.is_empty() && !y.is_empty() && bare(y) == bare(other) => Some((c.clone(), y.clone())),
+                _ => None,
+            };
+            // The one with a place in it that's jumped to is kept.
+            let (first, second, one) = if let Some((c, y)) = inner(yes, no) {
+                (a.clone().opposite(), c, if labels(no) { std::mem::take(no) } else { y })
+            } else if let Some((c, y)) = inner(no, yes) {
+                (a.clone(), c, if labels(yes) { std::mem::take(yes) } else { y })
+            } else {
+                continue;
+            };
+            *s = Stmt::If(Expr::bin(Bin::Either, first, second), one, Vec::new());
+        }
+    });
+}
+
+/// A statement made of two or more values that both ways to it set, each only for it, was at the end
+/// of both: the compiler makes one of endings that are alike.
+pub fn own_endings(body: &mut Vec<Stmt>) {
+    let mut total: BTreeMap<Var, usize> = BTreeMap::new();
+    each_expr(body, &mut |x| {
+        if let Expr::Var(v) | Expr::Local(v, _) = x {
+            *total.entry(*v).or_default() += 1;
+        }
+    });
+    each_body_mut(body, &mut |b| {
+        for k in (1..b.len()).rev() {
+            let Stmt::Store(_, to, from, _) = &b[k] else { continue };
+            let Stmt::If(_, yes, no) = &b[k - 1] else { continue };
+            let mut parts = BTreeSet::new();
+            for e in [to, from] {
+                e.each(&mut |x| {
+                    if let Expr::Var(v) = x {
+                        parts.insert(*v);
+                    }
+                });
+            }
+            // What each way sets last.
+            let last = |way: &[Stmt]| -> BTreeSet<Var> {
+                let sets = way.iter().rev().map_while(|s| if let Stmt::Set(v, e) = s { plain(e).then_some(*v) } else { None });
+                sets.take_while(|v| parts.contains(v)).collect()
+            };
+            let (x, y) = (last(yes), last(no));
+            if x.len() < 2 || x != y || !x.iter().all(|v| total.get(v) == Some(&1)) {
+                continue;
+            }
+            let end = b.remove(k);
+            for way in b[k - 1].bodies_mut() {
+                let sets = way.split_off(way.len() - x.len());
+                let mut end = end.clone();
+                for s in &sets {
+                    if let Stmt::Set(v, e) = s {
+                        end.exprs_mut().into_iter().for_each(|x| *x = with(x, *v, e));
+                    }
+                }
+                way.push(end);
+            }
+        }
+    });
+}
+
+/// Where two tests for one way out are, and what's set between them.
+type Joined = (usize, usize, Vec<(Var, Expr)>);
+
+/// The second of two tests for one way out, and what's set between them, when each of those can be
+/// worked out where it's used instead.
+fn joined(b: &[Stmt], k: usize, total: &BTreeMap<Var, usize>) -> Option<Joined> {
+    let Stmt::If(_, to, no) = &b[k] else { return None };
+    let ([Stmt::Goto(l)], []) = (to.as_slice(), no.as_slice()) else { return None };
+    let mut sets = Vec::new();
+    for (j, s) in b.iter().enumerate().skip(k + 1) {
+        match s {
+            Stmt::Label(_) => {}
+            Stmt::Set(v, e) if plain(e) => sets.push((*v, e.clone())),
+            Stmt::If(_, to, no) if no.is_empty() => {
+                let here = match to.as_slice() {
+                    [Stmt::Goto(m)] => m == l,
+                    [Stmt::Label(m), between @ .., Stmt::Return(_)] => m == l && between.iter().all(|s| matches!(s, Stmt::Label(_))),
+                    _ => false,
+                };
+                // Something else comes in between.
+                let labels = b[k + 1..j].iter().any(|s| matches!(s, Stmt::Label(_)));
+                return (here && !labels && sets.iter().all(|(v, e)| stays(&b[k + 1..], *v, e, total.get(v)))).then_some((k, j, sets));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Working it out takes no jump and does nothing else.
+fn plain(e: &Expr) -> bool {
+    let mut found = parts(e);
+    e.each(&mut |x| found |= matches!(x, Expr::Call(_) | Expr::Made(..) | Expr::Choose(..)));
+    !found
+}
+
+/// Whether a value can be worked out again at each use of the variable, which are so many and all
+/// here: nothing changes what it's made of before the last.
+fn stays(rest: &[Stmt], v: Var, e: &Expr, total: Option<&usize>) -> bool {
+    let (mut sets, mut count, mut changed) = (0, 0, false);
+    for s in rest {
+        let one = std::slice::from_ref(s);
+        let (mut found, mut quiet) = (0, true);
+        each_expr(one, &mut |x| {
+            found += usize::from(uses_itself(x, v));
+            quiet &= !matches!(x, Expr::Call(_) | Expr::Made(..));
+        });
+        each_stmt(one, &mut |s| match s {
+            Stmt::Set(x, _) if *x == v => sets += 1,
+            Stmt::Set(x, _) => quiet &= !uses(e, *x),
+            Stmt::Store(..) | Stmt::CopyAll(..) | Stmt::CopySteps(..) | Stmt::Scope(..) | Stmt::Give(_) => quiet = false,
+            _ => {}
+        });
+        // What a plain statement changes comes after it used the value.
+        if found > 0 && (changed || !quiet && !matches!(s, Stmt::Set(_, x) if plain(x))) {
+            return false;
+        }
+        count += found;
+        changed |= !quiet;
+    }
+    sets == 1 && total == Some(&count)
+}
+
+fn uses_itself(x: &Expr, v: Var) -> bool {
+    matches!(x, Expr::Var(y) | Expr::Local(y, _) if *y == v)
+}
+
 /// Values a variable already has aren't put there again: a compiler gives a constant's register
 /// its value once, before the ways part that need it.
 pub fn repeats(body: &mut Vec<Stmt>) {
@@ -642,11 +1077,15 @@ pub fn unfit(body: &[Stmt], vars: &[crate::tree::Slot]) -> Option<&'static str> 
     if !jumps.is_subset(&labels) {
         return Some("a jump to code that has no place in it");
     }
-    let mut bits = false;
+    let (mut bits, mut unset) = (false, false);
     crate::tree::each_expr(body, &mut |e| {
+        unset |= matches!(e, Expr::Call(c) if c.who == crate::tree::Who::Named(crate::raise::UNSET));
         if let Expr::Bin(Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::Shr | Bin::Rem, a, b) = e {
             bits |= a.ty(vars).is_float() || b.ty(vars).is_float();
         }
     });
+    if unset {
+        return Some("a value that isn't there when it's needed");
+    }
     bits.then_some("a fraction's bits worked on as a number's")
 }

@@ -471,7 +471,12 @@ impl Ssa {
         // Whether a sum is some number may have been asked of what's added to.
         if let (None, Some(c), Some(e)) = (p.sign, self.constant(p.y), self.constant(q.y)) {
             let sum = self.node(q.x);
-            let added = (sum.kind == Kind::Op(OpCode::Int(IntOp::Add)) && self.resolve(sum.ins[0]) == p.x).then(|| self.constant(sum.ins[1])).flatten();
+            let by = if sum.ins.first().is_some_and(|x| self.resolve(*x) == p.x) { sum.ins.get(1).and_then(|c| self.constant(*c)) } else { None };
+            let added = match sum.kind {
+                Kind::Op(OpCode::Int(IntOp::Add)) => by,
+                Kind::Op(OpCode::Int(IntOp::Subtract)) => by.map(u64::wrapping_neg),
+                _ => None,
+            };
             if added.is_some_and(|d| c.wrapping_add(d) & mask(sum.size) == e) {
                 (p.x, p.y) = (q.x, q.y);
             }

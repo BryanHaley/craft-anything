@@ -16,6 +16,57 @@ pub fn find(s: &mut Ssa) {
     }
 }
 
+/// `strlen` where registers have eight bytes: a number that starts one below zero counts up to the zero.
+pub fn counted(s: &mut Ssa) {
+    let mut some = false;
+    for h in 0..s.blocks.len() {
+        some |= count(s, h);
+    }
+    if some {
+        s.settle();
+    }
+}
+
+fn count(s: &mut Ssa, h: usize) -> bool {
+    let End::If { cond, yes, no } = s.blocks[h].end else { return false };
+    let (out, goes) = if yes == h { (no, IntOp::NotEqual) } else { (yes, IntOp::Equal) };
+    let ([load], [phi]) = (&s.blocks[h].effects[..], &s.blocks[h].phis[..]) else { return false };
+    let (load, phi, c) = (s.resolve(*load), s.resolve(*phi), s.node(cond));
+    let l = s.node(load);
+    let tests = c.kind == Kind::Op(OpCode::Int(goes)) && s.resolve(c.ins[0]) == load && s.constant(c.ins[1]) == Some(0);
+    if !tests || out == h || (yes != h && no != h) || l.kind != Kind::Load || l.size != 1 {
+        return false;
+    }
+    let steps = |k: &Id| s.resolve(*k) == *k && past(s, *k, 1) == Some(phi);
+    let Some(next) = (0..s.nodes.len() as Id).find(steps) else { return false };
+    let Some((first, before)) = start(s, h, phi, next) else { return false };
+    let place = s.node(l.ins[0]);
+    let [a, b] = place.ins[..] else { return false };
+    let (a, b) = (s.resolve(a), s.resolve(b));
+    let from = if a == next { b } else { a };
+    let sum = place.kind == Kind::Op(OpCode::Int(IntOp::Add)) && (a == next || b == next);
+    if !sum || s.constant(first) != Some(u64::MAX) || s.node(from).block as usize == h {
+        return false;
+    }
+    // Nothing else may look at what goes round.
+    let live = s.live();
+    let sees = |k: usize| s.nodes[k].ins.iter().map(|i| s.resolve(*i)).any(|i| i == phi && k as Id != next || i == load && k as Id != s.resolve(cond));
+    if (0..live.len()).any(|k| live[k] && s.moved[k] == k as Id && sees(k)) {
+        return false;
+    }
+    let (at, addr) = (l.at, l.addr);
+    let n = s.raw(Kind::Text(Text::Length), vec![from], 8, addr, h as u32);
+    s.nodes[n as usize].at = at;
+    s.moved[next as usize] = n;
+    let b = &mut s.blocks[h];
+    b.effects = vec![n];
+    b.phis.clear();
+    b.preds = vec![before];
+    b.succs = vec![out];
+    b.end = End::To(out);
+    true
+}
+
 /// `x + n` for one `x`: the `x`.
 fn past(s: &Ssa, id: Id, n: u64) -> Option<Id> {
     let e = s.node(id);

@@ -42,7 +42,28 @@ pub fn known(name: &str) -> Option<Known> {
     let of = |n: &str| {
         TABLE.split([';', '\n']).filter_map(|e| e.split_once(' ')).find(|e| e.0 == n).map(|(name, signature)| Known { name, signature, short: false })
     };
-    of(name).or_else(|| of(name.strip_prefix('_')?))
+    of(name).or_else(|| of(name.strip_prefix('_')?)).or_else(|| of_arm(name))
+}
+
+/// What ARM's compilers call where the source has one of these and does nothing with what it gives
+/// back: that's for whole words also, and gives nothing.
+fn of_arm(name: &str) -> Option<Known> {
+    let (name, signature) = match name.strip_suffix("_w").unwrap_or(name) {
+        "__rt_memcpy" => ("memcpy", "vpPu"),
+        "__rt_memmove" => ("memmove", "vpPu"),
+        "__rt_memset" => ("memset", "vpiu"),
+        CLEARS => (CLEARS, "vpu"),
+        _ => return None,
+    };
+    Some(Known { name, signature, short: false })
+}
+
+/// What ARM's compilers call for a `memset` with nothing.
+pub const CLEARS: &str = "__rt_memclr";
+
+/// Whether a function gives new memory.
+pub fn allots(name: &str) -> bool {
+    matches!(name.trim_start_matches('_'), "malloc" | "calloc")
 }
 
 /// Whether what a function gives back is seldom looked at.
@@ -100,11 +121,17 @@ impl Known {
     }
 
     pub fn gives_pointer(self) -> bool {
-        self.letters().next().is_some_and(|c| matches!(c, 'p' | 's'))
+        // As it's declared.
+        let own = known(self.name).unwrap_or(self);
+        own.letters().next().is_some_and(|c| matches!(c, 'p' | 's'))
     }
 
     /// Its declaration, given how a size and a number of eight bytes are spelled.
     pub fn declared(self, size: &str, long: &str, attributes: bool) -> String {
+        // As the source has it, whatever the compiler called instead.
+        if let Some(own) = known(self.name).filter(|k| k.signature != self.signature) {
+            return own.with_words(self.short).declared(size, long, attributes);
+        }
         let one = |c: char| if c == 'q' { long.to_string() } else { spelled(c, size).to_string() };
         let mut all = self.letters().map(one);
         let gives = all.next().unwrap_or_default();

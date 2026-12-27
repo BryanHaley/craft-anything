@@ -14,6 +14,7 @@ use craft_anything_decompile::rest;
 use craft_anything_platform::sync::{Mutex, MutexGuard};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
@@ -77,7 +78,12 @@ fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[
         busy().retain(|b| b.0 != file);
         written
     };
-    let first = timed(&|| any.decompile(&l));
+    // `SAMPLES_ONLY=name,name` for a look at a few of a big program's.
+    let only = std::env::var("SAMPLES_ONLY").ok();
+    let first = timed(&|| match &only {
+        Some(o) => any.decompile_some(&l, &|e| o.split(',').any(|n| n == name(e))),
+        None => any.decompile(&l),
+    });
     let run = Tries { maker, any: &any, lifter: &l, flags, cpp: plus };
     let (mut done, mut sources) = run.compare(first, &name, out);
     // One more try for those that didn't come out the same.
@@ -112,6 +118,33 @@ fn source_name(function: &str) -> String {
     format!("{safe}.c")
 }
 
+/// Compile, but for what was compiled before: with `SAMPLES_CACHE`, a folder, each object is kept there
+/// under what its compiler, flags and text come to, so a second run only compiles what's written anew.
+fn compiled(maker: &Maker, units: &[Unit], flags: &[String], work: &Path) -> Vec<Result<Vec<u8>, String>> {
+    let Some(folder) = std::env::var_os("SAMPLES_CACHE").map(PathBuf::from) else { return maker.compile(units, flags, work) };
+    let _ = std::fs::create_dir_all(&folder);
+    let place = |u: &Unit| {
+        let sum = |salt: u8| {
+            let mut h = DefaultHasher::new();
+            (salt, &maker.id, flags, u.cpp, &u.text).hash(&mut h);
+            h.finish()
+        };
+        folder.join(format!("{:016x}{:016x}.o", sum(1), sum(2)))
+    };
+    let mut out: Vec<Option<Result<Vec<u8>, String>>> = units.iter().map(|u| std::fs::read(place(u)).ok().map(Ok)).collect();
+    let missing: Vec<usize> = (0..units.len()).filter(|k| out[*k].is_none()).collect();
+    let new: Vec<Unit> = missing.iter().map(|k| Unit { text: units[*k].text.clone(), cpp: units[*k].cpp }).collect();
+    if !new.is_empty() {
+        for (k, m) in missing.into_iter().zip(maker.compile(&new, flags, work)) {
+            if let Ok(b) = &m {
+                let _ = std::fs::write(place(&units[k]), b);
+            }
+            out[k] = Some(m);
+        }
+    }
+    out.into_iter().map(|m| m.unwrap_or(Err("not compiled".into()))).collect()
+}
+
 /// What every try at a file has in common.
 struct Tries<'a> {
     maker: &'a Maker,
@@ -131,13 +164,13 @@ impl Tries<'_> {
         let _ = std::fs::create_dir_all(out);
         let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: plus })).collect();
         let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
-        let mut made = maker.compile(&units, flags, &out.join("work"));
+        let mut made = compiled(maker, &units, flags, &out.join("work"));
         // One that doesn't compile with its callees may alone.
         let fine: Vec<usize> = (0..written.len()).filter(|k| written[*k].text.is_ok()).collect();
         let again: Vec<usize> = (0..made.len()).filter(|k| made[*k].is_err() && written[fine[*k]].alone.is_some()).collect();
         let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: plus })).collect();
         if !units.is_empty() {
-            for (k, m) in again.into_iter().zip(maker.compile(&units, flags, &out.join("work"))) {
+            for (k, m) in again.into_iter().zip(compiled(maker, &units, flags, &out.join("work"))) {
                 made[k] = m;
             }
         }
@@ -152,6 +185,9 @@ impl Tries<'_> {
                     let mut text = text;
                     match made.next().unwrap_or(Err("not compiled".into())) {
                         Err(e) => d.why = format!("doesn't compile: {}", first_line(&e)),
+                        Ok(b) if std::env::var_os("SAMPLES_KEEP").is_some() && std::fs::write(file.with_extension("o"), &b).is_err() => {
+                            d.why = "its object can't be kept".into();
+                        }
                         Ok(b) => match laid::read(&b).ok().and_then(|l| l.into_iter().next()) {
                             None => d.why = "its object can't be read".into(),
                             Some(m) => {
@@ -209,25 +245,78 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
     done.push(Done { entry: 0, name: "(whole)".into(), near: None, does: None, why, again: false });
 }
 
-/// Link a sample, and read what came out with its own names only for saying which function is which.
-fn together(maker: &Maker, object: &Vec<u8>, shared: bool, flags: &[String], out: &Path) -> Result<Vec<Laid>, String> {
+/// The functions of a finished program.
+fn program(path: &str) -> Result<Vec<Laid>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let file = craft_anything_decompile::linked::read(&bytes, true)?;
+    let l = lifter(mode(&file.laid)).ok_or("no processor definition")?;
+    let mut found = file.functions(&l);
+    // Those with names are its compiler's library, which is known by them as it is from outside.
+    let (library, own): (Vec<_>, Vec<_>) = found.functions.drain(..).partition(|f| !f.name.is_empty());
+    found.functions = own;
+    let known: Vec<(u32, String)> = library.into_iter().map(|f| (f.at, f.name)).collect();
+    // ARM code comes to Thumb code by way of `ldr ip, [pc, #4]; add ip, ip, pc; bx ip`.
+    let over = |a: u32| {
+        let w = |k: u32| found.image.u32(a + k);
+        (w(0) == Some(0xe59f_c004) && w(4) == Some(0xe08c_c00f) && w(8) == Some(0xe12f_ff1c)).then(|| w(12))?.map(|d| a.wrapping_add(12).wrapping_add(d) & !1)
+    };
+    let name = |a: u32| known.iter().find(|k| k.0 == a).map(|k| k.1.clone());
+    let by_way: Vec<(u32, String)> = found.functions.iter().filter_map(|f| Some((f.at, name(over(f.at)?)?))).collect();
+    found.functions.retain(|f| !by_way.iter().any(|b| b.0 == f.at));
+    println!("{} of the library, {} ways to it, {} others", known.len(), by_way.len(), found.functions.len());
+    found.missing.extend(known.iter().cloned().chain(by_way));
+    for f in found.functions.iter_mut().filter(|f| f.name.is_empty()) {
+        f.name = format!("at_{:08x}", f.at);
+    }
+    Ok(vec![found])
+}
+
+/// Link the samples into one file with what they need of `others`, and read what came out with its
+/// own names only for saying which function is which. `how` is `shared`, `static` or `program`;
+/// `plain` are the samples' objects with code in them, for their functions' names.
+fn together(
+    maker: &Maker,
+    (objects, plain): (&[Vec<u8>], &[Vec<u8>]),
+    others: &[Vec<u8>],
+    how: &str,
+    flags: &[String],
+    out: &Path,
+) -> Result<Vec<Laid>, String> {
+    if how == "static" {
+        return laid::read(&maker.archive(objects, &out.join("work"))?);
+    }
+    let shared = how == "shared";
     // Windows' files have only the names they offer.
-    let offered = |l: &Laid| l.functions.iter().filter(|f| !f.local).map(|f| format!("/EXPORT:{}", f.name.trim_start_matches('_'))).collect::<Vec<_>>();
-    let more: Vec<String> = if maker.id.starts_with("msvc") { laid::read(object)?.iter().flat_map(offered).collect() } else { Vec::new() };
-    let bytes = maker.link(std::slice::from_ref(object), shared, flags, &more, &out.join("work"))?;
+    let offered = |l: &Laid| {
+        l.functions
+            .iter()
+            .filter(|f| !f.local)
+            .map(|f| format!("/EXPORT:{}", f.name.strip_prefix('_').filter(|_| l.processor == "x86").unwrap_or(&f.name)))
+            .collect::<Vec<_>>()
+    };
+    let read = || plain.iter().filter_map(|o| laid::read(o).ok()).flatten();
+    let mut more: Vec<String> = if maker.id.starts_with("msvc") {
+        // Two may have a function of one name; a sample more than one `main`.
+        let all: BTreeSet<String> = read().flat_map(|l| offered(&l)).collect();
+        all.into_iter().chain(["/FORCE:MULTIPLE".into(), "/FORCE:UNRESOLVED".into()]).collect()
+    } else {
+        vec!["-Wl,--allow-multiple-definition".into()]
+    };
+    // The linker's own flags, to see what each does.
+    more.extend(std::env::var("SAMPLES_LINK_WITH").unwrap_or_default().split_whitespace().map(str::to_string));
+    let bytes = maker.link(&[objects, others].concat(), shared, flags, &more, &out.join("work"))?;
     let named = linked::read(&bytes, true)?;
-    let l = lifter(mode(&named.laid)).ok_or("no processor definition")?;
+    let bare = linked::read(&bytes, false)?;
+    let l = lifter(mode(&bare.laid)).ok_or("no processor definition")?;
     let names: std::collections::BTreeMap<u32, String> = named.laid.functions.iter().map(|f| (f.at, f.name.clone())).collect();
-    let mut found = linked::read(&bytes, false)?.functions(&l);
-    let own: Vec<&laid::Named> = laid::read(object)?
-        .iter()
-        .flat_map(|l| l.functions.clone())
-        .map(|f| f.name)
-        .filter_map(|n| named.laid.functions.iter().find(|f| f.name == n || format!("_{}", f.name) == n))
-        .collect();
+    let mut found = bare.functions(&l);
+    let mine: BTreeSet<String> = plain.iter().filter_map(|o| laid::read(o).ok()).flatten().flat_map(|l| l.functions).map(|f| f.name).collect();
+    let own: Vec<&laid::Named> = named.laid.functions.iter().filter(|f| mine.contains(&f.name) || mine.contains(&format!("_{}", f.name))).collect();
     let right = own.iter().filter(|f| found.functions.iter().any(|g| g.at == f.at)).count();
     let _ = std::fs::write(out.join("found.txt"), format!("{right} of {} functions found, {} in all\n", own.len(), found.functions.len()));
-    // Those the linker brought aren't the sample's.
+    // Those the linker brought aren't the sample's: they're called as what's outside is.
+    let outside = |f: &laid::Named| !names.get(&f.at).is_some_and(|n| own.iter().any(|o| o.name == *n));
+    found.missing.extend(found.functions.iter().filter(|f| outside(f)).map(|f| (f.at, format!("static_{:x}", f.at))));
     found.functions.retain_mut(|f| {
         let name = names.get(&f.at).filter(|n| own.iter().any(|o| o.name == **n));
         f.name = name.cloned().unwrap_or_default();
@@ -277,14 +366,38 @@ fn main() {
         }
     };
     let all: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
-    let own: Vec<String> = all.iter().filter(|f| !f.starts_with("-I") && !f.starts_with("/I")).cloned().collect();
+    // What's decompiled is compiled a function at a time: nothing is left for the linker to do.
+    let left = |f: &&String| f.starts_with("-I") || f.starts_with("/I") || f.starts_with("-flto") || *f == "/GL";
+    let own: Vec<String> = all.iter().filter(|f| !left(f)).cloned().collect();
     let out = std::path::absolute(out).unwrap_or_else(|_| PathBuf::from(out));
     let units: Vec<Unit> =
         samples.iter().filter_map(|s| Some(Unit { text: std::fs::read_to_string(s).ok()?, cpp: Path::new(s).extension().is_some_and(|e| e != "c") })).collect();
-    let objects = maker.compile(&units, &all, &out.join("work"));
-    // As part of a linked file, with no names but those others can ask for.
-    let linked = std::env::var("SAMPLES_AS").ok();
-    let results: Vec<(String, Vec<Done>)> = samples
+    let mut objects = maker.compile(&units, &all, &out.join("work"));
+    // As part of one linked file, with no names but those others can ask for, and with the files
+    // of `SAMPLES_WITH` for what they need.
+    let linked = std::env::var("SAMPLES_AS").ok().map(|how| {
+        let text = |f: &str| Some(Unit { text: std::fs::read_to_string(f).ok()?, cpp: !f.ends_with(".c") });
+        let with: Vec<Unit> = std::env::var("SAMPLES_WITH").unwrap_or_default().split(';').filter_map(text).collect();
+        let others: Vec<Vec<u8>> = maker.compile(&with, &all, &out.join("work")).into_iter().flatten().collect();
+        let own_objects: Vec<Vec<u8>> = std::mem::take(&mut objects).into_iter().flatten().collect();
+        // What's left to the linker has no code yet.
+        let later = all.iter().any(|f| f.starts_with("-flto") || f == "/GL");
+        let plain: Vec<Vec<u8>> = if later { maker.compile(&units, &own, &out.join("work")).into_iter().flatten().collect() } else { own_objects.clone() };
+        together(&maker, (&own_objects, &plain), &others, &how, &all, &out)
+    });
+    // Or a program that's there already, whose source nobody has.
+    let linked = std::env::var("SAMPLES_PROGRAM").ok().map(|p| rayon::join(|| program(&p), || ()).0).or(linked);
+    let whole = |r: Result<Vec<Laid>, String>| -> Vec<(String, Vec<Done>)> {
+        let folder = out.join("all");
+        let _ = std::fs::create_dir_all(&folder);
+        let done = match r {
+            // In the pool, whose threads have room for a whole program's functions.
+            Ok(list) => rayon::join(|| list.iter().flat_map(|l| one(&maker, l, (&Vec::new(), false), &own, &folder)).collect(), || ()).0,
+            Err(e) => vec![Done { entry: 0, name: "(all)".into(), near: None, does: None, why: format!("can't be linked: {e}"), again: false }],
+        };
+        vec![("all".into(), done)]
+    };
+    let apart: Vec<(String, Vec<Done>)> = samples
         .par_iter()
         .zip(objects)
         .zip(&units)
@@ -301,7 +414,7 @@ fn main() {
                     why: format!("sample doesn't compile: {}", first_line(&e)),
                     again: false,
                 }],
-                Ok(b) => match linked.as_ref().map_or_else(|| laid::read(&b), |how| together(&maker, &b, how == "shared", &own, &folder)) {
+                Ok(b) => match laid::read(&b) {
                     Err(e) => vec![Done {
                         entry: 0,
                         name: format!("({stem})"),
@@ -316,6 +429,7 @@ fn main() {
             (stem, done)
         })
         .collect();
+    let results = linked.map_or(apart, whole);
     let mut total = (0, 0, 0, 0.0, 0);
     let second = results.iter().flat_map(|r| &r.1).filter(|d| d.again && d.near.as_ref().is_some_and(|n| n.exact)).count();
     let mut lines = String::new();
@@ -335,9 +449,9 @@ fn main() {
             if !d.why.is_empty() {
                 *whys.entry(d.why.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect()).or_default() += 1;
             }
-            let does = d.does.map_or(String::new(), |v| format!("{v:?}"));
+            let does = d.does.as_ref().map_or(String::new(), |v| format!("{v:?}"));
             lines.push_str(&format!("{stem}\t{}\t{}\t{:.3}\t{}\t{}\t{does}\n", d.name, if n.exact { "exact" } else { "-" }, n.share, n.instructions, d.why));
-            if let Some(v) = d.does {
+            if let Some(v) = &d.does {
                 *whys.entry(format!("runs: {v:?}{}", if n.exact { " (exact)" } else { "" })).or_default() += 1;
             }
         }

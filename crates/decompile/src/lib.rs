@@ -3,6 +3,7 @@
 
 pub mod abi;
 pub mod any;
+pub mod armed;
 pub mod arrays;
 pub mod asm;
 pub mod bits;
@@ -12,6 +13,7 @@ pub mod compiler;
 pub mod copies;
 pub mod dated;
 pub mod divide;
+pub mod ecoff;
 pub mod facts;
 pub mod field;
 pub mod first;
@@ -62,6 +64,7 @@ pub mod signs;
 pub mod singles;
 pub mod split;
 pub mod ssa;
+pub mod starts;
 pub mod structure;
 pub mod style;
 pub mod sums;

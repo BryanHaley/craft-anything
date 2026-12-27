@@ -31,6 +31,23 @@ fn twice(ops: &[Op]) -> bool {
     ops.iter().all(quiet) && !ops.iter().filter_map(|o| o.out.as_ref()).filter(|v| v.space == Space::Register).any(reads)
 }
 
+/// ARM code before `blx` calls by a register with a jump, once the address after that is in the link
+/// register: `mov lr, pc` right before it, or `add lr, pc, #8` some way before. SLEIGH only takes the
+/// jump for a call when it has just read the first, and it isn't asked for what's known already.
+pub fn comes_back(image: &Image, at: u32, ops: &mut [Op]) {
+    let Some(last) = ops.last_mut().filter(|o| o.code == OpCode::BranchIndirect) else { return };
+    let after = |a: u32| {
+        let w = image.u32(a)? & 0x0fff_ffff;
+        // Reading `pc` gives what's two instructions on.
+        let more = if w == 0x01a0_e00f { 0 } else { (w & 0xffff_f000 == 0x028f_e000).then(|| (w & 0xff).rotate_right(w >> 7 & 0x1e))? };
+        Some(a.wrapping_add(8).wrapping_add(more))
+    };
+    // The address says which jump it's for, however far that is.
+    if (1..256).filter_map(|k| at.checked_sub(4 * k)).any(|a| after(a) == Some(at + 4)) {
+        last.code = OpCode::CallIndirect;
+    }
+}
+
 /// PowerPC code that can be anywhere calls the next instruction to learn where it is, or jumps past
 /// a number kept there that way, or calls the one word in front of the table of addresses, which
 /// only comes back: what's left of each is that the link register has the address after it.
@@ -111,7 +128,18 @@ pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n:
         let before = at.checked_sub(2 * delay).and_then(|b| Some((b, image.from(b)?)));
         before.is_some_and(|(b, bytes)| lifter.lift(bytes, u64::from(b)).is_ok_and(|(o, _)| o.iter().any(leaves)))
     };
-    if moved(to) && from < last && (likely || lifter.shares.get() || to < at || bare() || compares) {
+    // A test that goes round a jump would have been turned to go there itself, had the jump gone to
+    // code others go to: what's with it came first, and then the way out.
+    let round = || {
+        let before = at.checked_sub(2 * delay).and_then(|b| Some((b, image.from(b)?)));
+        let past = |o: &Op| o.code == OpCode::BranchConditional && target(o) == Some(at + n);
+        !likely
+            && delay == 4
+            && lifter.shares.get()
+            && to > at
+            && before.is_some_and(|(b, bytes)| lifter.lift(bytes, u64::from(b)).is_ok_and(|(o, _)| o.iter().any(past)))
+    };
+    if moved(to) && !round() && from < last && (likely || lifter.shares.get() || to < at || bare() || compares) {
         ops.drain(from..last);
         if let Some(v) = ops.last_mut().and_then(|o| o.ins.first_mut()) {
             v.offset = u64::from(to - delay);
@@ -213,6 +241,15 @@ pub fn unaligned(image: &Image, lifter: &Lifter, at: u32, (from, to): (u32, u32)
     Some(out)
 }
 
+/// Whether a word that's loaded at `at` through the assembler's own register is put, as it is, where
+/// anything may start: a structure of parts smaller than a word.
+pub fn copied_on(image: &Image, at: u32) -> bool {
+    let goes = |w: u32| w >> 16 & 31 == 1;
+    let word = |k: u32| image.u32(at + 4 * k).unwrap_or(0);
+    let next = (1..4).map(word).find(|w| goes(*w) || w >> 26 == 0x23);
+    word(0) >> 26 == 0x23 && goes(word(0)) && next.is_some_and(|w| goes(w) && matches!(w >> 26, 0x2a | 0x2e))
+}
+
 /// The PSP's instructions for the greater and the less of two numbers. MIPS32, whose definition is
 /// used for it, has none with those codes.
 pub fn greater(image: &Image, lifter: &Lifter, at: u32) -> Option<Vec<Op>> {
@@ -250,7 +287,10 @@ pub fn instead(image: &Image, lifter: &Lifter, a: u32, at: u32, ops: &mut Vec<Op
     }
     let Ok((old, _)) = lifter.lift(image.from(a).unwrap_or_default(), u64::from(a)) else { return };
     let codes = |l: &[Op]| l.iter().map(|o| o.code).collect::<Vec<_>>();
-    let Some(k) = (0..=ops.len().saturating_sub(old.len())).find(|k| !old.is_empty() && codes(&ops[*k..k + old.len()]) == codes(&old)) else { return };
+    let Some(k) = (0..=ops.len().saturating_sub(old.len())).find(|k| !old.is_empty() && ops.get(*k..k + old.len()).is_some_and(|o| codes(o) == codes(&old)))
+    else {
+        return;
+    };
     let new = new.iter().cloned().map(|mut o| {
         o.addr = u64::from(at);
         o

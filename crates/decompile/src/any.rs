@@ -32,7 +32,7 @@ pub struct Any {
 }
 
 /// The C library's functions that never come back, without the underscores before them.
-const NEVER: &[&str] =
+pub(crate) const NEVER: &[&str] =
     &["exit", "Exit", "abort", "assert_fail", "assert_rtn", "assert", "longjmp", "siglongjmp", "stack_chk_fail", "cxa_throw", "cxa_rethrow", "Unwind_Resume"];
 
 /// A function's source, or why there is none.
@@ -56,7 +56,8 @@ pub struct Near {
 
 /// The processor a file's code is for, down to which of ARM's two kinds of code it is.
 pub fn mode(l: &Laid) -> &'static str {
-    if l.processor == "arm" && l.functions.iter().any(|f| l.is_thumb(f.at)) { "thumb" } else { l.processor }
+    let thumb = l.functions.iter().any(|f| l.is_thumb(f.at)) || l.functions.is_empty() && l.thumb.values().any(|t| *t);
+    if l.processor == "arm" && thumb { "thumb" } else { l.processor }
 }
 
 /// SLEIGH set up for a processor.
@@ -72,7 +73,7 @@ impl Any {
 
     pub fn new(laid: Laid, convention: Option<&str>, language: Language, lifter: &Lifter) -> Option<Self> {
         let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { laid.convention.unwrap_or(mode(&laid)) };
-        let held = |r: &str| laid.bases.as_ref().map_or(Some(laid.gp), |b| b.get(r).copied());
+        let held = |r: &str| laid.held(r);
         let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, &held)?;
         let functions: BTreeMap<u32, Function> = laid
             .functions
@@ -85,28 +86,54 @@ impl Any {
             Program { image: laid.image.clone(), wide, plain: true, fixed: laid.fixes.keys().copied().collect(), functions, ..Program::default() };
         program.small = laid.fixes.values().filter(|x| matches!(x.form, Form::Small(_)) && !x.slot).map(Fix::to).collect();
         // What's outside is a function when something calls it.
-        let mut called = BTreeSet::new();
+        let (mut called, mut back) = (BTreeSet::new(), BTreeSet::new());
         for f in program.functions.values() {
             let Some(c) = Code::read(&program.image, f, &BTreeMap::new(), &BTreeSet::new(), lifter) else { continue };
-            called.extend(
-                c.ops.iter().filter(|o| matches!(o.code, OpCode::Call | OpCode::Branch)).filter_map(|o| Some(o.ins.first()?.offset as u32 & !front.abi.odd)),
-            );
+            if front.abi.apart {
+                back.extend(c.comes_back(front.given_back_in(), &program.image));
+            }
+            let to = |o: &crate::pcode::Op| Some(o.ins.first().filter(|_| matches!(o.code, OpCode::Call | OpCode::Branch))?.offset as u32 & !front.abi.odd);
+            called.extend(c.ops.iter().filter_map(to));
+            // What's behind a jump through a table isn't read yet: its calls are found one instruction
+            // after another.
+            let least = match front.abi.processor {
+                "x86" | "x64" => 1,
+                "thumb" | "sh" | "shel" | "68k" => 2,
+                _ => 4,
+            };
+            let mut at = f.entry;
+            while at < f.end && c.ops.iter().any(|o| o.code == OpCode::BranchIndirect) {
+                let one = program.image.from(at).and_then(|b| lifter.lift(b.get(..32).unwrap_or(b), u64::from(at)).ok());
+                let (ops, n) = one.unwrap_or_default();
+                called.extend(ops.iter().filter_map(to));
+                at += n.max(least);
+            }
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
         let short = laid.image.short;
         program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?.with_words(short)))).collect();
         front.name(&program.names, lifter);
         program.upper_first = front.upper_first;
-        if front.abi.flags {
-            let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !matches!(x.form, Form::Branch { .. } | Form::ThumbCall);
-            program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
+        if front.abi.flags || front.abi.vectors {
+            let code = |x: &&Fix| {
+                laid.image.is_code(x.at)
+                    && !x.slot
+                    && !matches!(x.form, Form::Branch { .. } | Form::ThumbCall)
+                    && !(front.abi.vectors && laid.missing.contains_key(&x.symbol))
+            };
+            // An address that counts from the end of its place is written as four less.
+            let to = |x: &Fix| if matches!(x.form, Form::Far(..)) && front.abi.vectors { x.to().wrapping_add(4) } else { x.to() };
+            program.near = laid.fixes.values().filter(code).map(to).collect();
         }
         front.plain = language.habits.plain || front.abi.short;
         front.spares = language.habits.spares;
         front.last_store = language.habits.last_store;
+        front.again = language.habits.again;
         front.numbers = language.habits.numbers;
         front.spelled = language.habits.spelled;
         front.echoes = language.habits.echoes;
+        front.rooms = language.habits.rooms;
+        program.moves = language.moves;
         // `nop; pop rbp; ret` and `nop; leave; ret`
         let mut code = laid.functions.iter().filter_map(|f| laid.image.from(f.at)?.get(..laid.extent(f.at) as usize));
         front.nops = wide && language.habits.plain && code.any(|c| c.ends_with(&[0x90, 0x5d, 0xc3]) || c.ends_with(&[0x90, 0xc9, 0xc3]));
@@ -115,7 +142,13 @@ impl Any {
         front.steady = front.abi.short && language.habits.merges && !language.habits.alone;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
-        program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_'))).map(|n| *n.0).collect();
+        program.never = program
+            .names
+            .iter()
+            .filter(|n| NEVER.contains(&n.1.trim_matches('_')) && !back.contains(n.0))
+            .map(|n| *n.0)
+            .chain(laid.never.iter().copied())
+            .collect();
         loop {
             let mut more = BTreeSet::new();
             for f in program.functions.values() {
@@ -126,7 +159,7 @@ impl Any {
                     more.insert(f.entry);
                 }
             }
-            more.retain(|a| !program.never.contains(a));
+            more.retain(|a| !program.never.contains(a) && !back.contains(a));
             if more.is_empty() {
                 break;
             }
@@ -191,6 +224,17 @@ impl Any {
         raised.shares = self.language.habits.tails;
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
+        if built.ssa.soft > 0 {
+            plain::asked(&mut source.body);
+        }
+        if raised.shares && raised.together {
+            plain::either(&mut source.body);
+            plain::two_ways(&mut source.body);
+            plain::own_endings(&mut source.body);
+            plain::own_tails(&mut source.body);
+            plain::own_values(&mut source.body, self.language.habits.last_store > 0);
+            structure::tidy(&mut source.body);
+        }
         let whole = self.laid.processor.starts_with("mips");
         if self.language.short {
             crate::short::choices(&mut source, self.front.result.0);
@@ -210,6 +254,9 @@ impl Any {
         }
         shape_up(&mut source, &[]);
         self.polish(&mut source)?;
+        if self.short_of_arguments(&source) {
+            return Err("a library function's arguments weren't all found".into());
+        }
         plain::unfit(&source.body, &source.vars).map_or(Ok((source, built.relied)), |why| Err(why.into()))
     }
 
@@ -230,9 +277,19 @@ impl Any {
     fn polish(&self, source: &mut Source) -> Result<(), String> {
         let habits = self.language.habits;
         let whole = self.laid.processor.starts_with("mips");
-        // Those that only change what these compilers did themselves; others left loops as they were.
-        let arrays = !self.language.short || habits.alone;
+        // Those that only change what these compilers did themselves; others left loops as they were,
+        // as ADS does: a pointer that's stepped is the source's.
+        let arrays = (!self.language.short || habits.alone) && !habits.elses_first;
         tree::each_body_mut(&mut source.body, &mut |b| own_value(b));
+        tree::each_expr_mut(&mut source.body, &mut |e| {
+            if let Expr::Call(c) = e
+                && c.who == Who::Named(crate::library::CLEARS)
+                && c.args.len() == 2
+            {
+                c.who = Who::Named("memset");
+                c.args.insert(1, Expr::num(0));
+            }
+        });
         if habits.merges {
             crate::merge::copies(source, self.front.result.0);
         }
@@ -275,7 +332,10 @@ impl Any {
             tree::each_body_mut(&mut source.body, &mut |b| counted(b));
         }
         if self.front.abi.flags {
-            crate::undone::conditions(source);
+            crate::undone::conditions(source, habits.rooms);
+            if habits.elses_first {
+                crate::undone::asked_once(source);
+            }
             if habits.signs && self.leaves_between(source.entry) {
                 crate::undone::checked_first(source);
             }
@@ -284,6 +344,9 @@ impl Any {
             }
         }
         picked_at_once(&mut source.body);
+        if habits.numbers {
+            plain::chosen(&mut source.body);
+        }
         plain::empties(&mut source.body);
         if habits.late != Late::Never {
             plain::late(&mut source.body, habits.late == Late::Straight);
@@ -296,11 +359,30 @@ impl Any {
         }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
+        if habits.regroups {
+            tree::each_expr_mut(&mut source.body, &mut plain::regrouped);
+        }
         if whole && never_set(source) {
             return Err("a value whose place wasn't found".into());
         }
         plain::used_results(&mut source.body);
         Ok(())
+    }
+
+    /// Whether a function of the C library is called with fewer arguments than it has names for,
+    /// which no compiler takes.
+    fn short_of_arguments(&self, s: &Source) -> bool {
+        let word = if self.program.wide { 8 } else { 4 };
+        let mut found = false;
+        tree::each_expr(&s.body, &mut |e| {
+            if let Expr::Call(c) = e
+                && let Who::At { at, .. } = c.who
+                && let Some(k) = self.program.known.get(&at)
+            {
+                found |= c.args.len() < k.takes(word).len();
+            }
+        });
+        found
     }
 
     /// Signs that no compiler made a function as it is.
@@ -313,23 +395,28 @@ impl Any {
 
     /// Every function's source.
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
-        self.written(lifter, self.visual.as_ref())
+        self.written(lifter, self.visual.as_ref(), &|_| true)
+    }
+
+    /// The source of some functions, going only by those for what structures are.
+    pub fn decompile_some(&self, lifter: &Lifter, some: &dyn Fn(u32) -> bool) -> Vec<Written> {
+        self.written(lifter, self.visual.as_ref(), some)
     }
 
     /// The same by the other front end, where there are two: of what one writes in a way its
     /// compiler makes other code of, the other may write what was there.
     pub fn other_way(&self, lifter: &Lifter) -> Vec<Written> {
-        if self.visual.is_some() { self.written(lifter, None) } else { Vec::new() }
+        if self.visual.is_some() { self.written(lifter, None, &|_| true) } else { Vec::new() }
     }
 
-    fn written(&self, lifter: &Lifter, visual: Option<&Visual>) -> Vec<Written> {
+    fn written(&self, lifter: &Lifter, visual: Option<&Visual>, some: &dyn Fn(u32) -> bool) -> Vec<Written> {
         let mut relied: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         let mut one = |e: u32| {
             let (s, on) = self.source(e, lifter, visual)?;
             relied.insert(e, on);
             Ok(s)
         };
-        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, one(*e))).collect();
+        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().filter(|e| some(**e)).map(|e| (*e, one(*e))).collect();
         let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
         if let Some(v) = visual {
             return self.visual_texts(v, all, &sources);
@@ -553,7 +640,13 @@ impl Any {
             }
         }
         let long = code.len().min(original.len());
-        let exact = known && code[..long] == original[..long] && padding(&code[long..]) && padding(&original[long..]);
+        let alike = code[..long] == original[..long] && padding(&code[long..]) && padding(&original[long..]);
+        // Which filling comes after a function depends on what comes next.
+        let own = || {
+            let (x, y) = (filled_from(made, at, n, &ours, lifter), filled_from(&self.laid, entry, m, &theirs, lifter));
+            x == y && code.get(..x as usize) == original.get(..y as usize)
+        };
+        let exact = known && (alike || own());
         let a = tokens(made, at, &ours, &|k| goes.get(&k).copied().flatten().map(u64::from).or(Some(u64::MAX)));
         let calls: BTreeMap<u32, u32> = inner_calls(&self.laid, entry, &theirs).into_iter().collect();
         let b = tokens(&self.laid, entry, &theirs, &|k| {
@@ -589,10 +682,7 @@ impl Any {
         // One with no name is known by what's there.
         let to = match self.laid.fixes.get(&here) {
             Some(f) => f.to(),
-            None => match x.form.read(Order { big: self.laid.image.big }, self.laid.image.from(here)?, 0, here, self.laid.gp)? {
-                crate::field::Part::Whole(a) => a,
-                _ => return None,
-            },
+            None => self.said(made, x, (at, entry))?,
         };
         // The function's own code is where it is in the function, as a table of its places is.
         let own = |a: u32| (at..at + made.extent(at)).contains(&a);
@@ -623,6 +713,25 @@ impl Any {
             return self.same_table(made, x.to(), to).then_some(to);
         }
         self.alike(made, x.to().wrapping_add(skip), to.wrapping_add(over)).then_some(to)
+    }
+
+    /// The address the original's code has where the made code has something's, put together from
+    /// all the places that have a part of it.
+    fn said(&self, made: &Laid, x: &Fix, (at, entry): (u32, u32)) -> Option<u32> {
+        let order = Order { big: self.laid.image.big };
+        let read = |y: &Fix| {
+            let here = y.at - at + entry;
+            y.form.read(order, self.laid.image.from(here)?, 0, here, self.laid.gp)
+        };
+        let own = read(x)?;
+        if let crate::field::Part::Whole(a) = own {
+            return Some(a);
+        }
+        // The other halves of the same thing, the nearest first.
+        let mut others: Vec<&Fix> = made.fixes.range(at..at + made.extent(at)).map(|f| f.1).filter(|y| y.symbol == x.symbol && y.add == x.add).collect();
+        others.sort_by_key(|y| y.at.abs_diff(x.at));
+        let parts: Vec<_> = others.into_iter().filter_map(read).collect();
+        parts.iter().find_map(|p| crate::field::together(&[*p, own]))
     }
 
     /// Whether two tables of virtual functions have the same ones, as far as names say.
@@ -676,10 +785,15 @@ impl Any {
         self.proto(entry).map_or(Gives::Nothing, |p| p.gives)
     }
 
-    /// How many arguments it takes in order; none for one that isn't known.
-    pub fn takes(&self, entry: u32) -> usize {
-        let count = |p: &Proto| if self.visual.is_some() { p.stack as usize } else { p.params.iter().filter(|a| !a.float).count() };
-        self.proto(entry).filter(|p| !p.open && !p.varargs && p.chosen == 0).map_or(0, count)
+    /// Where the words it's given are; none for one that isn't known.
+    pub fn takes(&self, entry: u32) -> Vec<crate::front::Taken> {
+        let words = |p: &Proto| -> Vec<crate::front::Taken> {
+            if self.visual.is_some() {
+                return (1..=p.stack as i32).map(|k| crate::front::Taken::Stack(4 * k)).collect();
+            }
+            p.params.iter().flat_map(|a| self.front.words_of(a)).collect()
+        };
+        self.proto(entry).filter(|p| !p.open && !p.varargs && p.chosen == 0).map_or(Vec::new(), words)
     }
 
     /// Whether its compiler chose the registers it takes arguments in: it may choose others for
@@ -945,6 +1059,9 @@ fn apart(p: &mut Program, laid: &Laid, lifter: &Lifter) {
         }
     }
     let own = |a: u32| laid.functions.iter().any(|f| f.at == a && f.local);
+    // What starts by keeping the way back does so for itself.
+    let keeps = |a: u32| laid.processor == "arm" && p.image.u32(a).is_some_and(|w| w & 0xffff_4000 == 0xe92d_4000);
+    let own = |a: u32| own(a) && !keeps(a);
     for (a, by) in from {
         let ([f], true) = (&by.iter().copied().collect::<Vec<_>>()[..], maybe.contains(&a) && !called.contains(&a) && own(a)) else { continue };
         // One that's a piece itself has gone already.
@@ -960,9 +1077,11 @@ fn apart(p: &mut Program, laid: &Laid, lifter: &Lifter) {
 fn changes(p: &Program, lifter: &Lifter) -> BTreeMap<u32, BTreeSet<u32>> {
     let mut own: BTreeMap<u32, (BTreeSet<u32>, BTreeSet<u32>)> = BTreeMap::new();
     for (e, f) in &p.functions {
-        let Some(c) = Code::read(&p.image, f, &BTreeMap::new(), &p.never, lifter) else { continue };
+        let tables = if lifter.processor.name == "arm" { crate::armed::tables(&p.image, f.entry, f.end) } else { BTreeMap::new() };
+        let Some(c) = Code::read(&p.image, f, &tables, &p.never, lifter) else { continue };
         let known = |o: &crate::pcode::Op| match o.code {
-            OpCode::CallIndirect | OpCode::BranchIndirect => false,
+            OpCode::BranchIndirect => tables.contains_key(&(o.addr as u32)),
+            OpCode::CallIndirect => false,
             OpCode::Call => o.ins.first().is_some_and(|v| p.functions.contains_key(&(v.offset as u32))),
             _ => true,
         };
@@ -1399,8 +1518,23 @@ fn past(c: &Code, a: u32) -> u32 {
     c.instructions.range(..=a).next_back().map_or(0, |(i, n)| (i + n).saturating_sub(a))
 }
 
+/// How much of a function's room is its own: up to what's reached, where only filling is after it.
+fn filled_from(l: &Laid, at: u32, size: u32, code: &Code, lifter: &Lifter) -> u32 {
+    let reached = code.instructions.iter().map(|(a, n)| a + n).max().unwrap_or(at + size);
+    let mut end = reached;
+    while end < at + size {
+        match crate::starts::filling(&l.image, lifter, end, at + size) {
+            0 => return size,
+            n => end += n,
+        }
+    }
+    reached - at
+}
+
 /// Whether bytes are only what fills the room between functions.
 fn padding(b: &[u8]) -> bool {
+    // Some assemblers begin with one-byte instructions that do nothing.
+    let b = &b[b.iter().take_while(|x| **x == 0x90).count()..];
     b.iter().all(|x| matches!(x, 0 | 0x90 | 0xcc)) || b.starts_with(&[0x66]) || b.starts_with(&[0x0f, 0x1f]) || b.starts_with(&[0x2e]) || b.starts_with(&[0x8d])
 }
 

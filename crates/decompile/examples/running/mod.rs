@@ -3,15 +3,23 @@
 //! functions aren't run; each call gives a number back that depends only on how many there were.
 
 use craft_anything_decompile::any::Any;
+use craft_anything_decompile::front::Taken;
+use craft_anything_decompile::helpers::{before_rules, helper};
 use craft_anything_decompile::laid::Laid;
+use craft_anything_decompile::score::address_in;
 use craft_anything_decompile::shape::Gives;
-use unicorn_engine::{Arch, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use unicorn_engine::{Arch, HookType, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Same,
     /// The first thing that wasn't the same.
-    Different(&'static str),
+    Different(String),
+    /// The same but where things that different arguments point to lie over each other, which a
+    /// compiler that goes by types takes to be impossible.
+    Overlap(String),
     /// No run got to the end, so there was nothing to compare.
     Unknown,
 }
@@ -38,6 +46,8 @@ const SEGMENT: Room = Room { beside: 0x8000, scratch: 0xc000, size: 0x2000, stac
 /// Where the made object is put, past the original's addresses and near enough for any call.
 const BESIDE: u32 = 0x0100_0000;
 const TRIALS: u64 = 6;
+/// Small numbers are addresses too, where nothing else is there.
+const LOW: u64 = 0x1_0000;
 
 struct Machine {
     arch: Arch,
@@ -128,14 +138,22 @@ type Called = (u32, Vec<(u64, u64)>);
 #[derive(Default)]
 struct Seen {
     calls: Vec<Called>,
+    /// For each call through a pointer, what's in the registers for the arguments after the first:
+    /// nothing says how many of those are arguments.
+    handed: Vec<Vec<u64>>,
     steps: u64,
     /// It called something that never comes back.
     over: bool,
+    /// The address nothing is at that it read or wrote.
+    astray: Option<u64>,
 }
 
 struct Outcome {
     finished: bool,
+    /// Where and how it stopped otherwise.
+    stopped: String,
     calls: Vec<Called>,
+    handed: Vec<Vec<u64>>,
     result: u64,
     memory: Vec<u8>,
 }
@@ -154,6 +172,9 @@ fn alike(old: &[(u32, Vec<u8>)], new: &[(u32, Vec<u8>)], a: u64, b: u64) -> bool
     a == b || held(new, b).is_some_and(|n| held(old, a) == Some(n))
 }
 
+/// Stands for what isn't looked at.
+const ANY: u64 = u64::MAX;
+
 /// The text at an address, or the first bytes there, as one number that stands for it.
 fn said(uc: &Unicorn<'_, Seen>, at: u64) -> u64 {
     let b = uc.mem_read_as_vec(at, 64).or_else(|_| uc.mem_read_as_vec(at, 8)).unwrap_or_default();
@@ -171,15 +192,17 @@ fn page(a: u64) -> u64 {
     a & !(PAGE - 1)
 }
 
-/// Memory everything is found in: small numbers, and addresses in it.
-fn scratch(m: &Machine, trial: u64) -> Vec<u8> {
+/// Memory everything is found in: small numbers, and addresses in it. With `apart` nothing starts
+/// within a small structure that starts elsewhere.
+fn scratch(m: &Machine, trial: u64, apart: bool) -> Vec<u8> {
     let Room { scratch, size, .. } = m.room;
     let mut seed = 0x1234_5678 ^ trial.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let each = if apart { 256 } else { 16 };
     let mut out = Vec::new();
     while (out.len() as u64) < size {
         let r = next(&mut seed);
         let v = match r % 4 {
-            0 | 1 => scratch + size / 4 + (r >> 8) % (size / 2) / 16 * 16,
+            0 | 1 => scratch + size / 4 + (r >> 8) % (size / 2) / each * each,
             2 => (r >> 8) % 9,
             _ => (r >> 8) & 0xffff,
         };
@@ -193,7 +216,10 @@ fn scratch(m: &Machine, trial: u64) -> Vec<u8> {
     out
 }
 
-fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool, trial: u64) -> Option<Outcome> {
+/// The addresses of the made object's functions, with the original each was made from.
+type Copies = BTreeMap<u64, u64>;
+
+fn run(any: &Any, (made, copies): (&[(u32, Vec<u8>)], &Copies), start: u32, m: &Machine, thumb: bool, (trial, apart): (u64, bool)) -> Option<Outcome> {
     let mut uc = Unicorn::new_with_data(m.arch, m.mode, Seen::default()).ok()?;
     let Room { scratch: memory_at, size: memory_size, stack, stack_size, end, bits, .. } = m.room;
     let one = bits != u64::MAX;
@@ -211,6 +237,14 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         uc.mem_map(0, bits + 1, Prot::ALL).ok()?;
     } else {
         uc.mem_map(base, page(u64::from(last) + 2 * PAGE) - base, Prot::ALL).ok()?;
+        if base >= LOW + PAGE && m.link.is_some() {
+            uc.mem_map(0, LOW, Prot::ALL).ok()?;
+            // What a loader keeps in front of a program leads somewhere.
+            uc.mem_map(base - PAGE, PAGE, Prot::ALL).ok()?;
+            let there = (memory_at + memory_size / 2) as u32;
+            let there = if m.big { there.to_be_bytes() } else { there.to_le_bytes() };
+            uc.mem_write(base - PAGE, &there.repeat(PAGE as usize / 4)).ok()?;
+        }
     }
     for s in sections {
         let b = any.laid.image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?;
@@ -228,13 +262,13 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     for (a, n) in [(memory_at, memory_size), (stack, stack_size), (end, PAGE)].into_iter().filter(|_| !one) {
         uc.mem_map(a, n, Prot::ALL).ok()?;
     }
-    uc.mem_write(memory_at, &scratch(m, trial)).ok()?;
+    uc.mem_write(memory_at, &scratch(m, trial, apart)).ok()?;
     // Arguments: addresses first, as most functions take one, then small numbers too.
     let mut seed = trial.wrapping_mul(77) + 5;
     let mut argument = |k: u64| {
         let r = next(&mut seed);
         if k == 0 || !(r + trial).is_multiple_of(3) {
-            memory_at + memory_size / 4 + memory_size / 128 * k
+            memory_at + if apart { 0 } else { memory_size / 4 } + memory_size / 128 * k
         } else {
             r % (4 << (if one { trial } else { 3 * trial.min(4) }))
         }
@@ -278,20 +312,29 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         // Position-independent code is entered with its own address here.
         uc.reg_write(RegisterMIPS::R0 as i32 + 25, u64::from(start)).ok()?;
     }
+    // What a compiler calls for arithmetic it has no instruction for does what it does, where its code is there.
+    let sums = |n: &str| helper(n).or_else(|| before_rules(n)).is_some();
+    let there = |a: u32| sections.iter().any(|s| s.code && s.name != "outside" && (s.va..s.va + s.raw).contains(&a));
+    let missing = || any.laid.missing.iter().filter(|(a, n)| !(there(**a) && sums(n))).map(|(a, _)| *a);
     let functions: std::collections::BTreeSet<u64> =
-        any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|a| u64::from(a) & bits).collect();
+        any.laid.functions.iter().filter(|f| !sums(&f.name)).map(|f| f.at).chain(missing()).map(|a| u64::from(a) & bits).collect();
     let (pc, sp_register, link, result, word, big, arguments) = (m.pc, m.sp, m.link, m.result, m.word, m.big, m.arguments.clone());
-    let counts: std::collections::BTreeMap<u32, usize> =
-        any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|f| ((u64::from(f) & bits) as u32, any.takes(f))).collect();
-    let beside: std::collections::BTreeMap<u32, (u32, (bool, bool))> = any
-        .laid
-        .functions
-        .iter()
-        .map(|f| f.at)
-        .chain(any.laid.missing.keys().copied())
-        .map(|f| ((u64::from(f) & bits) as u32, (any.pops(f), any.registers(f))))
-        .collect();
+    let known = || any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|f| ((u64::from(f) & bits) as u32, f));
+    let counts: std::collections::BTreeMap<u32, Vec<Taken>> = known().map(|(at, f)| (at, any.takes(f))).collect();
+    let others: Vec<(i32, u64)> = match m.arch {
+        Arch::MIPS => vec![(m.result + 1, 3), (RegisterMIPS::F0 as i32, 0x3ff8_0000), (RegisterMIPS::F1 as i32, 0x3ff8_0000)],
+        Arch::ARM | Arch::ARM64 | Arch::PPC => vec![(m.result + 1, 3)],
+        _ => Vec::new(),
+    };
+    let beside: std::collections::BTreeMap<u32, (u32, (bool, bool))> = known().map(|(at, f)| (at, (any.pops(f), any.registers(f)))).collect();
     let odd = u64::from(thumb);
+    // A copy of whole words is a copy too, and which one is called is for the compiler to say.
+    let named = || any.laid.functions.iter().map(|f| (f.at, f.name.as_str())).chain(any.laid.missing.iter().map(|(a, n)| (*a, n.as_str())));
+    let plain = |n: &str| named().find(|f| f.1 == n).map(|f| f.0);
+    let words = named().filter_map(|(a, n)| Some(((u64::from(a) & bits) as u32, plain(n.strip_suffix("_w")?)?)));
+    let same: std::collections::BTreeMap<u32, u32> = words.collect();
+    // Where the function's caller's part of the stack starts.
+    let top = sp;
     // Where numbers and text that never change are kept, in both objects.
     let own = sections
         .iter()
@@ -301,8 +344,10 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         made.iter().filter(|s| u64::from(s.0) & bits != page(u64::from(start))).map(|s| (u64::from(s.0) & bits, (u64::from(s.0) & bits) + s.1.len() as u64));
     let constants: Vec<(u64, u64)> = own.chain(theirs).collect();
     let never: std::collections::BTreeSet<u64> = any.program.never.iter().map(|a| u64::from(*a) & bits).collect();
+    let copies = copies.clone();
     uc.add_code_hook(1, 0, move |uc, at, _| {
         uc.get_data_mut().steps += 1;
+        let at = copies.get(&at).copied().unwrap_or(at);
         let read = |uc: &Unicorn<'_, Seen>, a: u64| {
             let mut b = uc.mem_read_as_vec(a, word as usize).unwrap_or_default();
             if big {
@@ -310,7 +355,10 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
             }
             b.iter().rev().fold(0u64, |v, x| v << 8 | u64::from(*x))
         };
-        if uc.get_data().steps == 1 || !functions.contains(&at) {
+        // Code never runs in these: something there was called through a pointer.
+        let led = (memory_at..memory_at + memory_size).contains(&at);
+        let pointer = link.is_some() && !one && (led || at < LOW.min(base));
+        if uc.get_data().steps == 1 || !pointer && !led && !functions.contains(&at) {
             return;
         }
         let sp = uc.reg_read(sp_register).unwrap_or(0);
@@ -319,18 +367,32 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         if at == u64::from(start) && back == end {
             return;
         }
-        let n = counts.get(&(at as u32)).copied().unwrap_or(0);
         let (pops, (ecx, edx)) = beside.get(&(at as u32)).copied().unwrap_or_default();
-        let mut given: Vec<u64> =
-            (0..n).map(|k| arguments.get(k).map_or_else(|| read(uc, sp + word * (k as u64 + 1)), |r| uc.reg_read(*r).unwrap_or(0)) & 0xffff_ffff).collect();
+        let word_at = |t: &Taken| match t {
+            Taken::Register(k) => arguments.get(*k).map_or(0, |r| uc.reg_read(*r).unwrap_or(0)),
+            Taken::Stack(k) => read(uc, sp.wrapping_add_signed(i64::from(*k))),
+        };
+        let register = |r: &i32| uc.reg_read(*r).unwrap_or(0);
+        // The function's own address was put in one of them to be called, and isn't an argument.
+        let argument = |v: u64| if v & !1 == at { ANY } else { v };
+        let more: Vec<u64> = arguments.iter().filter(|_| pointer).map(register).map(argument).collect();
+        let mut given: Vec<u64> = counts.get(&(at as u32)).into_iter().flatten().map(|t| word_at(t) & 0xffff_ffff).collect();
+        given.extend(more.first());
         for (_, r) in [(ecx, RegisterX86::ECX), (edx, RegisterX86::EDX)].into_iter().filter(|x| x.0) {
             given.push(uc.reg_read(r as i32).unwrap_or(0));
         }
+        // A variable of its own is as deep in the stack as the frame is big, which may differ.
+        let own = |v: u64| if (sp..top).contains(&v) { stack } else { v };
+        let given = given.into_iter().map(own);
         // A constant of the made object's own is somewhere else than the original's: what's there
         // is what counts.
-        let given = given.into_iter().map(|v| (v, if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v })).collect();
+        let given = given.map(|v| (v, if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v })).collect();
+        let handed = more.into_iter().skip(1).map(own).collect();
         let d = uc.get_data_mut();
-        d.calls.push((at as u32, given));
+        d.calls.push((same.get(&(at as u32)).copied().unwrap_or(at as u32), given));
+        if pointer {
+            d.handed.push(handed);
+        }
         if never.contains(&at) {
             d.over = true;
             let _ = uc.emu_stop();
@@ -343,27 +405,50 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
             _ => 7,
         };
         let _ = uc.reg_write(result, gives);
+        // The other registers for a result: what a function left there is its own business.
+        for (r, v) in &others {
+            let _ = uc.reg_write(*r, *v);
+        }
         if link.is_none() {
             let _ = uc.reg_write(sp_register, sp + word + u64::from(pops));
         }
         let _ = uc.reg_write(pc, back | if back == end { 0 } else { odd });
     })
     .ok()?;
+    uc.add_mem_hook(HookType::MEM_INVALID, 1, 0, |uc, _, at, _, _| {
+        uc.get_data_mut().astray = Some(at);
+        false
+    })
+    .ok()?;
     let ran = uc.emu_start(u64::from(start) | odd, end, 0, 200_000);
     let over = uc.get_data().over;
     let finished = ran.is_ok() && (over || uc.reg_read(m.pc).is_ok_and(|p| p & !1 == end));
+    let stopped = format!("{ran:?} at {:x} after {} steps, looking at {:x?}", uc.reg_read(m.pc).unwrap_or(0), uc.get_data().steps, uc.get_data().astray);
     let mut memory = uc.mem_read_as_vec(memory_at, memory_size as usize).ok()?;
     for s in sections.iter().filter(|s| s.writable && s.name != "outside") {
         memory.extend(uc.mem_read_as_vec(u64::from(s.va) & bits, s.size as usize).ok()?);
     }
     let of = |r: i32| uc.reg_read(r).unwrap_or(0);
     let result = if over { 0 } else { m.upper.map_or_else(|| of(m.result), |r| of(m.result) & 0xffff | (of(r) & 0xffff) << 16) };
-    Some(Outcome { finished, result, memory, calls: std::mem::take(&mut uc.get_data_mut().calls) })
+    Some(Outcome {
+        finished,
+        stopped,
+        result,
+        memory,
+        calls: std::mem::take(&mut uc.get_data_mut().calls),
+        handed: std::mem::take(&mut uc.get_data_mut().handed),
+    })
 }
 
 /// Run both, and compare.
 pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
-    let room = if any.laid.image.short { SEGMENT } else { WIDE };
+    let mut room = if any.laid.image.short { SEGMENT } else { WIDE };
+    // Some programs are far from where others are, and a call goes only so far.
+    let (first, last) = any.laid.image.sections.iter().fold((u32::MAX, 0), |(a, z), s| (a.min(s.va), z.max(s.va + s.size)));
+    let made_at = made.image.sections.iter().filter(|s| s.code).map(|s| s.va).min().unwrap_or(0);
+    if !any.laid.image.short && first > 0x4000_0000 {
+        room.beside = (last.next_multiple_of(0x10_0000) + 0x10_0000).wrapping_sub(made_at & !0xfff);
+    }
     let Some(sections) = any.beside(made, room.beside) else { return Verdict::Unknown };
     let (old, new) = (any.laid.is_thumb(entry), made.is_thumb(at));
     let (Some(a), Some(b)) = (machine(&any.laid, old, any.convention()), machine(made, new, any.convention())) else { return Verdict::Unknown };
@@ -382,22 +467,77 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         image.sections.iter().filter_map(|s| Some((s.va, image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?.to_vec()))).collect();
     let like = |a: u64, b: u64| alike(&old_sections, &sections, a, b);
     let word = |b: &[u8]| if image.big { b.iter().fold(0, |v, x| v << 8 | u64::from(*x)) } else { b.iter().rev().fold(0, |v, x| v << 8 | u64::from(*x)) };
+    let copies: Copies = made
+        .functions
+        .iter()
+        .filter(|f| f.at != at)
+        .filter_map(|f| {
+            let of = address_in(&f.name).filter(|a| any.laid.functions.iter().any(|g| g.at == *a))?;
+            Some((u64::from(f.at.wrapping_add(room.beside)), u64::from(of)))
+        })
+        .collect();
+    let none = Copies::new();
+    let each = |t: u64, apart: bool| {
+        Some((run(any, (&[], &none), entry, &a, old, (t, apart))?, run(any, (&sections, &copies), at.wrapping_add(room.beside), &b, new, (t, apart))?))
+    };
+    let stack = room.stack..room.stack + room.stack_size;
+    let compared = |apart: bool| compared(&each, apart, mask, &like, &word, &stack);
+    match compared(false) {
+        Verdict::Different(_) if any.chosen(entry) => Verdict::Unknown,
+        // What's in the registers after the first may be left over.
+        Verdict::Different(why) if why.starts_with("handed on") => Verdict::Overlap(why),
+        Verdict::Different(why) if compared(true) == Verdict::Same => Verdict::Overlap(why),
+        v => v,
+    }
+}
+
+/// Whether two numbers are the same in the two objects.
+type Like<'a> = &'a dyn Fn(u64, u64) -> bool;
+
+/// Both of a function's runs with the same numbers, the second time with what's pointed to further apart.
+type Each<'a> = &'a dyn Fn(u64, bool) -> Option<(Outcome, Outcome)>;
+
+fn compared(each: Each<'_>, apart: bool, mask: u64, like: Like<'_>, word: &dyn Fn(&[u8]) -> u64, stack: &std::ops::Range<u64>) -> Verdict {
     let mut verdict = Verdict::Unknown;
     for t in 0..TRIALS {
-        let (Some(x), Some(y)) = (run(any, &[], entry, &a, old, t), run(any, &sections, at + room.beside, &b, new, t)) else { continue };
+        let Some((x, y)) = each(t, apart) else { continue };
         if !x.finished && !y.finished {
             continue;
         }
+        // Variables may be anywhere on the stack, but each place there is one place in the other.
+        let places = RefCell::new(BTreeMap::new());
+        let like = |a: u64, b: u64| like(a, b) || stack.contains(&a) && stack.contains(&b) && *places.borrow_mut().entry(a).or_insert(b) == b;
         let calls = |o: &Outcome| o.calls.iter().map(|c| c.0).collect::<Vec<_>>();
         let differs = [
             (x.finished != y.finished, "only one gets to its end"),
             (calls(&x) != calls(&y), "calls"),
-            (x.calls.iter().zip(&y.calls).any(|(p, q)| p.1.iter().zip(&q.1).any(|(a, b)| a.1 != b.1 && !like(a.0, b.0))), "arguments"),
+            (
+                x.calls.iter().zip(&y.calls).any(|(p, q)| p.1.iter().zip(&q.1).any(|(a, b)| a.1 != b.1 && a.1 != ANY && b.1 != ANY && !like(a.0, b.0))),
+                "arguments",
+            ),
             (x.memory != y.memory && x.memory.chunks(4).zip(y.memory.chunks(4)).any(|(a, b)| a != b && !like(word(a), word(b))), "memory"),
             ((x.result ^ y.result) & mask != 0 && !like(x.result, y.result), "result"),
+            (x.handed.iter().flatten().zip(y.handed.iter().flatten()).any(|(a, b)| a != b && *a != ANY && *b != ANY), "handed on"),
         ];
         if let Some(d) = differs.iter().find(|d| d.0) {
-            return if any.chosen(entry) { Verdict::Unknown } else { Verdict::Different(d.1) };
+            let k = x
+                .calls
+                .iter()
+                .zip(&y.calls)
+                .position(|(a, b)| a.0 != b.0 || a.1.iter().zip(&b.1).any(|(a, b)| a.1 != b.1 && a.1 != ANY && b.1 != ANY && !like(a.0, b.0)))
+                .unwrap_or(0);
+            let call = |o: &Outcome| o.calls.get(k).map(|c| format!("{:x}{:x?}", c.0, c.1.iter().map(|v| v.0).collect::<Vec<_>>())).unwrap_or_default();
+            let m = x.memory.iter().zip(&y.memory).position(|(a, b)| a != b).unwrap_or(0);
+            return Verdict::Different(match d.1 {
+                w @ ("calls" | "arguments") => format!("{w}: {} for {}", call(&y), call(&x)),
+                "handed on" => {
+                    let k = x.handed.iter().zip(&y.handed).position(|(a, b)| a != b).unwrap_or(0);
+                    format!("handed on: {:x?} for {:x?}", y.handed.get(k), x.handed.get(k))
+                }
+                "memory" => format!("memory at {m:x}"),
+                "only one gets to its end" => format!("{} for {}", y.stopped, x.stopped),
+                w => w.into(),
+            });
         }
         verdict = Verdict::Same;
     }
