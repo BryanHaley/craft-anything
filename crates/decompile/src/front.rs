@@ -530,10 +530,20 @@ impl Front {
         all.unwrap_or(ways)
     }
 
+    /// Whether something in the second register of a result is taken for what a callee gave that never touches it.
+    fn kept_by_callee(&self, p: &Program, s: &Ssa) -> bool {
+        let (live, r) = (s.live(), s.regs.edx);
+        let kept = |call: Id| match &s.node(call).kind {
+            Kind::Call(c) => matches!(c.target, Target::Direct(t) if p.changes.get(&t).is_some_and(|c| !c.contains(&r))),
+            _ => false,
+        };
+        s.nodes.iter().enumerate().any(|(k, n)| live[k] && n.kind == Kind::Gave(Loc::Reg(r)) && n.ins.first().is_some_and(|c| kept(*c)))
+    }
+
     /// Build a function's linked P-code.
     pub fn build(&self, p: &Program, f: &Function, protos: &BTreeMap<u32, Proto>, lifter: &Lifter) -> Option<Built> {
         let first = self.follow(p, f, protos, lifter, false)?;
-        if first.unset {
+        if first.unset || self.rooms && self.kept_by_callee(p, &first.ssa) {
             // Its compiler may have looked at what the callees leave alone.
             let with = self.follow(p, f, protos, lifter, true).filter(|b| b.odd.is_none());
             return Some(with.unwrap_or(first));
@@ -720,11 +730,13 @@ impl Front {
                 if let Some(a) = crate::reals::wide(&out.ssa).filter(|_| self.abi.vectors) {
                     out.odd.get_or_insert(format!("a value of more than eight bytes at {a:x}"));
                 }
+                // Said before some of it is taken for something nobody set: a callee may have left it alone.
+                let open = self.rooms && self.missing(&out.ssa).is_some();
                 if self.rooms {
                     never_set(&mut out.ssa, &p.image);
                 }
                 let missing = self.missing(&out.ssa);
-                out.unset = out.odd.is_none() && missing.is_some();
+                out.unset = out.odd.is_none() && (open || missing.is_some());
                 out.odd = out.odd.or(missing);
                 return Some(out);
             }

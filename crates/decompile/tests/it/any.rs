@@ -1565,3 +1565,18 @@ fn a_number_each_way_sets_is_known_on_each() {
     let (sets, back) = (s.matches("= 7;").count(), s.matches("return 7;").count());
     assert!(back > 0 && sets == 0 || sets == 2, "{s}");
 }
+
+/// Numbers put in registers a callee never touches are there after it: they're what's stored, not what it gave back.
+#[test]
+fn numbers_kept_past_a_callee_are_stored() {
+    // push {r4, lr}; mov r4, r0; mov r1, #255; mov r2, #7; bl F; strb r1, [r4]; strb r2, [r4, #1]; pop {r4, lr}; bx lr;
+    // F: ldr r0, [r0]; bx lr
+    let code = [0xe92d_4010, 0xe1a0_4000, 0xe3a0_10ff, 0xe3a0_2007, 0xeb00_0003, 0xe5c4_1000, 0xe5c4_2001, 0xe8bd_4010, 0xe12f_ff1e, 0xe590_0000, 0xe12f_ff1e];
+    let l = lifter("arm").expect("a processor");
+    let mut file = laid("arm", false, &words(&code, false));
+    file.functions[0].size = 36;
+    file.functions.push(Named { at: AT + 36, size: 8, name: "g".into(), local: false, shared: false });
+    let language = Language { habits: Habits { rooms: true, elses_first: true, second_first: true, ..Habits::default() }, ..PLAIN };
+    let s = Any::new(file, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source");
+    assert!((s.contains("= 255;") || s.contains("= -1;")) && s.contains("= 7;"), "{s}");
+}
