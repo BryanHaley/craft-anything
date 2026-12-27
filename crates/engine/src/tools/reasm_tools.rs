@@ -139,7 +139,7 @@ pub struct SplitParams {
     pub seconds: u64,
     /// Write every proven address as a symbol, so the code can move, and build the program
     /// once more with its code moved and padded (default true).
-    #[serde(default = "yes")]
+    #[serde(default = "yes", alias = "moved")]
     pub portable: bool,
     /// Bytes of padding after every function in the moved build (at most 4096, default 16).
     #[serde(default = "default_pad")]

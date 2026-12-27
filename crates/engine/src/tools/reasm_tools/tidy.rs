@@ -979,6 +979,7 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>) -> Result<Groupe
         }
     }
     let mut done = Grouped::default();
+    let jumped_into = super::hybrid::jumped_into(folder, &manifest, &rec)?;
     let asm: BTreeMap<u64, &str> = manifest.functions.iter().map(|f| (f.entry, f.file.as_str())).collect();
     for (file, entries) in files {
         let target = folder.join(file);
@@ -1006,6 +1007,11 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>) -> Result<Groupe
             // The compiler saw its callees in front of it, and one file can't have those twice.
             if draft && !rec.functions[k].copies.is_empty() {
                 done.left.push((entry, "it is compiled with copies of the functions it calls in front of it".into()));
+                continue;
+            }
+            // As a draft it is only set aside; anywhere else it would stop the build (FDNY's sub_401fb1).
+            if draft && jumped_into.contains(&entry) {
+                done.left.push((entry, "code built from assembly jumps into it, so it can't be built from source".into()));
                 continue;
             }
             let source = read(&from)?;
@@ -1217,6 +1223,10 @@ mod tests {
         let own = |e: u64| json!({"name": format!("sub_{e:x}"), "entry": e, "file_offset": 0, "end": e + 16, "file": format!("asm/{e:x}.s"), "insns": 4, "as_bytes": 0, "data_bytes": 0});
         let m = json!({"version": super::super::MANIFEST_VERSION, "program": "game.exe", "original_sha256": "", "processor": "x86", "file_len": 0,
             "assembler": {"kind": "clang", "program": "clang", "runs_in": "host", "args": []}, "linker": "", "objcopy": "", "units": [], "moved_units": ["build-moved/all.o"], "as_bytes": [], "functions": [own(0x1000), own(0x2000)]});
+        std::fs::create_dir_all(f.join("asm")).unwrap();
+        for e in [0x1000, 0x2000] {
+            std::fs::write(f.join(format!("asm/{e:x}.s")), format!("\t.globl L_{e:x}\nL_{e:x}:\n/* {e:x} */\tret\n")).unwrap();
+        }
         std::fs::write(f.join("reasm.json"), m.to_string()).unwrap();
         std::fs::write(f.join("first_pass/00001000.cpp"), FIRST).unwrap();
         std::fs::write(f.join("first_pass/00002000.cpp"), SECOND).unwrap();

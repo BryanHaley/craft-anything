@@ -2223,6 +2223,16 @@ fn hybrid_units(folder: &Path, m: &Manifest, dropped: &BTreeSet<&str>, rests: &B
     Ok(units)
 }
 
+/// The functions built from source that code built from assembly jumps into, before where their own
+/// code ends: a first draft is set aside for it, and anything else stops the build.
+pub(super) fn jumped_into(folder: &Path, m: &Manifest, rec: &Record) -> Result<BTreeSet<u64>, ToolError> {
+    let ends: BTreeMap<u64, u64> = rec.functions.iter().filter(|f| f.from == "c").map(|f| (f.entry, f.end.unwrap_or(u64::MAX))).collect();
+    let files = m.functions.iter().filter(|f| ends.contains_key(&f.entry)).map(|f| (f.file.clone(), f.entry)).collect();
+    let used = used_labels(folder, &files)?;
+    let within = |e: &u64, l: &String| address(l.trim_start_matches("L_")).is_none_or(|a| a < ends[e]);
+    Ok(used.iter().filter(|(e, l)| l.iter().any(|l| within(e, l))).map(|(e, _)| *e).collect())
+}
+
 /// The functions (0x…) whose objects use any of the names a link found `undefined`: all of them, where
 /// the linker's own message is cut to an excerpt.
 fn users_of(folder: &Path, from_c: &[&Function], objects: &[String], undefined: &[String]) -> Vec<String> {
