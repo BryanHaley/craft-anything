@@ -56,6 +56,7 @@ const MAX_PROGRAM: u64 = 1 << 30;
 const EXCERPT: usize = 1_500;
 
 mod first_pass;
+pub mod format;
 pub mod function_tests;
 pub mod headers;
 pub(crate) mod hybrid;
@@ -105,6 +106,7 @@ pub fn specs() -> Vec<ToolSpec> {
     v.extend(first_pass::specs());
     v.extend(function_tests::specs());
     v.extend(tidy::specs());
+    v.extend(format::specs());
     v.extend(roadmap::specs());
     v.extend(shuffle::specs());
     v.extend(inside::specs());

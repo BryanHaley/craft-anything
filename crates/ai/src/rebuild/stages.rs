@@ -9,6 +9,7 @@ use super::small_model::{self as smm, Round, SmallModel, Split};
 use super::*;
 use crate::agent::ModelSlot;
 use crate::model::{Effort, Msg, Stop, TurnRequest, Usage};
+use craft_anything_engine::tools::reasm_tools::format::{self, FORMAT_TOOL};
 use craft_anything_engine::tools::reasm_tools::function_tests::{self, TEST_TOOL};
 use craft_anything_engine::tools::reasm_tools::lookup;
 use craft_anything_engine::tools::reasm_tools::stages::{self as st, Draft, Stage, Stages, key};
@@ -369,8 +370,16 @@ impl Worker {
         Ok(Some(Round::Ran(said)))
     }
 
-    /// Keep what a round left in the project's history; why it can't be is said once a run.
-    fn commit(&mut self, ws: &Workspace, why: &str) {
+    /// Keep what a round left in the project's history, laid out first once the source is kept so
+    /// ([`format`]); why it can't be is said once a run.
+    pub(super) fn commit(&mut self, ws: &Workspace, why: &str) {
+        for s in smm::splits(ws).iter().filter(|s| format::kept(&s.folder)) {
+            if let Err(e) = self.call(FORMAT_TOOL, json!({"folder": s.folder.display().to_string()}))
+                && self.seen.insert(format!("said:no-format:{}", s.folder.display()))
+            {
+                self.tell(format!("{}'s source couldn't be laid out before this commit: {}", s.module, e.message));
+            }
+        }
         let on = self.engine.session().settings.build.history;
         if let Err(off) = craft_anything_engine::history::snapshot(ws, on, why)
             && self.seen.insert("said:no-commits".into())
@@ -785,7 +794,10 @@ impl Worker {
             s.shared = true;
         }
         if !s.named {
-            let line = self.name(ws, small, split, &mut s)?;
+            let mut line = self.name(ws, small, split, &mut s)?;
+            if s.named {
+                line.push_str(&self.lay_out(&folder)?);
+            }
             st::keep(&folder, &s)?;
             return Ok(line);
         }
@@ -793,6 +805,25 @@ impl Worker {
         s.next(Stage::Match);
         st::keep(&folder, &s)?;
         Ok(line)
+    }
+
+    /// The source laid out once its names are real, and from then on before each commit.
+    fn lay_out(&mut self, folder: &Path) -> Result<String, ToolError> {
+        let before = self.scores(folder)?;
+        let was = Snapshot::take(folder)?;
+        let done = match self.call(FORMAT_TOOL, json!({"folder": folder.display().to_string()})) {
+            Ok(o) => result_of(o),
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(e) => return Ok(format!(". The source couldn't be laid out: {}", e.message)),
+        };
+        let worse = self.worse(folder, &before)?;
+        if !worse.is_empty() {
+            was.put_back()?;
+            let _ = std::fs::remove_file(folder.join(format::STYLE));
+            self.hybrid(folder)?;
+            return Ok(format!(". Laying out the source made {} functions come out worse, so it is as it was", worse.len()));
+        }
+        Ok(format!(". {} files are laid out in LLVM's style, and will be before each commit", done["changed"].as_u64().unwrap_or(0)))
     }
 
     /// The scores a build now gives, and which fell from `before`.

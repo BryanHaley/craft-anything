@@ -1140,7 +1140,7 @@ and a builder in one conversation is told the same steps with the same tools):
 | 1. Whole | The matching decompiler writes every function, and all that compile go in the build, matching or not | The program builds; what doesn't is the original's assembly for now |
 | 2. Check | The project's check runs on it. When it fails, the function at fault is found by halving and the lead corrects its source | The check passes |
 | 3, 4. The same | The models write unit tests (`native_match_test`: inputs only, run on the original and the rebuild in the emulator) for each function that doesn't match, and correct its source until it passes | Every such function passes, and the check still does |
-| 5. Readable | One of each shared declaration (`native_match_share`), real names everywhere (`native_match_rename`), files and headers by what they do (`native_match_group`) | No function's score fell |
+| 5. Readable | One of each shared declaration (`native_match_share`), real names everywhere (`native_match_rename`), the source laid out in LLVM's style (`native_match_format`, and again before every commit from then on; the style is in the split's `.clang-format`), files and headers by what they do (`native_match_group`) | No function's score fell |
 | 6. Match | Each function to an exact match, as before | The project's goal |
 
 Each round of a step is committed in the project's history. A function that can't be made to pass in

@@ -1616,9 +1616,13 @@ fn kept_object(folder: &Path, m: &Manifest, rec: &Record, statics: &BTreeMap<u64
     let words = words_of(&text);
     let others: BTreeSet<&str> =
         rec.functions.iter().filter(|g| g.entry != f.entry && g.from == "c" && words.contains(g.symbol.as_str())).map(|g| g.symbol.as_str()).collect();
+    // How it's laid out makes no difference, unless it asks what line it is on.
+    let language = super::lookup::language_of(&f.source, split_is_cpp(folder));
+    let lines = words.contains("__LINE__") || words.contains("assert");
+    let code = |t: &str| language.filter(|_| !lines).map_or_else(|| t.to_string(), |l| super::format::squeezed(t, l));
     // A copy of the split (a small model's tries are built in one) has the same objects.
     let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).map(|s| super::small_model::in_copy(s, folder, Path::new("split"))).collect();
-    let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, f.copies, text, uses]);
+    let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, f.copies, code(&text), code(&uses)]);
     Some(Kept(format!("{FIRST_OBJECTS}/{:x}_{}", f.entry, craft_anything_evidence::sha256_hex(made_of.to_string().as_bytes()))))
 }
 
@@ -2219,6 +2223,18 @@ fn hybrid_units(folder: &Path, m: &Manifest, dropped: &BTreeSet<&str>, rests: &B
     Ok(units)
 }
 
+/// The functions (0x…) whose objects use any of the names a link found `undefined`: all of them, where
+/// the linker's own message is cut to an excerpt.
+fn users_of(folder: &Path, from_c: &[&Function], objects: &[String], undefined: &[String]) -> Vec<String> {
+    use object::{Object, ObjectSymbol};
+    let wanted: BTreeSet<String> = undefined.iter().map(|n| link_name(n)).collect();
+    let uses = |o: &String| {
+        let Ok(data) = std::fs::read(folder.join(o)) else { return false };
+        object::File::parse(&*data).is_ok_and(|f| f.symbols().any(|s| s.is_undefined() && s.name().is_ok_and(|n| wanted.contains(&link_name(n)))))
+    };
+    from_c.iter().zip(objects).filter(|(_, o)| uses(o)).map(|(f, _)| format!("{:#x}", f.entry)).collect()
+}
+
 fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadline: Instant) -> Result<Value, ToolError> {
     let cancel = cancel_of(ctx);
     let dir = folder.join(Layout::Hybrid.dir());
@@ -2545,6 +2561,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             "failed": line,
             "why": why,
             "undefined": undefined,
+            "unlinked": users_of(folder, &from_c, &m.hybrid_objects, &undefined),
             "undefined_fix": undefined_fix,
             "set_aside": set_aside,
             "names_without_a_place": unnamed,

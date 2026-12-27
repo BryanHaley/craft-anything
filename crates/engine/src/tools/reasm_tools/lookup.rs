@@ -31,6 +31,8 @@ pub struct Language {
     /// Whether [`super::small_model`] can take its source apart (`items`), which splicing an
     /// answer into a split needs.
     pub taken_apart: bool,
+    /// Whether clang-format lays it out ([`super::format`]).
+    pub clang_format: bool,
     /// The decompiler's own names of types and what the language calls each, when the decompiler
     /// writes its pseudo-code in it.
     pub decompiled: Option<&'static [(&'static str, &'static str)]>,
@@ -72,6 +74,7 @@ const C: Language = Language {
     lines_matter: false,
     directive: Some('#'),
     taken_apart: true,
+    clang_format: true,
     decompiled: Some(GHIDRA_TYPES),
     decompiled_code: "typedef int code();",
 };
@@ -97,6 +100,7 @@ pub const LANGUAGES: &[Language] = &[
         any_case: true,
         directive: None,
         taken_apart: false,
+        clang_format: false,
         decompiled: None,
         ..C
     },
@@ -111,6 +115,7 @@ pub const LANGUAGES: &[Language] = &[
         lines_matter: true,
         directive: None,
         taken_apart: false,
+        clang_format: false,
         decompiled: None,
         ..C
     },
@@ -123,6 +128,7 @@ pub const LANGUAGES: &[Language] = &[
         quotes: &['"'],
         directive: None,
         taken_apart: false,
+        clang_format: false,
         decompiled: None,
         ..C
     },

@@ -1757,6 +1757,11 @@ impl Worker {
         });
         // However the turn ended, keep what it left in the project's history.
         let history = self.engine.session().settings.build.history;
+        for s in small_model::splits(ws).iter().filter(|s| craft_anything_engine::tools::reasm_tools::format::kept(&s.folder)) {
+            if let Err(e) = self.call(craft_anything_engine::tools::reasm_tools::format::FORMAT_TOOL, json!({"folder": s.folder.display().to_string()})) {
+                log::warn!("{}'s source couldn't be laid out before its commit: {}", s.module, e.message);
+            }
+        }
         match craft_anything_engine::history::snapshot(ws, history, "After a builder turn") {
             Ok(_) | Err(craft_anything_engine::history::Off::TurnedOff | craft_anything_engine::history::Off::AppInPlace) => {}
             Err(off) => log::info!("no project history: {}", off.words()),

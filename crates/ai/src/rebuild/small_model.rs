@@ -1374,6 +1374,9 @@ const UNLINKED: usize = 8;
 pub(super) fn unlinked(built: &Value, scored: &BTreeMap<String, u64>) -> Vec<String> {
     let undefined = built["undefined"].as_array().is_some_and(|u| !u.is_empty());
     let Some(why) = built["why"].as_str().filter(|_| built["built"] == false && undefined) else { return Vec::new() };
+    if let Some(all) = built["unlinked"].as_array().filter(|a| !a.is_empty()) {
+        return all.iter().filter_map(Value::as_str).filter(|e| !scored.contains_key(*e)).map(str::to_string).collect();
+    }
     // Each function's object is named by its address: `build-hybrid/c_100260e0.reached.o:(.text+0x1c)`.
     let Ok(re) = regex::Regex::new(r"\bc_([0-9a-f]+)\.[a-z.]*o(?:bj)?:") else { return Vec::new() };
     let of: BTreeSet<String> = re.captures_iter(why).map(|c| format!("0x{}", &c[1])).filter(|e| !scored.contains_key(e)).collect();
@@ -2157,7 +2160,11 @@ impl Worker {
         }
         self.small_model_note_from(ws, notes.into_iter().map(|n| n.text).collect());
         match self.small_model_round(ws)? {
-            Round::Ran(done) => Ok(done),
+            Round::Ran(done) => {
+                // A step's round is committed as it ends, so this has only what matching changed.
+                self.commit(ws, done.lines().next().unwrap_or("Matched functions"));
+                Ok(done)
+            }
             Round::NotYet => Err(ToolError::new(ErrorCode::NotFound, "Small model mode has no split ready to translate functions into.").with_remediation(
                 "Make the split (native_reasm_split and native_reasm_library in app/match, with its compiler probed), or turn small model mode off for the builder to make it.",
             )),

@@ -189,7 +189,12 @@ pub(super) fn as_written(text: &str) -> String {
     let mut rest = text;
     while let Some(at) = rest.find(CALLER) {
         out.push_str(&rest[..at]);
-        rest = rest[at..].find("\n}\n").map_or("", |end| &rest[at + end + 3..]);
+        let mut depth = 0;
+        let end = rest[at..].char_indices().find(|(_, c)| {
+            depth += i32::from(*c == '{') - i32::from(*c == '}');
+            *c == '}' && depth == 0
+        });
+        rest = end.map_or("", |(end, _)| rest[at + end + 1..].strip_prefix('\n').unwrap_or(&rest[at + end + 1..]));
     }
     out.push_str(rest);
     // A callee in front has the first of these twice.
@@ -237,6 +242,9 @@ mod tests {
     fn a_draft_is_an_ordinary_function() {
         let text = "extern int g;\n\n__declspec(noinline) static int sub_10(int a1)\n{\n    return a1 + g;\n}\n\nvoid craft_calls_sub_10(int a1)\n{\n    sub_10(a1);\n}\n";
         assert_eq!(as_written(text), "extern int g;\n\nint sub_10(int a1)\n{\n    return a1 + g;\n}\n");
+        // Laid out by a formatter, short ones are on one line.
+        let laid = "extern int g;\n\n__declspec(noinline) static int sub_10(int a1) { return a1 + g; }\n\nvoid craft_calls_sub_10(int a1) { sub_10(a1); }\nint after;\n";
+        assert_eq!(as_written(laid), "extern int g;\n\nint sub_10(int a1) { return a1 + g; }\nint after;\n");
         // One with a callee in front keeps its own code after it, and the callee static.
         let two = "__declspec(noinline) __declspec(noinline) static int sub_10(int a1)\n{\n    return a1;\n}\n\nvoid craft_calls_sub_10(int a1)\n{\n    sub_10(a1);\n}\n\nint sub_20(int a1)\n{\n    return sub_10(a1);\n}\n";
         assert_eq!(

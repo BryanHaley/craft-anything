@@ -267,19 +267,55 @@ fn members(text: &str, sizes: &BTreeMap<String, u32>) -> Option<(String, Vec<Mem
     Some((head, out))
 }
 
-/// One type from every draft's: all the data any of them has at its place, and every function.
-fn together(all: &[(String, Vec<Member>)]) -> Option<(String, u32)> {
+/// A parameter without its name: `Class* a1` is `Class*`, `unsigned int` as it is.
+fn unnamed_parameter(p: &str) -> &str {
+    const TYPES: [&str; 11] = ["int", "char", "short", "long", "float", "double", "bool", "void", "unsigned", "signed", "__int64"];
+    let p = p.trim();
+    let from = p.rfind(|c: char| !is_word(c)).map_or(0, |i| i + 1);
+    if from == 0 || from == p.len() || TYPES.contains(&&p[from..]) || p.contains('(') { p } else { p[..from].trim_end() }
+}
+
+/// A member function's declaration taken apart: what it gives back, and its name with the types of
+/// what it takes.
+fn signature(method: &str) -> (String, String) {
+    let plain = |s: &str| {
+        let mut out = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        for c in ["*", "(", ")", ","] {
+            out = out.replace(&format!(" {c}"), c).replace(&format!("{c} "), c);
+        }
+        out
+    };
+    let open = method.find('(').unwrap_or(method.len());
+    let from = method[..open].trim_end().rfind(|c: char| !(is_word(c) || c == '~')).map_or(0, |i| i + 1);
+    let takes = match (method.find('('), method.rfind(')')) {
+        (Some(a), Some(b)) if a < b => {
+            let types: Vec<&str> = method[a + 1..b].split(',').map(unnamed_parameter).collect();
+            format!("{}({}){}", &method[from..a], types.join(","), method[b + 1..].split('{').next().unwrap_or_default())
+        }
+        _ => method[from..].to_string(),
+    };
+    (plain(&method[..from]), plain(&takes))
+}
+
+/// One type from every draft's: all the data any of them has at its place, and every function. Each
+/// comes with how many drafts have it so. Where they disagree on what a function gives back,
+/// `defined` has it by name as its own draft defines it; else most have it right.
+fn together(all: &[(String, Vec<Member>)], counts: &[usize], defined: &BTreeMap<String, String>) -> Option<(String, u32)> {
     let head = &all.first()?.0;
     if all.iter().any(|(h, _)| h != head) {
         return None;
     }
-    let (mut data, mut methods, mut end): (BTreeMap<u32, (u32, String)>, Vec<String>, u32) = (BTreeMap::new(), Vec::new(), 0);
-    for m in all.iter().flat_map(|(_, m)| m) {
+    let (mut data, mut end): (BTreeMap<u32, (u32, String)>, u32) = (BTreeMap::new(), 0);
+    let mut order: Vec<String> = Vec::new();
+    let mut ways: BTreeMap<String, BTreeMap<String, (usize, String)>> = BTreeMap::new();
+    for (m, n) in all.iter().zip(counts).flat_map(|((_, m), n)| m.iter().map(move |m| (m, *n))) {
         match m {
             Member::Method(s) => {
-                if !methods.contains(s) {
-                    methods.push(s.clone());
+                let (gives, takes) = signature(s);
+                if !ways.contains_key(&takes) {
+                    order.push(takes.clone());
                 }
+                ways.entry(takes).or_default().entry(gives).or_insert((0, s.clone())).0 += n;
             }
             Member::Data { at, size, text } => {
                 end = end.max(at.checked_add(*size)?);
@@ -311,11 +347,40 @@ fn together(all: &[(String, Vec<Member>)]) -> Option<(String, u32)> {
     if end > at {
         out.push_str(&format!("    char unknown_{at:x}[{}];\n", end - at));
     }
-    for m in methods {
+    let one = |takes: &String| -> Option<String> {
+        let ways = ways.get(takes)?;
+        let name = takes.split('(').next().unwrap_or_default().trim();
+        let own = defined.get(name).and_then(|g| ways.get(g));
+        own.or_else(|| ways.values().max_by_key(|w| w.0)).map(|w| w.1.clone())
+    };
+    for m in order.iter().filter_map(one) {
         out.push_str(&format!("    {m}{}\n", if m.ends_with('}') { "" } else { ";" }));
     }
     out.push_str("};");
     Some((out, end))
+}
+
+/// A function's declarations as the drafts have them, with one for each way it is called: what it
+/// gives back is as `defined` says, or as most have it. None for anything else, or when a C name
+/// would be declared two ways.
+fn declared_once(texts: &BTreeMap<String, usize>, defined: Option<&BTreeMap<String, String>>) -> Option<String> {
+    if texts.keys().any(|t| !t.contains('(') || t.starts_with("typedef")) {
+        return None;
+    }
+    let mut ways: BTreeMap<String, Vec<(String, usize, &String)>> = BTreeMap::new();
+    for (t, n) in texts {
+        let (gives, takes) = signature(t.trim_end_matches(';'));
+        ways.entry(takes).or_default().push((gives, *n, t));
+    }
+    if ways.len() > 1 && texts.keys().any(|t| t.contains("extern \"C\"")) {
+        return None;
+    }
+    let pick = |(takes, all): (&String, &Vec<(String, usize, &String)>)| {
+        let own = defined.and_then(|d| d.get(takes.split('(').next()?.trim()));
+        let own = own.and_then(|g| all.iter().find(|(gives, _, _)| gives.trim_start_matches("extern \"C\" ") == g));
+        own.or_else(|| all.iter().max_by_key(|w| w.1)).map(|w| w.2.clone())
+    };
+    ways.iter().map(pick).collect::<Option<Vec<_>>>().map(|v| v.join("\n"))
 }
 
 /// The types `text` has whole ones of, among `names`.
@@ -340,6 +405,40 @@ fn type_name(key: &str) -> Option<&str> {
     ["struct ", "class ", "union "].iter().find_map(|w| key.strip_prefix(w))
 }
 
+/// A type whose name says no address (`T0`) is each draft's own, and two drafts' are different things
+/// under one name: each gets its draft's address in its name, in the record too, where a compiler's
+/// name for a function has its parameters' types.
+fn own_to_each(texts: &mut [(u64, &PathBuf, String)], leave: &BTreeSet<u64>, rec: &mut Record) {
+    let plain = |n: &str| n.len() <= 5 && n.starts_with(|c: char| c.is_ascii_uppercase()) && n[1..].chars().all(|c| c.is_ascii_digit()) && n.len() > 1;
+    let types = |text: &str| -> Vec<(String, String)> {
+        items(text)
+            .iter()
+            .filter(|i| i.kind == Kind::Declaration)
+            .filter_map(|i| Some((type_name(&i.key).filter(|n| plain(n))?.to_string(), text[i.start..i.end].trim().to_string())))
+            .collect()
+    };
+    let mut ways: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (_, _, text) in texts.iter().filter(|t| !leave.contains(&t.0)) {
+        for (n, t) in types(text) {
+            ways.entry(n).or_default().insert(t);
+        }
+    }
+    let Some(cpp) = lookup::language("C++") else { return };
+    for (entry, _, text) in texts.iter_mut().filter(|t| !leave.contains(&t.0)) {
+        let new: BTreeMap<String, String> = types(text).into_iter().filter(|(n, _)| ways.get(n).is_some_and(|w| w.len() > 1)).map(|(n, _)| (n.clone(), format!("{n}_{entry:08x}"))).collect();
+        if new.is_empty() {
+            continue;
+        }
+        let at: BTreeMap<usize, (usize, &str)> = words_in(text, cpp).into_iter().filter_map(|(i, w)| Some((i, (w.len(), new.get(w)?.as_str())))).collect();
+        let now = replaced(text, &at);
+        *text = now;
+        let more: Vec<(String, u64)> = rec.symbols.iter().filter(|(n, _)| n.starts_with('?')).map(|(n, a)| (in_record(n, &new), *a)).collect();
+        for (n, a) in more {
+            rec.symbols.entry(n).or_insert(a);
+        }
+    }
+}
+
 /// The drafts at `folder` with one of each declaration, in [`TYPES`], but for those in `leave`.
 pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolError> {
     let rec = record(folder)?;
@@ -353,11 +452,23 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
         }
         texts.push((*entry, p, read(&kept)?));
     }
+    let mut rec = rec;
+    own_to_each(&mut texts, leave, &mut rec);
+    write(&folder.join(RECORD), &serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::invalid(e.to_string()))?)?;
     // Every declaration, by its key, with the drafts that have it.
+    // What each member function gives back where it is defined, by its type and name.
+    let mut defined: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut found: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     for (_, _, text) in texts.iter().filter(|t| !leave.contains(&t.0)) {
-        for i in items(text).iter().filter(|i| i.kind == Kind::Declaration && !i.key.starts_with("fwd ")) {
+        let parts = items(text);
+        for i in parts.iter().filter(|i| i.kind == Kind::Definition) {
+            // One of no type is under no name.
+            let (of, name) = i.key.rsplit_once("::").unwrap_or(("", &i.key));
+            let head = text[i.start..i.end].split(&i.key).next().unwrap_or_default().replace("__declspec(noinline)", "").replace("static ", "");
+            defined.entry(of.to_string()).or_default().insert(name.to_string(), signature(&format!("{head} x(")).0);
+        }
+        for i in parts.iter().filter(|i| i.kind == Kind::Declaration && !i.key.starts_with("fwd ")) {
             let said = text[i.start..i.end].trim().to_string();
             if !found.contains_key(&i.key) {
                 order.push(i.key.clone());
@@ -378,7 +489,9 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
             let name = type_name(&key).unwrap_or_default().to_string();
             let texts = &found[&key];
             let needs: BTreeSet<&String> = texts.keys().flat_map(|t| wholes(t, &all_types)).filter(|n| **n != name).collect();
-            if needs.iter().any(|n| own_names.contains(*n)) {
+            // A helper with code of its own that one draft made up for itself is that draft's.
+            let helper = texts.len() == 1 && texts.values().all(|n| *n == 1) && texts.keys().all(|t| t.split_once('{').is_some_and(|(_, b)| b.contains('{')));
+            if helper || needs.iter().any(|n| own_names.contains(*n)) {
                 own_names.insert(name);
                 continue;
             }
@@ -387,7 +500,9 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
                 continue;
             }
             let parts: Option<Vec<_>> = texts.keys().map(|t| members(t, &sizes)).collect();
-            match (parts.as_deref().and_then(together), texts.len()) {
+            let counts: Vec<usize> = texts.values().copied().collect();
+            let none = BTreeMap::new();
+            match (parts.as_deref().and_then(|p| together(p, &counts, defined.get(&name).unwrap_or(&none))), texts.len()) {
                 (Some((text, size)), _) => {
                     sizes.insert(name, size);
                     types.push((key, text));
@@ -408,6 +523,12 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
     let mut others: Vec<(String, String)> = Vec::new();
     for key in order.iter().filter(|k| type_name(k).is_none()) {
         let texts = &found[key];
+        if texts.len() > 1
+            && let Some(one) = declared_once(texts, defined.get(""))
+        {
+            others.push((key.clone(), one));
+            continue;
+        }
         let text = texts.keys().next().cloned().unwrap_or_default();
         let whole = !text.contains('*') && !text.contains('(') && own_names.iter().any(|n| text.contains(n.as_str()));
         if texts.len() == 1 && !whole {
@@ -416,13 +537,23 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
             own_names.insert(key.rsplit(' ').next().unwrap_or(key).to_string());
         }
     }
+    let Some(cpp) = lookup::language("C++") else { return Ok(SharedOnes::default()) };
     let given: BTreeSet<&str> = types.iter().chain(&others).map(|(k, _)| k.as_str()).collect();
     let guard = guard_of("types.h");
     let mut header = format!("#ifndef {guard}\n#define {guard}\n\n");
-    for n in &all_types {
+    // Those no draft knows the inside of are only named.
+    let mut named = all_types.clone();
+    for (_, _, text) in texts.iter().filter(|t| !leave.contains(&t.0)) {
+        named.extend(items(text).iter().filter_map(|i| type_name(i.key.strip_prefix("fwd ")?).map(str::to_string)));
+    }
+    for n in &named {
         header.push_str(&format!("struct {n};\n"));
     }
-    for (_, t) in types.iter().chain(&others) {
+    // A type's own code uses data and functions, which need a type only by name, but for a list of
+    // whole ones.
+    let whole_list = |t: &str| t.contains('[') && !t.contains('*') && all_types.iter().any(|n| words_of(t, cpp).contains(n));
+    let (after, before): (Vec<_>, Vec<_>) = others.iter().partition(|(_, t)| whole_list(t));
+    for (_, t) in before.into_iter().chain(&types).chain(after) {
         header.push_str(&format!("\n{t}\n"));
     }
     header.push_str("\n#endif\n");
@@ -1096,6 +1227,26 @@ mod tests {
         // One that needs its own copies gets them back.
         share(&f, &[0x2000].into()).unwrap();
         assert_eq!(text(&f, "first_pass/00002000.cpp"), SECOND);
+    }
+
+    #[test]
+    #[ignore = "live: needs a split with drafts from a first pass; set CRAFT_ANYTHING_SHARE_SPLIT to a copy's folder"]
+    fn live_a_real_splits_drafts_are_shared() {
+        let folder = PathBuf::from(std::env::var("CRAFT_ANYTHING_SHARE_SPLIT").unwrap());
+        let done = share(&folder, &BTreeSet::new()).unwrap();
+        println!("{} functions, {} declarations, {} their own: {:?}", done.functions, done.declarations, done.own.len(), done.own.iter().take(40).collect::<Vec<_>>());
+        assert!(done.functions > 0);
+    }
+
+    /// FDNY's drafts disagreed on what 200 member functions give back, and no file with their
+    /// shared type compiled.
+    #[test]
+    fn a_member_function_is_declared_as_it_is_defined() {
+        let (_d, f) = split();
+        std::fs::write(f.join("first_pass/00002000.cpp"), SECOND.replace("void sub_00001000(int);", "int sub_00001000( int );")).unwrap();
+        share(&f, &BTreeSet::new()).unwrap();
+        let types = text(&f, TYPES);
+        assert!(types.contains("void sub_00001000(int);") && types.matches("sub_00001000").count() == 1, "{types}");
     }
 
     #[test]
