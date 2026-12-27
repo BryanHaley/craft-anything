@@ -1540,3 +1540,28 @@ fn a_call_that_leaves_something_behind_is_made_once() {
     let calls = s.lines().filter(|l| l.starts_with(' ')).map(|l| l.matches("sub_00409000(").count()).sum::<usize>();
     assert_eq!(calls, 1, "{s}");
 }
+
+/// The same number set on each way isn't a variable that only one of them sets.
+#[test]
+fn a_number_each_way_sets_is_known_on_each() {
+    // push {r4, lr}; cmp r0, #0; beq a; bl f; mov r4, #7; bl f; b out; a: bl g; mov r4, #7; bl g;
+    // out: mov r0, r4; pop {r4, lr}; bx lr
+    let code = [
+        0xe92d_4010,
+        0xe350_0000,
+        0x0a00_0003,
+        0xeb00_1ffb,
+        0xe3a0_4007,
+        0xeb00_1ff9,
+        0xea00_0002,
+        0xeb00_23f7,
+        0xe3a0_4007,
+        0xeb00_23f5,
+        0xe1a0_0004,
+        0xe8bd_4010,
+        0xe12f_ff1e,
+    ];
+    let s = by_ads(&code);
+    let (sets, back) = (s.matches("= 7;").count(), s.matches("return 7;").count());
+    assert!(back > 0 && sets == 0 || sets == 2, "{s}");
+}

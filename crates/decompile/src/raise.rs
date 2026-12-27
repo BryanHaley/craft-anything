@@ -1318,6 +1318,9 @@ impl<'a> Raise<'a> {
             }
             if b == n.block as usize {
                 found |= called(n.block, n.at, LAST);
+            } else if b == 0 {
+                // There's a way that doesn't come by where it's set: another like it was, there.
+                return false;
             } else if seen.insert(b) {
                 found |= called(b as u32, 0, LAST);
                 todo.extend(&self.s.blocks[b].preds);
