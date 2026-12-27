@@ -1532,6 +1532,9 @@ pub(super) fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// Where a first pass's objects are kept between builds, and what [`Kept`] was made of.
 const FIRST_OBJECTS: &str = "build-first-pass";
 /// Raised when what's done to an object after compiling changes.
+/// Functions set aside with all the compiler said; the rest have its first error (FDNY's 2,500 came
+/// to 11 MB).
+const WHOLE_REASONS: usize = 40;
 const KEPT_VERSION: u32 = 4;
 
 /// Whether a function's source is as the first pass wrote it ([`super::first_pass`]).
@@ -2327,11 +2330,14 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             }
             (_, why) => {
                 aside.push(f);
+                // A shared header with an error in it fails them all, and once says it.
+                let why = why.unwrap_or_default();
+                let why = if set_aside.len() < WHOLE_REASONS { why } else { why.lines().find(|l| l.contains("error")).unwrap_or(&why).chars().take(300).collect() };
                 set_aside.push(json!({
                     "entry": format!("{:#x}", f.entry),
                     "symbol": f.symbol,
                     "source": f.source,
-                    "why": why.unwrap_or_default(),
+                    "why": why,
                 }));
             }
         }

@@ -1092,6 +1092,9 @@ fn headers(folder: &Path, rec: &Record) -> Result<usize, ToolError> {
         .map(|i| (i.key.clone(), text[i.start..i.end].trim().to_string()))
         .collect();
     let names: BTreeSet<String> = parts.iter().filter_map(|(k, _)| type_name(k)).map(str::to_string).collect();
+    // Those named there and nowhere defined stay named.
+    let mut named = names.clone();
+    named.extend(items(&text).iter().filter_map(|i| type_name(i.key.strip_prefix("fwd ")?).map(str::to_string)));
     let reserved = ["matched", "context", "types"];
     let mut home: Vec<Option<String>> = parts
         .iter()
@@ -1100,8 +1103,22 @@ fn headers(folder: &Path, rec: &Record) -> Result<usize, ToolError> {
             uses.get(name).and_then(|u| u.iter().max_by_key(|(_, n)| **n)).map(|(s, _)| s.clone()).filter(|s| !reserved.contains(&s.as_str()))
         })
         .collect();
-    let at: BTreeMap<&str, usize> = parts.iter().enumerate().filter_map(|(i, (k, _))| Some((type_name(k)?, i))).collect();
-    let needs: Vec<Vec<usize>> = parts.iter().enumerate().map(|(i, (_, t))| wholes(t, &names).into_iter().filter_map(|n| at.get(n.as_str()).copied()).filter(|j| *j != i).collect()).collect();
+    let called = |k: &str| k.rsplit(' ').next().unwrap_or(k).to_string();
+    let mut at: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, (k, _)) in parts.iter().enumerate() {
+        at.entry(called(k)).or_default().push(i);
+    }
+    let cpp_words = lookup::language("C++").map(|l| parts.iter().map(|(_, t)| words_of(t, l)).collect::<Vec<_>>()).unwrap_or_default();
+    // What each needs before it: the types it holds whole, and with code of its own all that uses.
+    let needs: Vec<Vec<usize>> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, (_, t))| {
+            let code = t.split_once('{').is_some_and(|(_, b)| b.contains('{'));
+            let used: Vec<&String> = if code { cpp_words.get(i).into_iter().flatten().collect() } else { wholes(t, &names) };
+            used.into_iter().filter_map(|n| at.get(n)).flatten().copied().filter(|j| *j != i).collect()
+        })
+        .collect();
     // What types.h keeps, it needs whole; and a header that would need itself gives up what does.
     loop {
         let mut moved = false;
@@ -1149,7 +1166,7 @@ fn headers(folder: &Path, rec: &Record) -> Result<usize, ToolError> {
         let guard = guard_of(&format!("{name}.h"));
         let mut out = format!("#ifndef {guard}\n#define {guard}\n\n");
         if first {
-            for n in &names {
+            for n in &named {
                 out.push_str(&format!("struct {n};\n"));
             }
         } else {
@@ -1364,6 +1381,18 @@ mod tests {
         let (types, first) = (text(&f, TYPES), text(&f, "first_pass/00001000.cpp"));
         assert!(first.contains("Class_20 o3;\n    o3.heat = 2.0f;"), "a variable's name can end in a number, and a type is no variable: {first}");
         assert!(types.contains("struct Class_20 { int heat; }") && types.contains("{ Class_20* smoke; int field_4; int Get(int field_4) { return this->smoke->heat + this->field_4; }"), "{types}");
+    }
+
+    /// FDNY's shared types with code of their own came before what that code uses, and nothing built.
+    #[test]
+    fn a_type_with_code_has_what_it_uses_before_it() {
+        let (_d, f) = split();
+        share(&f, &BTreeSet::new()).unwrap();
+        let types = text(&f, TYPES).replace("struct Class_20 {", "struct Helper { void Set(Unknown*) { DAT_00004000 = 1; } };\nstruct Class_20 {").replace("struct Class_10;", "struct Unknown;\nstruct Class_10;");
+        std::fs::write(f.join(TYPES), types).unwrap();
+        group(&f, &[("src/Fire.cpp".to_string(), vec![0x1000, 0x2000])].into()).unwrap();
+        // Nothing uses the helper, so it stays, and what it uses with it.
+        assert!(text(&f, TYPES).contains("struct Unknown;") && text(&f, TYPES).contains("extern int DAT_00004000;") && !text(&f, "include/Fire.h").contains("DAT_00004000"), "{}", text(&f, TYPES));
     }
 
     #[test]
