@@ -9,6 +9,7 @@ pub mod asm;
 pub mod bits;
 pub mod bytes;
 pub mod cases;
+mod checked;
 pub mod classes;
 pub mod compiler;
 pub mod copies;
@@ -47,6 +48,7 @@ pub mod omf;
 pub mod pairs;
 pub mod passed;
 pub mod pcode;
+mod phrases;
 pub mod picks;
 pub mod plain;
 pub mod pool;
@@ -273,6 +275,9 @@ fn written(s: &Studied, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guar
     };
     let own: Vec<tree::Expr> = source.params.iter().filter_map(|p| p.1).map(tree::Expr::Var).collect();
     let whole = own.len() == source.params.len() && last.is_some_and(|c| c.args.ends_with(&own));
+    if s.program.visual && !s.program.object {
+        phrases::all(&mut source, &linked.code);
+    }
     source.gathered = whole && s.shapes.gathered.contains(&source.entry);
     shape_up(&mut source, &linked.code, s.program.visual);
     if s.program.kept {
@@ -358,6 +363,9 @@ fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destruc
     }
     let vars = out.vars.clone();
     tree::each_expr_mut(&mut out.body, &mut |e| as_whole(e, &vars));
+    if deep {
+        checked::reads(&mut out);
+    }
     Some(out)
 }
 

@@ -96,6 +96,12 @@ impl Code {
     }
 }
 
+/// What Visual C++ 7 made of a few lines of our own, functions one after the other.
+fn compiled(hex: &str, starts: &[u32]) -> Code {
+    let byte = |k: usize| u8::from_str_radix(&hex[k..k + 2], 16).unwrap_or(0x90);
+    Code { bytes: (0..hex.len()).step_by(2).map(byte).collect(), starts: starts.iter().copied().collect(), ..Code::default() }
+}
+
 /// The line that says what a function takes and gives.
 fn head(source: &str, entry: u32) -> String {
     let name = format!("sub_{entry:08x}(");
@@ -1245,4 +1251,186 @@ fn an_array_that_is_a_part_is_declared_as_one() {
     // Its functions are the program's.
     let named = |n: &str| craft_anything_decompile::score::address_in(&format!("??{n}{class}@@QAE@XZ"));
     assert_eq!((named("0"), named("1")), (Some(make), Some(end)));
+}
+
+/// Tests that all go to one `return 0`, which stands right after the first, were an `if` each.
+#[test]
+fn a_return_after_the_first_test_was_an_early_one() {
+    let c = compiled(
+        "568b7424088b0650e83300000083c40484c0750432c05ec38b4c240c8b1152e81c00000083c40484c074e98b460450e80c00000083c40484c00f95c0\
+         5ec39090b801000000c3",
+        &[0x401000, 0x401040],
+    );
+    let s = c.source(0x401000);
+    // bool early(int *a, int *b) { if (!part(*a)) return 0; if (!part(*b)) return 0; if (!part(a[1])) return 0; return 1; }
+    assert!(!s.contains("&&") && s.matches("return 0;").count() == 3 && s.contains("return 1;"), "{s}");
+}
+
+/// What was added to a number that went down first is in the same variable.
+#[test]
+fn a_number_changed_in_steps_is_one_variable() {
+    let c = compiled("8b4c240883f901568b742408740a4e8bc699f7f92bca03f156e81200000083c4045ec390909090909090909090909090b801000000c3", &[0x401000, 0x401030]);
+    let s = c.source(0x401000);
+    // int round_up(int a, int n) { if (n != 1) { a = a - 1; a = a + (n - a % n); } return part(a); }
+    assert!(s.contains("a1 = a1 - 1;") && s.contains("% "), "{s}");
+    let sums = s.lines().filter(|l| l.trim().starts_with("a1 = a1 + ")).count();
+    assert_eq!(sums, 1, "{s}");
+}
+
+/// A part's address that's made ready before the test of what's in it is what the test works on too.
+#[test]
+fn a_part_is_asked_through_its_own_address() {
+    let c = compiled(
+        "8b410485c074076a00e822000000c390568bf18b461485c08d4e1074076a00e80c000000c706010000005ec3909090908b4424048901c20400",
+        &[0x401000, 0x401010, 0x401030],
+    );
+    let s = c.source(0x401010);
+    // struct Arr { int *d; int n; void clear() { if (n != 0) size(0); } }; void Sum::g() { a.clear(); x[0] = 1; }
+    let test = s.lines().find(|l| l.trim().starts_with("if (")).unwrap_or_default();
+    assert!(!test.contains("field_14") && s.contains("this + 16"), "{s}");
+}
+
+/// One that leads to the next by how far away it is, or by nothing, is found by one expression each time.
+#[test]
+fn the_next_one_by_distance_is_nothing_or_a_sum() {
+    let c = compiled(
+        "8b54240485d274088b410403c2c2040033c0c2040090909090909090909090905356578bf98b0785c074368b770403f085f6742d8b5c24108b46083b\
+         c3742a5053e83a00000083c40885c074048b06eb038b460485c074098b770403f085f675d75f5e33c05bc204005f8bc65e5bc2040090909090909090\
+         90909090909090908b4424042b442408c3",
+        &[0x401000, 0x401020, 0x401080],
+    );
+    let s = c.source(0x401020);
+    // Node *at(int d) { return d ? (Node *)(base + d) : 0; } ... n = key < n->key ? at(n->left) : at(n->right);
+    assert!(s.matches(" != 0 ? ").count() == 3 && !s.contains("break;"), "{s}");
+}
+
+/// A check of an index and the read after it are one function put in place, which reads the size again.
+#[test]
+fn a_checked_read_is_a_function_of_its_own() {
+    let c = compiled(
+        "83ec0c56578b7c241885ff8bf17c053b7e047c258d44240850c744240c01000000c744241000000000c744241409000000e87a00000083c4048b0e8d\
+         04b95f5e83c40cc204009090909090909090909083ec0c56578bf98b470833f685c07e4085f67c053b77087c258d44240850c744240c01000000c744\
+         241000000000c744241409000000e82500000083c4048b4f04c704b1000000008b4708463bf07cc05f5e83c40cc390909090909090909090b8010000\
+         00c3",
+        &[0x401000, 0x401050, 0x4010b0],
+    );
+    let s = c.source(0x401050);
+    // int &at(int i) { if (i < 0 || i >= n) { Err e; ... complain(&e); } return d[i]; } ... for (...) a.at(i) = 0;
+    let (inside, rest) = s.rsplit_once("::sub_").unwrap_or_default();
+    assert!(inside.contains("< 0 ||") && inside.contains("sub_004010b0(") && !rest.contains("< 0 ||") && rest.contains("->then("), "{s}");
+}
+
+/// A byte that's kept over other calls is in a variable of a byte.
+#[test]
+fn a_byte_a_call_gives_is_kept_as_one() {
+    let c = compiled(
+        "53568b74240c56e824000000568ad8e82c00000083c4085e8ac3c70550104000030000005bc390909090909090909090b801000000c3909090909090\
+         90909090b801000000c390909090909090909090b801000000c3",
+        &[0x401000, 0x401030, 0x401040, 0x401050],
+    );
+    let s = c.source(0x401000);
+    // char both(int a) { char r = asks(a); adds(a); kept = 3; return r; }
+    assert!(s.lines().any(|l| l.starts_with("    char ")) && !s.contains("(char)"), "{s}");
+}
+
+/// A byte given back where something ends first is a byte still.
+#[test]
+fn a_byte_given_back_past_a_destructor_is_one() {
+    let mut c = compiled(
+        "6aff68b810400064a100000000506489250000000083ec14a10090400033442420568b74242857568d4c24308944241ce89b00000033ff3bf7897c24\
+         247e21908d4424085056e89500000083c40884c0753e56e89800000083c404473bfe7ce08d4c242cc7442424ffffffffe88f000000b0018b4c241c64\
+         890d000000008b4c2418334c24285f5e83c420e9800000008d4c242cc7442424ffffffffe85f00000032c0ebce90909090909090909090908d4d04e9\
+         48000000b808904000e95e00000090909090909090909090909090908b4424048901c2040090909090909090b801000000c390909090909090909090\
+         b801000000c390909090909090909090c70100000000c39090909090909090903b0d009040007501c3e9f2ffffff9090b801000000c3",
+        &[0x401000, 0x4010d0, 0x4010e0, 0x4010f0, 0x401100, 0x401110, 0x401120],
+    );
+    c.guards.insert(0x4010b8, ExceptionTable { unwind: vec![(-1, 0x4010b0)], ..ExceptionTable::default() });
+    let s = c.source(0x401000);
+    // bool guarded(int a) { Str s(a); char b[16]; for (...) { if (asks(a, b)) return false; adds(a); } return true; }
+    assert!(s.contains("char sub_00401000("), "{s}");
+}
+
+/// The compiler notes where an object it passes by value is, which is nothing the source does.
+#[test]
+fn the_compilers_note_of_an_argument_is_left_out() {
+    let mut c = compiled(
+        "8bc18b4c2404c700000000008b1185d274048910ff02c20400909090909090908b0185c0740eff088b018338007f05e9ec000000c390909090909090\
+         909090908b4424048b10035424088911ff088b4424048338007f098d4c2404e8c0000000c20800909090909090909090909090906aff680811400064\
+         a100000000506489250000000083ec08566a018d442408508bf1e8990000006a03518bc4c700000000008b4c240c85c9c744241c0000000089642410\
+         740889088b44240cff008bcee87bffffff8b44240485c0c70602000000c7442414ffffffff7414ff088b4c24048339007f098d4c2404e8310000008b\
+         4c240c64890d000000005e83c414c3908d4dece918ffffffb808904000e92e0000009090909090909090909090909090c70100000000c39090909090\
+         909090908b4424048b5424088910c20800909090b801000000c3",
+        &[0x401000, 0x401020, 0x401040, 0x401070, 0x401120, 0x401130, 0x401140],
+    );
+    c.guards.insert(0x401108, ExceptionTable { unwind: vec![(-1, 0x401100)], ..ExceptionTable::default() });
+    let s = c.source(0x401070);
+    // void Hand::hands() { Str q = made(1); takes(Str(q), 3); n = 2; } ... Str(const Str &o) { p = 0; if (o.p != 0) { p = o.p; ++*p; } }
+    assert!(s.contains("P1((P1_0 *)0") && !s.contains(" = (int)this;"), "{s}");
+}
+
+/// What a loop goes to when it's done is no early return.
+#[test]
+fn a_loop_that_ends_in_a_return_is_no_early_one() {
+    let c = compiled(
+        "5356578bf98b470433f685c07e1e8b5c24108b078b0cb051e84300000083c4043bc374108b4704463bf07ce65f5e32c05bc208008b44241485c07419\
+         8b178b0cb289088b178b4cb2048948048b178b4cb2088948085f5eb0015bc20800909090b801000000c3",
+        &[0x401000, 0x401060],
+    );
+    let s = c.source(0x401000);
+    // if (n > 0) { do { if (part(d[i]) == key) { if (out) { ... } return 1; } i++; } while (i < n); } return 0;
+    assert!(s.contains(" > 0) {") && !s.contains(" <= 0) {"), "{s}");
+}
+
+/// What's one of two numbers two apart is worked out by the compiler, not the source.
+#[test]
+fn one_of_two_numbers_is_a_choice() {
+    let c =
+        compiled("53568b74240c578b7c24145657e81e00000057568bd8e81500000083c41033c93bc30f9dc15f5e5b8d4c09ff8bc1c3908b4424042b442408c3", &[0x401000, 0x401030]);
+    let s = c.source(0x401000);
+    // int way(int a, int b) { bool c = before(a, b) < before(b, a); return !c ? 1 : -1; }
+    assert!(s.contains(" ? 1 : -1") && !s.contains(" - 1"), "{s}");
+}
+
+/// The table of a class it's built on is given to an object first, and stays in the code.
+#[test]
+fn a_table_given_twice_stays() {
+    let c = compiled(
+        "8bc1c70000904000c7400401000000c38bc1c70004904000c7400402000000c38bc1c7400401000000c7400804904000c7400c02000000c7000c9040\
+         00c7400808904000c7401003000000c390909090",
+        &[0x401000, 0x401010, 0x401020],
+    );
+    let s = c.source(0x401020);
+    // struct Both : First, Second { int h; Both(); ... }; Both::Both() { h = 3; }
+    assert!(s.matches("volatile").count() == 1, "{s}");
+}
+
+/// A number in memory that's changed and then given to a call is read there again.
+#[test]
+fn a_number_just_changed_is_read_again() {
+    let c = compiled(
+        "538b5c240883fb03568bf1750f6a01e89c00000083c4045e5bc2040085db57740583fb0175248b460450e8810000008bf883c40485ff746d6a02e871\
+         00000057893ee86900000083c40883fb05751c8b460485c07e04488946048b4e04518bcee85b0000005f5e5bc2040083fb0675358b46043b067d0440\
+         8946048b5604528bcee83a00000084c0751b8d9b000000008b7e044f8bc7508bce897e04e81f00000084c074eb5f5e5bc204009090909090b8010000\
+         00c3909090909090909090908b4424048901c20400",
+        &[0x401000, 0x4010b0, 0x4010c0],
+    );
+    let s = c.source(0x401000);
+    // void Page::back(int way) { ... if (way == 6) { ... if (!at(n)) do { n--; } while (!at(n)); ... }
+    let last = s.lines().rfind(|l| l.contains("sub_004010c0(")).unwrap_or_default();
+    assert!(last.contains("while (") && last.contains("this->field_4"), "{s}");
+}
+
+/// A checked read of an array that's at an address of its own is such a function too.
+#[test]
+fn a_checked_read_of_a_global_is_a_function() {
+    let c = compiled(
+        "83ec0c56578b7c241885ff8bf17c053b7e047c258d44240850c744240c01000000c744241000000000c744241409000000e86a00000083c4048b0e8d\
+         04b95f5e83c40cc204009090909090909090909083ec0c568b74241485f67c083b35449040007c258d44240450c744240801000000c744240c000000\
+         00c744241009000000e81a00000083c4048b0d409040008b14b152e81800000083c4045e83c40cc3b801000000c390909090909090909090b8010000\
+         00c3",
+        &[0x401000, 0x401050, 0x4010a0, 0x4010b0],
+    );
+    let s = c.source(0x401050);
+    // int &at(int i) { if (i < 0 || i >= n) { Err e; ... complain(&e); } return d[i]; } ... part(all.at(k));
+    assert!(s.contains("H0 *)((int)DAT_00409040))->then("), "{s}");
 }

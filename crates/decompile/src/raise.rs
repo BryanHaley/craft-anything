@@ -234,6 +234,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         homes: r.homes(),
         far: std::collections::BTreeSet::new(),
         anew,
+        twice: std::collections::BTreeSet::new(),
         adds: crate::short::adds(&s, &p.image),
         steady: !s.held.is_empty(),
         one_home: std::mem::take(&mut r.one_home),
@@ -362,9 +363,11 @@ pub fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
         if gives.is_none() && st.peek().is_some() && st.all(there) {
             gives = Some(Ty::Float(4));
         }
+        let left = s.blocks.iter().filter_map(|b| if let End::Return { eax, .. } = b.end { Some(s.node(eax).size) } else { None });
         gives = match (choices.gives, gives) {
             (Some(false), _) => None,
-            (Some(true), None) => guess.or(Some(INT)),
+            // What was cut to so many bytes when this was decided before is that wide.
+            (Some(true), None) => guess.or(Some(Ty::Int(left.max().filter(|n| *n < 4 && s.visual).unwrap_or(4), true))),
             (_, None) => guess,
             (_, g) => g,
         };
@@ -398,6 +401,31 @@ fn hands_on(s: &Ssa) -> bool {
     !ends.is_empty() && stored && ends.iter().all(|e| s.node(*e).kind == Kind::Entry(Loc::Slot(4))) && s.code.iter().any(copied)
 }
 
+/// Whether a byte is all that's put in eax on every way to a block that has nothing put there itself.
+fn bytes_before(s: &Ssa, block: usize) -> bool {
+    let (mut todo, mut seen, mut any) = (vec![block], HashSet::new(), false);
+    while let Some(b) = todo.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        let b = &s.blocks[b];
+        let sets = |i: &&Instruction| {
+            let own = i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX;
+            let reads = matches!(i.mnemonic(), iced_x86::Mnemonic::Cmp | iced_x86::Mnemonic::Test | iced_x86::Mnemonic::Push);
+            own && !reads || matches!(i.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall)
+        };
+        match s.code.get(b.code.clone()).unwrap_or(&[]).iter().rev().find(sets) {
+            Some(i) if i.op_count() == 2 && i.op0_register() == Register::AL && (i.mnemonic() == iced_x86::Mnemonic::Mov || crate::shape::clears(i)) => {
+                any = true
+            }
+            Some(_) => return false,
+            None if b.preds.is_empty() => return false,
+            None => todo.extend(&b.preds),
+        }
+    }
+    any
+}
+
 /// Whether eax is set for the caller: something puts a value there that nothing else uses.
 fn leaves(s: &Ssa) -> Option<Ty> {
     if s.visual && hands_on(s) {
@@ -416,8 +444,11 @@ fn leaves(s: &Ssa) -> Option<Ty> {
     let mut some = false;
     // The last thing put in eax before a return is only a byte.
     let mut size = 4;
-    for b in &s.blocks {
+    for (k, b) in s.blocks.iter().enumerate() {
         if let End::Return { .. } = b.end {
+            if s.visual && bytes_before(s, k) {
+                size = 1;
+            }
             let last = s
                 .code
                 .get(b.code.clone())

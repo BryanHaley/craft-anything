@@ -885,7 +885,7 @@ impl<'a> Printer<'a> {
             let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
             let _ = writeln!(self.out, "struct H{k} {{\n    __forceinline int then({}) {{", takes.join(", "));
             self.maker(make, false);
-            self.out.push_str("        return (int)this;\n    }\n};\n");
+            self.out.push_str(if crate::structure::ends(make) { "    }\n};\n" } else { "        return (int)this;\n    }\n};\n" });
         }
     }
 
@@ -917,7 +917,7 @@ impl<'a> Printer<'a> {
     fn maker(&mut self, make: &[Stmt], idle: bool) {
         self.making = true;
         self.within = self.inside_of(make);
-        self.variables(&assigned(make));
+        self.variables(&assigned(make).union(&crate::checked::objects(make)).copied().collect());
         if idle {
             self.idle(true);
         }
@@ -928,7 +928,7 @@ impl<'a> Printer<'a> {
 
     /// The objects that are there only inside a constructor.
     fn inside_of(&self, make: &[Stmt]) -> BTreeSet<Var> {
-        let mut out = BTreeSet::new();
+        let mut out = crate::checked::objects(make);
         each_stmt(make, &mut |x| {
             if let Stmt::Scope(k, ..) = x
                 && let Some(Where::Local(v)) = self.s.things.get(k).map(|t| t.at)
@@ -1527,6 +1527,11 @@ impl<'a> Printer<'a> {
                     by => self.changed(&self.at(*t, a), o, by),
                 };
                 self.line(depth, &format!("{t};"));
+            }
+            // The compiler leaves it out if it can.
+            Stmt::Store(_, a, Expr::Global(g), n) if self.s.twice.contains(n) => {
+                let t = format!("{{ extern char vt_{g:08x}[]; *(int volatile *){} = (int)vt_{g:08x}; }}", self.tight(a));
+                self.line(depth, &t);
             }
             Stmt::Store(t, a, e, _) => {
                 let same = |x: &Expr| {
@@ -2152,9 +2157,11 @@ fn outside(list: &[Stmt], out: &mut BTreeSet<Var>) {
     for s in list {
         if let Stmt::Scope(_, make, _) | Stmt::Give(make) | Stmt::Pass(_, make) | Stmt::Then(_, make) = s {
             let own = assigned(make);
+            let within = crate::checked::objects(make);
             each_expr(make, &mut |e| {
                 if let Expr::Var(v) | Expr::Local(v, _) = e
                     && !own.contains(v)
+                    && !within.contains(v)
                 {
                     out.insert(*v);
                 }

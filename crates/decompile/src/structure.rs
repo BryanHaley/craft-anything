@@ -128,7 +128,40 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
     }
     out.splice(0..0, r.first.iter().cloned());
     tidy(&mut out);
+    if p.visual && !p.object {
+        last_test(&mut out);
+    }
     out
+}
+
+/// After an `if` that returns nothing, the last test does too: `if (!a) return 0; if (!b) return 0;
+/// return 1;`, where that `return 0` is one the compiler made of them all.
+fn last_test(out: &mut Vec<Stmt>) {
+    let zero = |b: &[Stmt]| matches!(b, [Stmt::Return(Some(Expr::Num(0, _)))]);
+    let early = |s: &Stmt| matches!(s, Stmt::If(_, yes, no) if zero(yes) && no.is_empty());
+    let n = out.len();
+    if n >= 3
+        && early(&out[n - 3])
+        && zero(&out[n - 1..])
+        && let Stmt::If(c, yes, no) = &out[n - 2]
+        && no.is_empty()
+        && matches!(yes.last(), Some(Stmt::Return(Some(_))))
+        && !zero(yes)
+    {
+        let (c, yes) = (c.clone(), yes.clone());
+        out.truncate(n - 2);
+        out.push(Stmt::If(c.opposite(), vec![Stmt::Return(Some(Expr::num(0)))], Vec::new()));
+        out.extend(yes);
+    }
+    if let [.., before, Stmt::Return(Some(e))] = &out[..]
+        && early(before)
+        && matches!(e, Expr::Bin(Bin::Ne, _, k) if matches!(**k, Expr::Num(0, _)))
+    {
+        let e = e.clone();
+        out.pop();
+        out.push(Stmt::If(e.opposite(), vec![Stmt::Return(Some(Expr::num(0)))], Vec::new()));
+        out.push(Stmt::Return(Some(Expr::num(1))));
+    }
 }
 
 pub fn succs(o: &Out) -> Vec<usize> {
@@ -808,7 +841,7 @@ impl Shaper<'_> {
     /// Whether two tests go to one return that stands right after one of them. The compiler puts
     /// what `a || b` returns after everything else, and joins the returns of two `if`s where one is.
     fn returns_apart(&self, a: usize, next: usize, other: usize) -> bool {
-        self.p.object
+        (self.p.object || self.p.visual)
             && !self.p.kept
             && (other == a + 1 || other == next + 1)
             && self.b[other].body.is_empty()
@@ -1107,7 +1140,13 @@ impl Shaper<'_> {
             matches!(self.b[no].out, Out::To(t) if t == yes) || matches!((&self.b[no].out, &self.b[yes].out), (Out::Return(x), Out::Return(y)) if x == y);
         let more =
             |k: usize| !(matches!(self.b[k].out, Out::Return(_)) && self.b[k].body.is_empty()) && self.b[k].start > self.b[yes].start && self.dominates(no, k);
-        if self.together && short(yes) && !straight && !around.leaves(no) && !around.stops.contains(&no) && (yes + 1..self.b.len()).any(more) {
+        // Linked, a loop between them ends in it too: that's the end of the function, not one of these.
+        let looped = || self.loops.values().any(|l| l.blocks.iter().any(|k| b < *k && *k < yes));
+        // Nor is the only one like it, when other code runs into it.
+        let another = || self.b.iter().enumerate().any(|(k, x)| k != yes && matches!((&x.out, &self.b[yes].out), (Out::Return(x), Out::Return(y)) if x == y));
+        let run_into = || yes > 0 && matches!(self.b[yes - 1].out, Out::To(t) if t == yes) && !another();
+        let linked = self.p.visual && !self.p.object && !looped() && !run_into();
+        if (self.together || linked) && short(yes) && !straight && !around.leaves(no) && !around.stops.contains(&no) && (yes + 1..self.b.len()).any(more) {
             second.extend(self.b[yes].body.iter().cloned());
             if let Out::Return(e) = &self.b[yes].out {
                 second.push(Stmt::Return(e.clone()));

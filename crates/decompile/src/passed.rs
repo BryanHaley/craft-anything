@@ -310,6 +310,9 @@ fn one(list: &mut Vec<Stmt>, at: usize, (v, words, written): (Var, u32, bool), (
     }
     let mut make: Vec<Stmt> = list.drain(from..last).collect();
     inside(&mut make, |e| if let Expr::Local(w, k) = e { (*w == v).then(|| add(Expr::This, i64::from(*k))) } else { None });
+    if deep {
+        unnoted(&mut make);
+    }
     // With nothing else to do, the constructor is the one that's called.
     let mut by = 0;
     if let [Stmt::Do(Expr::Call(c))] = &make[..]
@@ -344,6 +347,20 @@ fn one(list: &mut Vec<Stmt>, at: usize, (v, words, written): (Var, u32, bool), (
         });
     }
     list.insert(from, Stmt::Pass(v, make));
+}
+
+/// The compiler notes where such an object is on the stack, for what cleans up: it does again.
+fn unnoted(make: &mut Vec<Stmt>) {
+    let noted = |x: &Stmt| match x {
+        Stmt::Store(_, to, Expr::This, _) if matches!(crate::raise::apart(to).0, Expr::Local(..)) => Some(to.clone()),
+        _ => None,
+    };
+    let Some(place) = make.iter().find_map(noted) else { return };
+    let mut read = false;
+    each_expr(make, &mut |e| read |= matches!(e, Expr::At(_, a) if **a == place));
+    if !read && make.len() > 1 {
+        make.retain(|x| noted(x).as_ref() != Some(&place));
+    }
 }
 
 /// The objects passed in a function, each with the statements that make it.
