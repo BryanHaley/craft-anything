@@ -400,10 +400,52 @@ pub(super) fn by_itself(text: &str, keep: &[&str]) -> Option<String> {
     }
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for i in items(text).into_iter().filter(|i| i.kind == Kind::Definition) {
+    let found = items(text);
+    // The types of the file's own with code in them, which are one function's helpers: those this
+    // one uses keep all of theirs, and the others are only named, as an error in one would fail
+    // every function of the file (760 of FDNY's, in one of 38,000 lines).
+    let class = |k: &str| ["struct ", "class ", "union "].iter().find_map(|w| k.strip_prefix(w)).map(str::to_string);
+    let with_code: BTreeMap<String, &str> = found
+        .iter()
+        .filter(|i| i.kind == Kind::Declaration)
+        .filter_map(|i| Some((class(&i.key)?, &text[i.start..i.end])))
+        .filter(|(n, t)| t.split_once('{').is_some_and(|(_, b)| b.contains('{')) || found.iter().any(|d| d.kind == Kind::Definition && d.key.starts_with(&format!("{n}::"))))
+        .collect();
+    let own = |i: &Item| keep.contains(&i.key.rsplit("::").next().unwrap_or(&i.key));
+    let mut todo: Vec<&str> = found
+        .iter()
+        .filter(|i| match i.kind {
+            Kind::Definition => own(i) || is_helper(&text[i.start..i.end]) && !i.key.contains("::"),
+            Kind::Declaration => class(&i.key).is_none_or(|n| !with_code.contains_key(&n)),
+            _ => false,
+        })
+        .map(|i| &text[i.start..i.end])
+        .collect();
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    while let Some(t) = todo.pop() {
+        for w in identifiers(t) {
+            if let Some((n, code)) = with_code.get_key_value(w)
+                && used.insert(n)
+            {
+                todo.push(code);
+                todo.extend(found.iter().filter(|d| d.kind == Kind::Definition && d.key.starts_with(&format!("{n}::"))).map(|d| &text[d.start..d.end]));
+            }
+        }
+    }
+    for i in &found {
         let whole = &text[i.start..i.end];
-        let name = i.key.rsplit("::").next().unwrap_or(&i.key);
-        if keep.contains(&name) || is_helper(whole) || i.start < from {
+        if i.kind == Kind::Declaration
+            && let Some(n) = class(&i.key).filter(|n| with_code.contains_key(n) && !used.contains(n.as_str()))
+            && i.start >= from
+        {
+            out.push_str(&text[from..i.start]);
+            out.push_str(&format!("{} {n};", first_word(whole)));
+            out.push_str(&"\n".repeat(whole.matches('\n').count()));
+            from = i.end;
+            continue;
+        }
+        let helper = i.key.split_once("::").is_some_and(|(c, _)| used.contains(c));
+        if i.kind != Kind::Definition || own(i) || helper || is_helper(whole) && !i.key.contains("::") || i.start < from {
             continue;
         }
         out.push_str(&text[from..i.start]);
@@ -4191,6 +4233,18 @@ mod tests {
         let whole = parse_answer(c, &["f"]).unwrap();
         assert!(whole.definition.trim_end().ends_with("return b;\n}\n}"), "{}", whole.definition);
         assert!(parse_answer("int f(int a)\n{\n    return a", &["f"]).is_err());
+    }
+
+    /// A helper class goes with the function that uses it, code and all, and not with the others.
+    #[test]
+    fn a_function_alone_has_its_own_helpers_only() {
+        let text = format!(
+            "{INCLUDE_LINE}\n\nstruct Mine {{\n    int w;\n    Mine(int a);\n}};\n\nMine::Mine(int a)\n{{\n    w = a;\n}}\n\nstruct Theirs {{\n    int w;\n    Theirs() {{ w = broken; }}\n}};\n\nint Make(int a)\n{{\n    return Mine(a).w;\n}}\n\nint Other(Theirs t)\n{{\n    return t.w;\n}}\n"
+        );
+        let out = by_itself(&text, &["Make"]).unwrap();
+        assert!(out.contains("w = a;") && out.contains("return Mine(a).w;"), "{out}");
+        assert!(out.contains("struct Theirs;") && out.contains("int Other(Theirs t);") && !out.contains("broken"), "{out}");
+        assert_eq!(out.lines().position(|l| l.contains("int Make(")), text.lines().position(|l| l.contains("int Make(")), "errors are told by the file's own lines");
     }
 
     /// A function that gets arguments in registers its compiler chose is compiled static, with a

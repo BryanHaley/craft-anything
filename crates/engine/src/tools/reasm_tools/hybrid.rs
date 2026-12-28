@@ -2808,8 +2808,14 @@ fn decorated_slots(undefined: &[String], provide: &[(String, String)]) -> Vec<(S
             let bare = if u.starts_with('?') { msvc_qualified(u)? } else { c_decorated(u)? };
             // Symbols may carry one decoration while the call wants another (`@BreakBarrel@20`
             // given, a C++ call's `?BreakBarrel@@YIXHHHHH@Z` undefined): the plain name decides.
-            let value = provide.iter().find(|(n, _)| *n == bare || c_decorated(n).is_some_and(|p| p == bare)).map(|(_, v)| v.clone())?;
-            Some((u.clone(), value))
+            if let Some((_, v)) = provide.iter().find(|(n, _)| *n == bare || c_decorated(n).is_some_and(|p| p == bare)) {
+                return Some((u.clone(), v.clone()));
+            }
+            // A C++ name says what a function gives back too, so a call through a corrected
+            // declaration asks for another name: one function of the plain name is the one.
+            let mut same = provide.iter().filter(|(n, _)| n.starts_with('?') && msvc_qualified(n).is_some_and(|q| q == bare)).map(|(_, v)| v);
+            let value = same.next()?;
+            same.all(|v| v == value).then(|| (u.clone(), value.clone()))
         })
         .collect()
 }
@@ -3255,6 +3261,15 @@ mod tests {
 
     /// A call's own decoration of a name symbols give plainly is given the same place; names
     /// nothing gives, and import slots, are left to their own handling.
+    /// FDNY's shared header says Do_00401360 gives a number back, where a draft had it give nothing.
+    #[test]
+    fn a_cpp_call_finds_the_one_function_of_its_name() {
+        let provide = |v: &[(&str, &str)]| v.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect::<Vec<_>>();
+        let asked = ["?Do@Fire@@QAEHH@Z".to_string()];
+        assert_eq!(decorated_slots(&asked, &provide(&[("?Do@Fire@@QAEXH@Z", "L_401360")])), provide(&[("?Do@Fire@@QAEHH@Z", "L_401360")]));
+        assert!(decorated_slots(&asked, &provide(&[("?Do@Fire@@QAEXH@Z", "L_1"), ("?Do@Fire@@QAEXPAD@Z", "L_2")])).is_empty(), "two of the name are not told apart");
+    }
+
     #[test]
     fn a_decorated_call_finds_the_plain_name_symbols_give() {
         let provide = vec![("M_GetDir".to_string(), "L_401000".to_string()), ("_M_GetDir".to_string(), "L_401000".to_string())];
