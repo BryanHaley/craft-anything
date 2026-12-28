@@ -458,10 +458,22 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
     // Every declaration, by its key, with the drafts that have it.
     // What each member function gives back where it is defined, by its type and name.
     let mut defined: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    // Types a draft defines functions of beside its own: helpers it made up.
+    let mut helpers: BTreeSet<String> = BTreeSet::new();
+    let own_names_of: BTreeMap<u64, String> = rec
+        .functions
+        .iter()
+        .map(|f| (f.entry, super::hybrid::msvc_qualified(&f.symbol).unwrap_or_else(|| f.symbol.clone()).rsplit("::").next().unwrap_or_default().to_string()))
+        .collect();
     let mut found: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
-    for (_, _, text) in texts.iter().filter(|t| !leave.contains(&t.0)) {
+    for (entry, _, text) in texts.iter().filter(|t| !leave.contains(&t.0)) {
         let parts = items(text);
+        for (of, name) in parts.iter().filter(|i| i.kind == Kind::Definition).filter_map(|i| i.key.rsplit_once("::")) {
+            if own_names_of.get(entry).is_none_or(|n| n != name) {
+                helpers.insert(of.to_string());
+            }
+        }
         for i in parts.iter().filter(|i| i.kind == Kind::Definition) {
             // One of no type is under no name.
             let (of, name) = i.key.rsplit_once("::").unwrap_or(("", &i.key));
@@ -490,7 +502,8 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
             let texts = &found[&key];
             let needs: BTreeSet<&String> = texts.keys().flat_map(|t| wholes(t, &all_types)).filter(|n| **n != name).collect();
             // A helper with code of its own that one draft made up for itself is that draft's.
-            let helper = texts.len() == 1 && texts.values().all(|n| *n == 1) && texts.keys().all(|t| t.split_once('{').is_some_and(|(_, b)| b.contains('{')));
+            let helper = helpers.contains(&name) && texts.values().sum::<usize>() == 1
+                || texts.len() == 1 && texts.values().all(|n| *n == 1) && texts.keys().all(|t| t.split_once('{').is_some_and(|(_, b)| b.contains('{')));
             if helper || needs.iter().any(|n| own_names.contains(*n)) {
                 own_names.insert(name);
                 continue;
@@ -1319,6 +1332,18 @@ mod tests {
             }
             other => panic!("no step {other}"),
         }
+    }
+
+    /// A helper whose code is outside it went into the header without that code, and FDNY's 60 such
+    /// functions didn't link.
+    #[test]
+    fn a_helper_stays_with_the_function_that_made_it_up() {
+        let (_d, f) = split();
+        let helped = format!("struct R_2 {{ int w; R_2(int); }};\nR_2::R_2(int a)\n{{\n    w = a;\n}}\n{SECOND}");
+        std::fs::write(f.join("first_pass/00002000.cpp"), helped).unwrap();
+        share(&f, &BTreeSet::new()).unwrap();
+        assert!(!text(&f, TYPES).contains("R_2(int)") && text(&f, "first_pass/00002000.cpp").contains("struct R_2 { int w; R_2(int); };"));
+        assert!(text(&f, TYPES).contains("void sub_00001000(int);"), "a type is no helper for having its own function defined");
     }
 
     /// FDNY's drafts disagreed on what 200 member functions give back, and no file with their

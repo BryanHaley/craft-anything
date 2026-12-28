@@ -2236,16 +2236,20 @@ pub(super) fn jumped_into(folder: &Path, m: &Manifest, rec: &Record) -> Result<B
     Ok(used.iter().filter(|(e, l)| l.iter().any(|l| within(e, l))).map(|(e, _)| *e).collect())
 }
 
-/// The functions (0x…) whose objects use any of the names a link found `undefined`: all of them, where
-/// the linker's own message is cut to an excerpt.
-fn users_of(folder: &Path, from_c: &[&Function], objects: &[String], undefined: &[String]) -> Vec<String> {
+/// The functions (0x…) that keep a build from linking for names found `undefined`: all whose objects
+/// use one, where the linker's own message is cut to an excerpt, and those built from source that
+/// a label asked for is inside of.
+fn users_of(folder: &Path, m: &Manifest, from_c: &[&Function], objects: &[String], undefined: &[String]) -> Vec<String> {
     use object::{Object, ObjectSymbol};
     let wanted: BTreeSet<String> = undefined.iter().map(|n| link_name(n)).collect();
+    let labels: Vec<u64> = undefined.iter().filter_map(|n| address(n.strip_prefix("L_")?)).collect();
     let uses = |o: &String| {
         let Ok(data) = std::fs::read(folder.join(o)) else { return false };
         object::File::parse(&*data).is_ok_and(|f| f.symbols().any(|s| s.is_undefined() && s.name().is_ok_and(|n| wanted.contains(&link_name(n)))))
     };
-    from_c.iter().zip(objects).filter(|(_, o)| uses(o)).map(|(f, _)| format!("{:#x}", f.entry)).collect()
+    let ends: BTreeMap<u64, u64> = m.functions.iter().map(|f| (f.entry, f.end)).collect();
+    let holds = |f: &Function| labels.iter().any(|a| (f.entry..ends.get(&f.entry).copied().unwrap_or(0)).contains(a));
+    from_c.iter().zip(objects).filter(|(f, o)| holds(f) || uses(o)).map(|(f, _)| format!("{:#x}", f.entry)).collect()
 }
 
 fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadline: Instant) -> Result<Value, ToolError> {
@@ -2577,7 +2581,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             "failed": line,
             "why": why,
             "undefined": undefined,
-            "unlinked": users_of(folder, &from_c, &m.hybrid_objects, &undefined),
+            "unlinked": users_of(folder, m, &from_c, &m.hybrid_objects, &undefined),
             "undefined_fix": undefined_fix,
             "set_aside": set_aside,
             "names_without_a_place": unnamed,

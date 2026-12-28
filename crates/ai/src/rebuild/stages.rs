@@ -830,6 +830,17 @@ impl Worker {
     fn worse(&self, folder: &Path, before: &BTreeMap<String, u64>) -> Result<Vec<u64>, ToolError> {
         let v = self.hybrid(folder)?;
         if v["built"] != true {
+            // Those that keep it from building, when it says which; else it could be any.
+            let named = |list: &str| v[list].as_array().into_iter().flatten().filter_map(|f| f.as_str().or_else(|| f["entry"].as_str())).map(str::to_string).collect::<Vec<_>>();
+            let at_fault: Vec<u64> = ["unlinked", "set_aside", "cant_be_c"]
+                .iter()
+                .flat_map(|l| named(l))
+                .filter(|e| before.contains_key(e))
+                .filter_map(|e| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
+                .collect();
+            if !at_fault.is_empty() {
+                return Ok(at_fault);
+            }
             return Ok(before.keys().filter_map(|k| u64::from_str_radix(k.trim_start_matches("0x"), 16).ok()).collect());
         }
         let now: BTreeMap<String, u64> =
