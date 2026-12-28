@@ -7,7 +7,7 @@ use crate::ssa::{Id, Kind, Ssa, Text};
 use std::collections::{BTreeSet, HashMap};
 
 /// An address as what it's counted from and how far past it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum From {
     Value(Id),
     Stack,
@@ -235,7 +235,23 @@ pub fn gather(s: &mut Ssa) {
                 let e = s.resolve(*e);
                 s.nodes[e as usize].at = at;
             }
+            for e in &order {
+                before(s, s.resolve(*e), 0);
+            }
             s.blocks[b].effects = order;
+        }
+    }
+}
+
+/// Have what a node needs that's only worked out come before it, as it may have been brought forward.
+fn before(s: &mut Ssa, id: Id, depth: u32) {
+    let (at, block) = (s.nodes[id as usize].at, s.nodes[id as usize].block);
+    for i in s.nodes[id as usize].ins.clone() {
+        let i = s.resolve(i);
+        let n = &mut s.nodes[i as usize];
+        if depth < 40 && n.block == block && n.at > at && matches!(n.kind, Kind::Op(_)) {
+            n.at = at.saturating_sub(1);
+            before(s, i, depth + 1);
         }
     }
 }

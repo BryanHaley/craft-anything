@@ -517,7 +517,9 @@ fn then(steps: &mut usize, before: &mut Vec<Stmt>, done: Vec<Stmt>, value: Expr)
 /// Give an object a variable of its own from where it's made.
 fn apart(list: &mut [Stmt], k: usize, old: Var, new: Var) {
     let Some(up) = list.iter().position(|s| *s == Stmt::Mark(k, true)) else { return };
-    let mut from = list[..up].iter().rposition(|s| touches(s, old)).unwrap_or(up);
+    // What made it had its address; what came after may only have read it.
+    let made = list[..up].iter().rposition(|s| hands_on(s, old));
+    let mut from = made.or_else(|| list[..up].iter().rposition(|s| touches(s, old))).unwrap_or(up);
     while from > 0 && touches(&list[from - 1], old) && list[from - 1].bodies().is_empty() {
         from -= 1;
     }
@@ -1081,6 +1083,16 @@ fn leaves(s: &Stmt) -> bool {
         any |= matches!(x, Stmt::Return(_) | Stmt::Give(_) | Stmt::Goto(_) | Stmt::Break | Stmt::Continue | Stmt::Mark(..) | Stmt::Label(_))
     });
     any
+}
+
+/// Whether an object's address is used for more than reading what's there.
+fn hands_on(s: &Stmt, object: Var) -> bool {
+    let (mut all, mut read) = (0, 0);
+    each_expr(std::slice::from_ref(s), &mut |e| {
+        all += usize::from(matches!(e, Expr::Local(v, _) if *v == object));
+        read += usize::from(matches!(e, Expr::At(_, p) if matches!(**p, Expr::Local(v, _) if v == object)));
+    });
+    all > read
 }
 
 fn touches(s: &Stmt, object: Var) -> bool {

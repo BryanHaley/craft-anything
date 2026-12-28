@@ -1220,11 +1220,13 @@ impl<'a> Raise<'a> {
             Kind::Load | Kind::Text(Text::Length | Text::Compare | Text::Order) => phi || !self.reaches(id, n.at, n.block, &points),
             Kind::Gave(_) => {
                 let c = &self.s.nodes[n.ins[0] as usize];
-                phi || !self.reaches(id, c.at, c.block, &points)
+                let (at, block) = (c.at, c.block);
+                phi || !self.reaches(id, at, block, &points) || self.p.visual && !self.p.object && self.read_between(at, block, &points)
             }
             Kind::Op(_) if phi => true,
             // Its bits are read as a fraction: they have to be somewhere.
             Kind::Op(OpCode::Int(_)) if self.p.visual && self.read_as_fraction(id) => true,
+            Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) if self.p.visual && !self.p.object && n.size == 4 && self.bits_read(id) => true,
             Kind::Op(OpCode::Int(IntOp::Add))
                 if self.choices.habits.rooms && (self.worked_out_apart(id) || points.len() > 1 && !self.places_only(id, 0) && self.sum_of_one_read(n)) =>
             {
@@ -1251,6 +1253,26 @@ impl<'a> Raise<'a> {
             Kind::Math(_) | Kind::Pick => phi || points.len() > 1,
         };
         self.keep[id as usize] = keep;
+    }
+
+    /// Whether something is read into a variable after a call and before its result is used: it would
+    /// be what was there before the call, with that written later.
+    fn read_between(&mut self, at: u32, block: u32, points: &[Point]) -> bool {
+        let Some((_, to)) = points.first().filter(|p| p.0 == block) else { return false };
+        let to = *to;
+        let loads: Vec<Id> = self.s.blocks[block as usize]
+            .effects
+            .iter()
+            .copied()
+            .filter(|e| {
+                let n = self.node(*e);
+                n.kind == Kind::Load && self.live[*e as usize] && at < n.at && n.at < to && matches!(self.node(n.ins[0]).kind, Kind::Stack(_))
+            })
+            .collect();
+        loads.into_iter().any(|l| {
+            self.settle(l);
+            self.keep[l as usize]
+        })
     }
 
     fn sign_above(&self, n: &Node) -> Option<Id> {
@@ -1506,6 +1528,11 @@ impl<'a> Raise<'a> {
             && next.op0_kind() == OpKind::Memory
             && next.memory_base() == Register::None
             && self.users[id as usize].len() == 1
+    }
+
+    /// Whether a fraction's bits are worked with as a whole number's.
+    fn bits_read(&self, id: Id) -> bool {
+        self.users[id as usize].iter().any(|u| matches!(u, User::Node(n) if matches!(self.s.nodes[*n as usize].kind, Kind::Op(OpCode::Int(_)))))
     }
 
     fn read_as_fraction(&self, id: Id) -> bool {
@@ -2243,6 +2270,27 @@ impl<'a> Raise<'a> {
         }
     }
 
+    /// Whether a fraction is put away in four bytes for later, and never in eight: it's a `float`,
+    /// though what's still in its register is used as it is.
+    fn kept_short(&self, all: &[Id]) -> bool {
+        let mut short = false;
+        for m in all {
+            for u in &self.users[*m as usize] {
+                let User::Node(u) = u else { continue };
+                let n = self.node(*u);
+                if n.kind != Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) {
+                    continue;
+                }
+                let worked = |x: &User| matches!(x, User::Node(x) if matches!(self.node(*x).kind, Kind::Op(_)));
+                if n.size == 8 {
+                    return false;
+                }
+                short |= n.size == 4 && self.users[*u as usize].iter().any(worked);
+            }
+        }
+        short
+    }
+
     fn var_type(&self, all: &[Id]) -> Ty {
         let size = all.first().map_or(4, |m| self.s.nodes[*m as usize].size);
         if all.iter().any(|m| self.floats.contains(m)) {
@@ -2250,6 +2298,9 @@ impl<'a> Raise<'a> {
                 return Ty::Float(8);
             }
             if size == 10 {
+                if self.p.visual && !self.p.object && self.kept_short(all) {
+                    return Ty::Float(4);
+                }
                 // As wide as the widest number that goes in.
                 return Ty::Float(if all.iter().any(|m| self.width(*m, 0) == 8) { 8 } else { 4 });
             }

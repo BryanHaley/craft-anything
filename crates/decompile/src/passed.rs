@@ -47,7 +47,7 @@ pub fn rooms(code: &[Instruction], shape: &Shape) -> BTreeMap<u32, (i32, bool)> 
             shape.depth.get(&j.ip32()) == Some(depth)
         });
         if let Some(j) = before.next()
-            && let (Some(n), Some(d)) = (makes(j), shape.depth.get(&j.ip32()))
+            && let (Some(n), Some(d)) = (makes(j).or_else(|| shape.left.get(&j.ip32()).and(by_number(j)).map(|n| -n)), shape.depth.get(&j.ip32()))
             && d - n == *depth
         {
             let j = j.ip32();
@@ -85,7 +85,7 @@ impl Rooms {
         let mut place = APART;
         for (made, (start, inside)) in rooms(code, shape) {
             let k = code.partition_point(|i| i.ip32() < made);
-            let Some(size) = code.get(k).and_then(makes) else { continue };
+            let Some(size) = code.get(k).and_then(|i| makes(i).or_else(|| shape.left.get(&made).copied())) else { continue };
             out.list.push(Room { made, start, size, place, inside });
             place += size + 64;
         }

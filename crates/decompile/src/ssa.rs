@@ -304,6 +304,8 @@ struct Build<'a> {
     touched: BTreeMap<i32, u32>,
     looked_at: BTreeSet<i32>,
     stored: BTreeSet<i32>,
+    /// The words put on the stack, and what each was.
+    words: Vec<(i32, Id)>,
     /// Places in the frame named by how far they are from its register.
     framed: BTreeSet<i32>,
     /// Where the number a `/GS` check looks at is ([`Program::check`]).
@@ -410,6 +412,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             touched: BTreeMap::new(),
             looked_at: BTreeSet::new(),
             stored: BTreeSet::new(),
+            words: Vec::new(),
             framed: BTreeSet::new(),
             check: None,
             copied: if p.visual && !p.object { crate::reach::copied(&code, shape) } else { BTreeMap::new() },
@@ -1920,6 +1923,9 @@ impl Build<'_> {
                 }
             }
             self.stored.insert(k);
+            if size == 4 {
+                self.words.push((k, v));
+            }
             if k < 0 && size == 4 && self.s.constant(v) == Some(0) && self.s.code.get(i).is_some_and(|i| i.mnemonic() == Mnemonic::Mov) {
                 self.s.zeroed.insert(k);
             }
@@ -2580,8 +2586,11 @@ impl Build<'_> {
                         self.ends.insert(o);
                     } else if !direct {
                         // `strcat` starts one below where the string does.
-                        let below = self.p.visual && !self.p.object && n.kind == Kind::Phi && self.done_by(*i, Mnemonic::Dec);
-                        self.escapes.insert(o + i32::from(below));
+                        let visual = self.p.visual && !self.p.object;
+                        let below = visual && n.kind == Kind::Phi && self.done_by(*i, Mnemonic::Dec);
+                        // A pointer that goes on from there may look at what's before it too.
+                        let back = if visual && n.kind == Kind::Phi { self.looks_back(id as Id) } else { 0 };
+                        self.escapes.insert(o + i32::from(below) - back);
                     }
                 }
             }
@@ -2592,6 +2601,84 @@ impl Build<'_> {
         let (ends, starts) = self.ends.iter().partition(|e| first.is_some_and(|f| f < **e));
         self.ends = ends;
         self.escapes.extend::<BTreeSet<i32>>(starts);
+    }
+
+    /// The objects with a virtual base: where that is, is found in the table the object starts with.
+    fn with_shared_bases(&self) -> BTreeSet<i32> {
+        let s = &self.weave.s;
+        let mut out = BTreeSet::new();
+        if !self.p.visual || self.p.object {
+            return out;
+        }
+        let load = |id: Id| {
+            let n = s.node(id);
+            // An index is counted once.
+            let once = n.kind == Kind::Op(OpCode::Int(IntOp::Multiply)) && s.constant(n.ins[1]) == Some(1);
+            let n = if once { s.node(n.ins[0]) } else { n };
+            (n.kind == Kind::Load).then(|| n.ins[0])
+        };
+        for n in s.nodes.iter().filter(|n| n.kind == Kind::Op(OpCode::Int(IntOp::Add))) {
+            for (a, b) in [(n.ins[0], n.ins[1]), (n.ins[1], n.ins[0])] {
+                // What's four bytes into the table is how far on the first such base is.
+                if let Kind::Stack(k) = s.node(a).kind
+                    && let Some(at) = load(b)
+                    && let (crate::copies::From::Value(table), 4) = crate::copies::apart(s, at)
+                    && let Some(from) = load(table)
+                    && let Kind::Stack(object) = s.node(from).kind
+                    && (object..object + 16).contains(&k)
+                {
+                    out.insert(object);
+                }
+            }
+        }
+        out
+    }
+
+    /// How far before a pointer that's stepped along something is read or written.
+    fn looks_back(&self, pointer: Id) -> i32 {
+        let s = &self.weave.s;
+        let mut most = 0;
+        for n in s.nodes.iter().filter(|n| matches!(n.kind, Kind::Load | Kind::Store)) {
+            let at = s.node(n.ins[0]);
+            if at.kind == Kind::Op(OpCode::Int(IntOp::Add))
+                && s.resolve(at.ins[0]) == pointer
+                && let Some(c) = s.constant(at.ins[1])
+            {
+                most = most.max(-(c as u32 as i32)).min(256);
+            }
+        }
+        most
+    }
+
+    /// How much of each place on the stack is read or written through a pointer that may be to it
+    /// or to another such place.
+    fn through_a_choice(&self) -> BTreeMap<i32, i32> {
+        let s = &self.weave.s;
+        let mut out: BTreeMap<i32, i32> = BTreeMap::new();
+        if !self.p.visual || self.p.object {
+            return out;
+        }
+        let place = |i: &Id| if let Kind::Stack(k) = s.node(*i).kind { Some(k) } else { None };
+        let mut either: BTreeMap<Id, BTreeSet<i32>> = BTreeMap::new();
+        for (id, n) in s.nodes.iter().enumerate().filter(|(_, n)| n.kind == Kind::Phi) {
+            let places: BTreeSet<i32> = n.ins.iter().filter_map(place).collect();
+            if places.len() > 1 {
+                either.insert(id as Id, places);
+            }
+        }
+        for n in s.nodes.iter().filter(|n| matches!(n.kind, Kind::Load | Kind::Store)) {
+            if let (crate::copies::From::Value(pointer), far) = crate::copies::apart(s, n.ins[0])
+                && let Some(places) = either.get(&s.resolve(pointer))
+                && (0..4096).contains(&far)
+            {
+                let size = if n.kind == Kind::Store { s.node(n.ins[1]).size } else { n.size };
+                for k in places {
+                    let e = out.entry(*k).or_default();
+                    *e = (*e).max(far as i32 + size as i32);
+                }
+            }
+        }
+        out
     }
 
     /// Where room was made on the stack, and where each ends: an object put where a call takes it
@@ -2615,6 +2702,34 @@ impl Build<'_> {
         out
     }
 
+    /// How much of each place on the stack is copied word after word from one other place: that
+    /// much is one structure.
+    fn copied_words(&self) -> BTreeMap<i32, i32> {
+        let mut out: BTreeMap<i32, i32> = BTreeMap::new();
+        if !self.p.visual || self.p.object {
+            return out;
+        }
+        let mut pairs: BTreeSet<(u32, i32, crate::copies::From, i64)> = BTreeSet::new();
+        for (k, v) in &self.words {
+            let load = self.s.node(*v);
+            if load.kind == Kind::Load && load.size == 4 {
+                let (from, far) = crate::copies::apart(&self.s, load.ins[0]);
+                if from != crate::copies::From::Stack {
+                    pairs.insert((load.block, *k, from, far));
+                }
+            }
+        }
+        for (b, k, from, far) in &pairs {
+            let n = (1..16).take_while(|j| pairs.contains(&(*b, k + 4 * j, *from, far + 4 * i64::from(*j)))).count() as i32;
+            // Two words may be two variables read from members next to each other.
+            if n > 1 {
+                let e = out.entry(*k).or_default();
+                *e = (*e).max(4 + 4 * n);
+            }
+        }
+        out
+    }
+
     /// How far each object with its address taken goes: up to the next one, or to where the
     /// saved registers start.
     fn extents(&self) -> Vec<(i32, i32)> {
@@ -2622,9 +2737,26 @@ impl Build<'_> {
         let rooms = self.rooms();
         // What a callee goes into is one thing, though the address of a part of it is taken too.
         let mut needs: Vec<(i32, i32)> = Vec::new();
+        let words = self.copied_words();
+        let shared = self.with_shared_bases();
+        let mut chosen = self.through_a_choice();
+        // A number that isn't at a multiple of its size is no variable: it's in the packed one it's after.
+        for (k, size) in self.touched.iter().filter(|(k, n)| self.p.visual && !self.p.object && **n > 1 && k.rem_euclid((**n).min(4) as i32) != 0) {
+            if let Some(start) = self.escapes.range(..k).next_back().filter(|s| k - **s < 256) {
+                let e = chosen.entry(*start).or_default();
+                *e = (*e).max(k - start + *size as i32);
+            }
+        }
         for k in &self.escapes {
             let n = self.shapes.rooms.get(&self.f.entry).and_then(|r| r.get(k)).or_else(|| self.copied.get(k)).copied().unwrap_or(1);
+            let n = n.max(words.get(k).copied().unwrap_or(0)).max(chosen.get(k).copied().unwrap_or(0));
             let mut end = k + n;
+            // The base it shares with others comes last in it, and its address is taken too.
+            if shared.contains(k)
+                && let Some(next) = self.escapes.range(k + 16..).next()
+            {
+                end = end.max(next + 1);
+            }
             if *k < 0 {
                 end = end.min(0);
             }

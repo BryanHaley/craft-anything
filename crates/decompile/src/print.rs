@@ -1334,10 +1334,11 @@ impl<'a> Printer<'a> {
                 Role::Object(b) if b % self.l.int() == 0 => writeln!(self.out, "    int {n}[{}];", b / self.l.int()),
                 Role::Object(b) => writeln!(self.out, "    char {n}[{b}];"),
                 Role::Local => writeln!(self.out, "    {} {n};", self.var_type(v)),
+                Role::Rest if self.p.visual => continue,
                 Role::Rest => writeln!(self.out, "    {} {n};", if self.l.habits.next { "char *" } else { "__builtin_va_list" }),
             };
         }
-        for v in used.iter().filter(|v| s.vars.get(**v).is_some_and(|x| x.role == Role::Rest)) {
+        for v in used.iter().filter(|v| !self.p.visual && s.vars.get(**v).is_some_and(|x| x.role == Role::Rest)) {
             let (n, last) = (self.var(*v), s.params.len());
             let _ = if self.l.habits.next {
                 writeln!(self.out, "    {n} = (char *)__builtin_next_arg(a{last});")
@@ -1687,6 +1688,10 @@ impl<'a> Printer<'a> {
                 } else {
                     wrap(format!("p{v} + {k}"), 9)
                 }
+            }
+            // Right after the last one that has a name.
+            Expr::Local(v, k) if self.p.visual && self.s.vars.get(*v).is_some_and(|x| x.role == Role::Rest) => {
+                wrap(format!("({word})(&a{} + 1) + {k}", self.s.params.len()), 9).replace(" + 0", "")
             }
             Expr::Local(v, k) if self.s.vars.get(*v).is_some_and(|x| x.role == Role::Rest) => {
                 let n = format!("({word}){}", self.var(*v));

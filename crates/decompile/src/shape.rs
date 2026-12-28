@@ -97,6 +97,8 @@ pub struct Shape {
     pub tail: Option<u32>,
     pub float_at_return: Option<i32>,
     pub args: BTreeMap<i32, u32>,
+    /// The bytes some clean-ups leave as room for an object.
+    pub left: HashMap<u32, i32>,
     /// Words pushed and not yet taken by a call, at each call.
     pub waiting: HashMap<u32, u32>,
     /// Calls of functions outside: which, the words each seems to take, and whether that's sure.
@@ -130,6 +132,8 @@ pub struct Shapes {
 enum Word {
     Saved,
     Pushed,
+    /// Taken by a call, and not taken off yet.
+    Taken,
     Local,
 }
 
@@ -397,7 +401,8 @@ impl Shapes {
                 s.shapes = shapes;
             }
         }
-        if s.outside() {
+        let any = p.visual && !p.object && s.any_number(&code);
+        if s.outside() || any {
             s.shapes = p.functions.values().map(|f| (f.entry, s.walk(p, f, &code[&f.entry]))).collect();
         }
         s.registers(p, &code);
@@ -465,6 +470,39 @@ impl Shapes {
             (s.reach, s.rooms) = crate::reach::find(p, &s, &outside);
         }
         s
+    }
+
+    /// Functions that take any number of arguments: they take the address of the last one they're
+    /// seen to have, and some of their callers take more than that off the stack again. Whether
+    /// there are some.
+    fn any_number(&mut self, code: &BTreeMap<u32, Vec<Instruction>>) -> bool {
+        let mut most: BTreeMap<u32, u32> = BTreeMap::new();
+        for c in code.values() {
+            for (k, i) in c.iter().enumerate().filter(|(_, i)| i.is_call_near()) {
+                // Right after it, or it may be for others too.
+                if let Some(n) = c.get(k + 1).filter(|j| j.mnemonic() == Mnemonic::Add).and_then(by_number) {
+                    let e = most.entry(i.near_branch32()).or_default();
+                    *e = (*e).max(n as u32 / 4);
+                }
+            }
+        }
+        let mut found = false;
+        for (e, c) in code {
+            let Some(pr) = self.protos.get_mut(e).filter(|p| p.name.is_none() && p.pops == 0 && p.stack > 1 && !p.varargs) else { continue };
+            let Some(shape) = self.shapes.get(e).filter(|_| most.get(e).is_some_and(|n| *n > pr.stack)) else { continue };
+            let last = 4 * pr.stack as i32;
+            let address = |i: &Instruction| {
+                let at = shape.depth.get(&i.ip32()).map(|d| d + i.memory_displacement32() as i32);
+                i.mnemonic() == Mnemonic::Lea && i.memory_base() == Register::ESP && i.memory_index() == Register::None && at == Some(last)
+            };
+            if c.iter().any(address) {
+                pr.varargs = true;
+                pr.rest = Some(last);
+                pr.stack -= 1;
+                found = true;
+            }
+        }
+        found
     }
 
     /// Settle how much each function outside takes, going by all the calls of it; whether that
@@ -572,7 +610,9 @@ impl Shapes {
         let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.ip32(), k)).collect();
         let mut sh = Shape::default();
         let mut factory = InstructionInfoFactory::new();
-        let (mut off, mut order) = (0, Vec::new());
+        // How many words were left when a guessed call had taken its own.
+        let mut bases: HashMap<u32, usize> = HashMap::new();
+        let (mut off, mut order): (i32, Vec<(u32, u32, bool)>) = (0, Vec::new());
         // How many fractions are kept at each instruction, and whether two ways to one disagree.
         let (mut fractions, mut uneven): (HashMap<u32, i32>, bool) = (HashMap::new(), false);
         // One whose old value is kept is had back, in a function that ends by doing so.
@@ -656,11 +696,46 @@ impl Shapes {
                                     && j.memory_displacement32() == 0
                             })
                             && k > 6;
+                        // So is room for an object, whose address is the stack pointer: a local's is
+                        // worked out with `lea`.
+                        let object = p.visual
+                            && !p.object
+                            && n > 4
+                            && code[k + 1..].iter().take(3).take_while(|j| j.flow_control() == FlowControl::Next && j.mnemonic() != Mnemonic::Push).any(|j| {
+                                j.mnemonic() == Mnemonic::Mov
+                                    && j.op1_register() == Register::ESP
+                                    && j.op0_kind() == OpKind::Register
+                                    && j.op0_register() != Register::EBP
+                            });
+                        let args = args || object;
                         for _ in 0..n / 4 {
                             st.words.push(if args { Word::Pushed } else { Word::Local });
                         }
                     }
-                    Mnemonic::Add if by_number(i).is_some() => st.pop(by_number(i).unwrap_or_default()),
+                    Mnemonic::Add if by_number(i).is_some() => {
+                        st.pop(by_number(i).unwrap_or_default());
+                        // What's left there of the arguments of the calls before is room for an object.
+                        let pointer = |j: &Instruction| {
+                            j.mnemonic() == Mnemonic::Mov
+                                && j.op1_register() == Register::ESP
+                                && j.op0_kind() == OpKind::Register
+                                && j.op0_register() != Register::EBP
+                        };
+                        let still = |j: &&Instruction| {
+                            j.flow_control() == FlowControl::Next
+                                && j.stack_pointer_increment() == 0
+                                && !(j.op0_register() == Register::ESP && by_number(j).is_some())
+                        };
+                        if p.visual && !p.object && code[k + 1..].iter().take(8).take_while(still).any(pointer) {
+                            let left = st.words.iter().rev().take_while(|w| **w == Word::Taken).count();
+                            st.words.iter_mut().rev().take(left).for_each(|w| *w = Word::Pushed);
+                            // A call of any number was taken to have what's taken off here: one more was for it.
+                            let more = k > 0 && code[k - 1].is_call_near() && matches!(st.words.last(), Some(Word::Pushed));
+                            if left > 0 || more {
+                                sh.left.insert(at, 4 * left.max(1) as i32);
+                            }
+                        }
+                    }
                     Mnemonic::Mov
                         if i.op0_kind() == OpKind::Register
                             && i.op0_register() == Register::EBP
@@ -755,18 +830,19 @@ impl Shapes {
                                 && !c.varargs
                                 && lacks > 0
                                 // They're taken off again, so there are as many.
-                                && (c.pops > 0 || cleaned(code.get(k + 1..).unwrap_or(&[])).is_some_and(|n| n >= c.stack))
+                                && (c.pops > 0 || cleaned_within(code.get(k + 1..).unwrap_or(&[]), 16).is_some_and(|n| n >= c.stack))
                                 && short.is_none()
-                                && let Some((last, n, true)) = order.last()
-                                && *last < at
-                                && lacks <= *n
+                                // The nearest ones took them, as many of them as it needs: they were right
+                                // under what's there now.
+                                && let under = st.words.len() - st.pending() as usize
+                                && let Some((last, n, _)) = order.iter().rev().filter(|o| o.0 < at).take(3).find(|o| o.1 > 0 && o.2 && bases.get(&o.0).is_some_and(|b| *b >= under))
                             {
-                                short = Some((*last, n - lacks));
+                                short = Some((*last, n.saturating_sub(lacks)));
                             }
                             st.pop(c.pops as i32);
                             // The caller takes these off later; no other call gets them.
                             for w in st.words.iter_mut().rev().take(taken as usize) {
-                                *w = Word::Local;
+                                *w = Word::Taken;
                             }
                             st.float += i32::from(c.gives == Gives::Float) - c.floats as i32;
                             if !c.returns {
@@ -782,9 +858,10 @@ impl Shapes {
                             order.push((at, n, own));
                             if own {
                                 st.pop(4 * n as i32);
+                                bases.insert(at, st.words.len());
                             } else {
                                 for w in st.words.iter_mut().rev().take(n as usize) {
-                                    *w = Word::Local;
+                                    *w = Word::Taken;
                                 }
                             }
                         }
@@ -1206,8 +1283,13 @@ impl Shapes {
                     let sets = i.op_count() > 0 && i.op0_kind() == OpKind::Register && is(i.op0_register());
                     if reads && !clears(i) { Some(true) } else { (sets || clears(i)).then_some(false) }
                 });
+                // One that makes a whole number of it takes it.
+                let next = after.iter().take(8).find(|i| i.flow_control() != FlowControl::Next).filter(|i| i.is_call_near());
+                let made_whole = p.visual && next.and_then(|i| self.protos.get(&i.near_branch32())).is_some_and(|c| c.floats > 0);
                 // It would still be there when a function that gives none is over.
-                if whole == Some(true) || end && self.whole.contains(entry) && !float_taken(after) {
+                if made_whole && whole != Some(true) {
+                    e.0 = true;
+                } else if whole == Some(true) || end && self.whole.contains(entry) && !float_taken(after) {
                     e.1 = true;
                 } else if float_taken(after) {
                     e.0 = true;
@@ -1369,7 +1451,11 @@ pub fn by_number(i: &Instruction) -> Option<i32> {
 
 /// `add esp, n` soon after a call: how many words the caller takes off.
 pub fn cleaned(after: &[Instruction]) -> Option<u32> {
-    for i in after.iter().take(6) {
+    cleaned_within(after, 6)
+}
+
+fn cleaned_within(after: &[Instruction], most: usize) -> Option<u32> {
+    for i in after.iter().take(most) {
         if i.mnemonic() == Mnemonic::Add
             && let Some(n) = by_number(i)
         {

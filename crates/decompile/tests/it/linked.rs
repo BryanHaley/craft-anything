@@ -583,3 +583,127 @@ fn a_fraction_takes_no_register() {
     let s = c.source(f);
     assert!(s.contains("scale(int, float)"), "{s}");
 }
+
+/// A function that has the address of its last argument, and is given more, takes any number.
+#[test]
+fn an_argument_whose_address_leads_to_more_is_the_last_named_one() {
+    let mut c = Code::default();
+    let f = c.function();
+    // mov eax, [esp+4]; lea ecx, [esp+8]; mov [eax], ecx; mov edx, [esp+8]; mov [eax+4], edx; ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x8d, 0x4c, 0x24, 8, 0x89, 0x08, 0x8b, 0x54, 0x24, 8, 0x89, 0x50, 4, 0xc3]);
+    c.function();
+    // push 3; push 2; push 1; push DATA; call f; add esp, 16; ret
+    c.put(&[0x6a, 3, 0x6a, 2, 0x6a, 1, 0x68]).put(&DATA.to_le_bytes()).call(f).put(&[0x83, 0xc4, 16, 0xc3]);
+    let s = c.source(f);
+    assert!(head(&s, f).contains("...") && s.contains("(&a1 + 1)"), "{s}");
+}
+
+/// What's written through a pointer to one of two locals is in both of them.
+#[test]
+fn a_pointer_to_either_of_two_locals_says_how_big_both_are() {
+    let mut c = Code::default();
+    let f = c.function();
+    // sub esp, 0x20; mov dword [esp+4], 0; lea ecx, [esp]; cmp dword [esp+0x24], 0; jne l; lea ecx, [esp+0x10];
+    c.put(&[0x83, 0xec, 0x20, 0xc7, 0x44, 0x24, 4, 0, 0, 0, 0, 0x8d, 0x0c, 0x24, 0x83, 0x7c, 0x24, 0x24, 0, 0x75, 4, 0x8d, 0x4c, 0x24, 0x10]);
+    // l: mov dword [ecx], 1; mov dword [ecx+4], 2; mov eax, [esp+4]; add esp, 0x20; ret
+    c.put(&[0xc7, 0x01, 1, 0, 0, 0, 0xc7, 0x41, 4, 2, 0, 0, 0, 0x8b, 0x44, 0x24, 4, 0x83, 0xc4, 0x20, 0xc3]);
+    let s = c.source(f);
+    assert!(!s.contains("return 0;"), "{s}");
+}
+
+/// A call isn't written after something it fills has been read.
+#[test]
+fn what_a_call_fills_is_read_after_it() {
+    let mut c = Code::default();
+    let fill = c.function();
+    // mov eax, [esp+4]; mov ecx, [DATA]; mov [eax], ecx; mov eax, [DATA+4]; ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x8b, 0x0d]).put(&DATA.to_le_bytes()).put(&[0x89, 0x08, 0xa1]).put(&(DATA + 4).to_le_bytes()).put(&[0xc3]);
+    let f = c.function();
+    // push ecx; push ebx; push esi; push edi; lea eax, [esp+12]; push eax; call fill; mov esi, [eax]; mov eax, [esp+16]; add esp, 4;
+    c.put(&[0x51, 0x53, 0x56, 0x57, 0x8d, 0x44, 0x24, 12, 0x50]).call(fill).put(&[0x8b, 0x30, 0x8b, 0x44, 0x24, 16, 0x83, 0xc4, 4]);
+    // add esi, 12; xor edx, edx; mov edi, DATA; mov ecx, 7; repe cmpsb; setne bl;
+    c.put(&[0x83, 0xc6, 12, 0x33, 0xd2, 0xbf]).put(&DATA.to_le_bytes()).put(&[0xb9, 7, 0, 0, 0, 0xf3, 0xa6, 0x0f, 0x95, 0xc3]);
+    // cmp eax, 6; je l; dec dword [eax]; l: test bl, bl; je out; mov dword [DATA+8], 1; out: pop edi; pop esi; pop ebx; pop ecx; ret
+    c.put(&[0x83, 0xf8, 6, 0x74, 2, 0xff, 0x08, 0x84, 0xdb, 0x74, 10, 0xc7, 0x05])
+        .put(&(DATA + 8).to_le_bytes())
+        .put(&[1, 0, 0, 0, 0x5f, 0x5e, 0x5b, 0x59, 0xc3]);
+    let s = c.source(f);
+    let body = &s[s.find(&head(&s, f)).unwrap_or_default()..];
+    let call = body.find(&format!("sub_{fill:08x}(")).unwrap_or(usize::MAX);
+    let read = body.find("= o0").or_else(|| body.find("&o0);")).unwrap_or(usize::MAX);
+    assert!(call < read, "{s}");
+}
+
+/// Where a function goes on after a `catch` body is a part of it, and no function it calls.
+#[test]
+fn what_follows_a_catch_is_the_same_function() {
+    let mut c = Code::default();
+    let f = c.function();
+    // mov dword [DATA], 1; jmp on; (the body:) mov eax, on; ret
+    c.put(&[0xc7, 0x05]).put(&DATA.to_le_bytes()).put(&[1, 0, 0, 0, 0xeb, 6]);
+    let on = AT + c.bytes.len() as u32 + 6;
+    c.put(&[0xb8]).put(&on.to_le_bytes()).put(&[0xc3]);
+    // on: mov dword [DATA+4], 2; ret
+    c.starts.insert(on);
+    c.put(&[0xc7, 0x05]).put(&(DATA + 4).to_le_bytes()).put(&[2, 0, 0, 0, 0xc3]);
+    let s = c.source(f);
+    assert!(!s.contains(&format!("sub_{on:08x}")) && s.contains("= 2;"), "{s}");
+}
+
+/// A fraction put away in four bytes is a `float`, though the one in the register is used too.
+#[test]
+fn a_fraction_kept_in_four_bytes_is_a_short_one() {
+    let mut c = Code { data: 0.3f64.to_le_bytes().to_vec(), ..Code::default() };
+    let f = c.function();
+    // push ecx; fld [esp+8]; fmul qword [DATA]; fst [esp]; fmul st, st; fadd [esp]; pop ecx; ret
+    c.put(&[0x51, 0xd9, 0x44, 0x24, 8, 0xdc, 0x0d]).put(&DATA.to_le_bytes()).put(&[0xd9, 0x14, 0x24, 0xd8, 0xc8, 0xd8, 0x04, 0x24, 0x59, 0xc3]);
+    let s = c.source(f);
+    assert!(!s.contains("    double "), "{s}");
+}
+
+/// Words left of the arguments of earlier calls are the room for an object the next one takes.
+#[test]
+fn words_left_after_a_clean_up_are_room_for_an_object() {
+    let mut c = Code::default();
+    let add = c.function();
+    // mov eax, [esp+4]; add eax, [esp+8]; add eax, [esp+12]; ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x03, 0x44, 0x24, 8, 0x03, 0x44, 0x24, 12, 0xc3]);
+    let f = c.function();
+    // push esi; mov esi, ecx; push 1; push 2; push 3; call add; push 4; push 5; push eax; call add; add esp, 12;
+    c.put(&[0x56, 0x8b, 0xf1, 0x6a, 1, 0x6a, 2, 0x6a, 3]).call(add).put(&[0x6a, 4, 0x6a, 5, 0x50]).call(add).put(&[0x83, 0xc4, 12]);
+    // mov ecx, esp; mov [ecx], eax; mov dword [ecx+4], 7; mov dword [ecx+8], 8; mov eax, [esi]; mov ecx, esi; call [eax+20]; pop esi; ret
+    c.put(&[0x8b, 0xcc, 0x89, 0x01, 0xc7, 0x41, 4, 7, 0, 0, 0, 0xc7, 0x41, 8, 8, 0, 0, 0, 0x8b, 0x06, 0x8b, 0xce, 0xff, 0x50, 20, 0x5e, 0xc3]);
+    let s = c.source(f);
+    assert!(!s.contains("->call()"), "{s}");
+}
+
+/// The base an object shares with others is its last part, though it's called with its own address.
+#[test]
+fn an_object_goes_on_to_the_base_it_shares() {
+    let mut c = Code::default();
+    let make = c.function();
+    // mov dword [ecx], DATA; mov eax, ecx; ret
+    c.put(&[0xc7, 0x01]).put(&DATA.to_le_bytes()).put(&[0x8b, 0xc1, 0xc3]);
+    let gone = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    let f = c.function();
+    // sub esp, 0x40; lea ecx, [esp]; call make; mov eax, [esp]; mov eax, [eax+4]; mov al, [esp+eax+8]; mov [DATA+32], al;
+    c.put(&[0x83, 0xec, 0x40, 0x8d, 0x0c, 0x24]).call(make).put(&[0x8b, 0x04, 0x24, 0x8b, 0x40, 4, 0x8a, 0x44, 0x04, 8, 0xa2]).put(&(DATA + 32).to_le_bytes());
+    // lea ecx, [esp+0x20]; call gone; add esp, 0x40; ret
+    c.put(&[0x8d, 0x4c, 0x24, 0x20]).call(gone).put(&[0x83, 0xc4, 0x40, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("&o0 + 32") && !s.contains("o1"), "{s}");
+}
+
+/// A number at an odd place is a part of the packed structure before it.
+#[test]
+fn a_number_at_an_odd_place_is_in_the_object_before_it() {
+    let mut c = Code::default();
+    let f = c.function();
+    // sub esp, 0x10; mov byte [esp+2], 7; mov dword [esp+3], 1; lea eax, [esp]; mov edx, [ecx]; push eax; call [edx+8]; add esp, 0x10; ret
+    c.put(&[0x83, 0xec, 0x10, 0xc6, 0x44, 0x24, 2, 7, 0xc7, 0x44, 0x24, 3, 1, 0, 0, 0, 0x8d, 0x04, 0x24, 0x8b, 0x11, 0x50, 0xff, 0x52, 8]);
+    c.put(&[0x83, 0xc4, 0x10, 0xc3]);
+    let s = c.source(f);
+    assert!(!s.contains("o1") && s.contains("o0"), "{s}");
+}

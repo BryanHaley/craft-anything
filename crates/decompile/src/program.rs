@@ -171,6 +171,40 @@ impl Program {
         (compares && absolute && leaves).then(|| compare.memory_displacement32())
     }
 
+    /// Where functions go on after a `catch` body, which gives that back (`mov eax, there; ret`), and the
+    /// filters and bodies of `__except` in the table a function with one puts on the stack: -1 and
+    /// both for each.
+    fn parts_of_tries(&self, list: &[u32]) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        for (k, s) in list.iter().enumerate() {
+            let end = list.get(k + 1).copied().unwrap_or(u32::MAX);
+            let Some(code) = self.image.from(*s) else { continue };
+            let code = decode(code.get(..((end - s) as usize).min(code.len())).unwrap_or(&[]), *s);
+            for w in code.windows(2) {
+                let gives = w[0].mnemonic() == Mnemonic::Mov && w[0].op0_register() == Register::EAX && w[0].op1_kind() == OpKind::Immediate32;
+                if gives && w[1].mnemonic() == Mnemonic::Ret && w[1].op_count() == 0 && w[0].immediate32().abs_diff(*s) < 0x4000 {
+                    out.insert(w[0].immediate32());
+                }
+            }
+            let pushed: Vec<u32> =
+                code.iter().take(6).filter(|i| i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Immediate32).map(Instruction::immediate32).collect();
+            let [table, handler] = pushed[..] else { continue };
+            if self.image.is_code(table) || !self.image.is_code(handler) || self.exceptions.contains_key(&handler) {
+                continue;
+            }
+            for n in 0..16 {
+                let word = |j: u32| self.image.u32(table + 12 * n + 4 * j);
+                let (Some(from), Some(filter), Some(body)) = (word(0), word(1), word(2)) else { break };
+                let own = |a: u32| (*s..s + 0x4000).contains(&a);
+                if from != u32::MAX && from >= n || !own(body) || filter != 0 && !own(filter) {
+                    break;
+                }
+                out.extend([filter, body]);
+            }
+        }
+        out
+    }
+
     /// Fill `called`; the tables jumps read are returned.
     fn read_calls(&mut self, list: &[u32], starts: &BTreeSet<u32>, handlers: &BTreeSet<u32>) -> BTreeSet<u32> {
         let mut tables = BTreeSet::new();
@@ -204,6 +238,17 @@ impl Program {
         }
         self.called.extend(held);
         self.called.retain(|c| !handlers.contains(c));
+        // Where a function goes on after a `catch`, and its `__except` parts, are parts of it.
+        let calls: BTreeSet<u32> = list
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| Some((*s, list.get(k + 1).copied().unwrap_or(u32::MAX), self.image.from(*s)?)))
+            .flat_map(|(s, end, code)| decode(code.get(..((end - s) as usize).min(code.len())).unwrap_or(&[]), s))
+            .filter(Instruction::is_call_near)
+            .map(|i| i.near_branch32())
+            .collect();
+        let parts = self.parts_of_tries(list);
+        self.called.retain(|c| !parts.contains(c) || calls.contains(c));
         tables
     }
 
