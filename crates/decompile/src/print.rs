@@ -328,8 +328,24 @@ impl<'a> Printer<'a> {
                 never.extend(c.args.iter().skip(usize::from(*member)).enumerate().filter(|(_, a)| !as_is(a)).map(|(k, _)| (*at, k)));
             }
         }
+        // A number doesn't say how wide the parameter is when another call gives it a byte.
+        let mut small: BTreeMap<((u32, usize), usize), Option<Ty>> = BTreeMap::new();
+        for (c, types) in &calls {
+            let Some(at) = key(&c.who).map(|k| (k, arity(types))).filter(|_| self.l.visual) else { continue };
+            for (k, (_, t)) in c.args.iter().zip(types).enumerate().filter(|x| !matches!(x.1.0, Expr::Num(..))) {
+                let size = Some(*t).filter(|t| matches!(t, Ty::Int(1 | 2, _)));
+                small.entry((at, k)).and_modify(|h| *h = h.filter(|h| size.is_some_and(|t| t.size() == h.size()))).or_insert(size);
+            }
+        }
         for (c, types) in &calls {
             let mut types = types.clone();
+            if let Some(at) = key(&c.who).map(|k| (k, arity(&types))) {
+                for (k, (t, a)) in types.iter_mut().zip(&c.args).enumerate() {
+                    if let (Expr::Num(..), Some(Some(s))) = (a, small.get(&(at, k))) {
+                        *t = *s;
+                    }
+                }
+            }
             if let Who::At { at, member, .. } = &c.who {
                 for (k, t) in types.iter_mut().skip(usize::from(*member)).enumerate() {
                     if matches!(t, Ty::Int(4, _)) && self.t.fractions.contains(&(*at, k)) && !never.contains(&(*at, k)) {

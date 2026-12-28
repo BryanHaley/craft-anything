@@ -45,6 +45,7 @@ pub mod merge;
 mod mirror;
 pub mod moves;
 pub mod narrow;
+mod nested;
 pub mod numbered;
 pub mod object;
 pub mod omf;
@@ -453,6 +454,9 @@ fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destruc
                 }
             }
         }
+    }
+    if deep {
+        nested::arguments(&mut out);
     }
     let vars = out.vars.clone();
     tree::each_expr_mut(&mut out.body, &mut |e| as_whole(e, &vars));

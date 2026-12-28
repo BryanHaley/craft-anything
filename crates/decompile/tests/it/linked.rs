@@ -1788,3 +1788,58 @@ fn functions_the_linker_put_together_are_told_apart() {
     assert_eq!(craft_anything_decompile::score::address_in(&other), Some(same));
     assert!(!c.source(once).contains(&other), "{}", c.source(once));
 }
+
+/// A structure copied through a reference: its first word is read before the pointer moves on to it.
+#[test]
+fn a_structure_is_copied_through_a_pointer() {
+    let c = compiled(
+        "56578bf16a448dbed400000057e82e0000008b078b483883c03881c6c8000000890e8b50048956048b40086a00894608e81b00000083c4045f5ec390\
+         90909090ff018b442404c2080090909090909090b801000000c3",
+        &[0x401000, 0x401040, 0x401050],
+    );
+    let s = c.source(0x401000);
+    // const S &x = *(S *)((int)p.o + 56); S &t = s; t = x;
+    assert!(s.matches("(S12 *)").count() == 2 && !s.contains("field_4 ="), "{s}");
+}
+
+/// A result that's wanted by a call is made in its arguments, though the object is found after it.
+#[test]
+fn a_result_among_arguments_is_no_variable() {
+    let c = compiled(
+        "83ec0c566a0068000020c1680000a0c28bf1e879000000d95c240483c4046a008d442410508bcee8740000008bc8e87d0000005e83c40cc390909090\
+         9090909083ec10565768000020c1680000a0c28bf1e83a000000d95c241083c4088bcee83c0000008b7c2408578bf0e85000000083c40450576a008d\
+         442418508bcee82d0000005f5e83c410c390909090909090d9442404d8442408c390909090909090ff018b01c39090909090909090909090ff018b44\
+         2404c2100090909090909090b801000000c3",
+        &[0x401000, 0x401040, 0x401090, 0x4010a0, 0x4010b0, 0x4010c0],
+    );
+    let s = c.source(0x401000);
+    // at()->turn(&o, 0, chance(-80.0f, -10.0f), 0);
+    let call = s.lines().find(|l| l.contains("sub_004010b0(") && !l.starts_with("struct")).unwrap_or_default();
+    assert!(call.contains("sub_004010a0()") && call.contains("sub_00401090("), "{s}");
+}
+
+/// A register cleared before a byte is put in it is how one's passed for a parameter of its size; an `int` is widened by `movzx`.
+#[test]
+fn a_byte_is_passed_for_a_byte() {
+    let c = compiled(
+        "568bf18b0e33c08a460450518bcee83d0000008b166a22528bcee8310000005ec39090909090909090909090909090908b0150e82800000083e82a83\
+         c404f7d81bc0c390909090909090909090909090ff018b442404c20800909090909090908b4424042b442408c3",
+        &[0x401000, 0x401030, 0x401050, 0x401060],
+    );
+    let s = c.source(0x401000);
+    // put(a, u); put(a, 34);
+    assert!(s.contains("sub_00401050(int, unsigned char)") || s.contains("sub_00401050(int, char)"), "{s}");
+}
+
+/// `x == 42 ? 0 : -1` is worked out without a branch.
+#[test]
+fn all_or_nothing_is_a_choice() {
+    let c = compiled(
+        "568bf18b0e33c08a460450518bcee83d0000008b166a22528bcee8310000005ec39090909090909090909090909090908b0150e82800000083e82a83\
+         c404f7d81bc0c390909090909090909090909090ff018b442404c20800909090909090908b4424042b442408c3",
+        &[0x401000, 0x401030, 0x401050, 0x401060],
+    );
+    let s = c.source(0x401030);
+    // return f(a) == 42 ? 0 : -1;
+    assert!(s.contains("== 42 ? 0 : -1"), "{s}");
+}

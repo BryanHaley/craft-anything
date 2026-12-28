@@ -648,6 +648,7 @@ pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instr
             k += 1;
         }
     }
+    let led = if visual.is_some() { led_copies(&mut trial, uses) } else { Vec::new() };
     let count = |b: &[Stmt]| b.iter().filter(|s| matches!(s, Stmt::CopyAll(..))).count();
     let before = count(body);
     join_runs(&mut trial, code, visual);
@@ -659,6 +660,7 @@ pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instr
     while k < body.len() {
         if let Stmt::Set(v, e) = &body[k]
             && !matches!(e, Expr::At(..) | Expr::Call(_))
+            && !led.contains(v)
         {
             let (v, e) = (*v, e.clone());
             let mut inside = 0;
@@ -778,6 +780,42 @@ fn reads(b: &[Stmt], v: Var) -> bool {
     let mut found = false;
     crate::tree::each_expr(b, &mut |e| found |= *e == Expr::Var(v) || matches!(e, Expr::Local(x, _) if *x == v));
     found
+}
+
+/// A structure's first word may be read before the pointer to it is worked out, and only the others
+/// through that: `x = p[25]; p += 25; *q = x; q[1] = p[1]`. That's how one is copied that a function
+/// put in place was given a reference to.
+fn led_copies(b: &mut Vec<Stmt>, uses: &HashMap<Var, u32>) -> Vec<Var> {
+    let mut led = Vec::new();
+    let mut k = 0;
+    while k < b.len() {
+        k += 1;
+        let Stmt::Set(p, from) = &b[k - 1] else { continue };
+        let (p, from) = (*p, from.clone());
+        if apart(&from).1 == 0 {
+            continue;
+        }
+        let to = if let Some(Stmt::Set(q, _)) = b.get(k) { Some(*q) } else { None };
+        let first = k + usize::from(to.is_some());
+        let word = |n: i64, s: Option<&Stmt>| -> Option<(Expr, i64)> {
+            let Some(Stmt::Store(Ty::Int(4, _), to, Expr::At(Ty::Int(4, _), x), _)) = s else { return None };
+            let right = if n == 0 { apart(x) == apart(&from) } else { apart(x) == (Expr::Var(p), 4 * n) };
+            right.then(|| apart(to))
+        };
+        let Some((base, at)) = word(0, b.get(first)) else { continue };
+        let mut n = 1;
+        while word(n, b.get(first + n as usize)).is_some_and(|w| w == (base.clone(), at + 4 * n)) {
+            n += 1;
+        }
+        if n < 3 || uses.get(&p).copied().unwrap_or(0) as i64 != n - 1 {
+            continue;
+        }
+        let place = add(base.clone(), at);
+        b.splice(first..first + n as usize, [Stmt::CopyAll(4 * n as u32, place, Expr::Var(p))]);
+        led.push(p);
+        led.extend(to);
+    }
+    led
 }
 
 /// How the program reached a copied word's two places: a register and how far from it.
@@ -1372,7 +1410,21 @@ impl<'a> Raise<'a> {
         let n = self.node(id);
         let rest = n.ins.first().map(|i| self.node(*i))?;
         let left = matches!(rest.kind, Kind::Op(OpCode::Subpiece) | Kind::Undef);
-        (self.p.visual && n.kind == Kind::Op(OpCode::Piece) && n.size == 4 && left).then(|| self.s.resolve(n.ins[1]))
+        if self.p.visual && n.kind == Kind::Op(OpCode::Piece) && n.size == 4 && left {
+            return Some(self.s.resolve(n.ins[1]));
+        }
+        // An `int` is widened with `movzx`; for a parameter that's as small the register is cleared
+        // and the byte put in it.
+        let low = match n.kind {
+            Kind::Op(OpCode::Piece) if matches!(rest.kind, Kind::Const(0)) => n.ins[1],
+            Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => n.ins[0],
+            _ => return None,
+        };
+        let x = self.node(low);
+        let k = self.s.code.partition_point(|i| i.ip32() < x.addr);
+        let i = self.s.code.get(k).filter(|i| i.ip32() == x.addr && self.p.visual && !self.p.object && x.kind == Kind::Load && x.size < 4 && n.size == 4)?;
+        let clears = |j: &Instruction| crate::shape::clears(j) && j.op0_register() == i.op0_register().full_register32();
+        (i.mnemonic() == iced_x86::Mnemonic::Mov && self.s.code[k.saturating_sub(4)..k].iter().any(clears)).then(|| self.s.resolve(low))
     }
 
     /// Whether a load of less than a whole register leaves zeros above it.
@@ -3395,7 +3447,9 @@ impl<'a> Raise<'a> {
         let to = ins.next().unwrap_or(0);
         let copied = self.copies.iter().find(|c| std::ptr::eq(self.node(c.0), n)).map(|c| (c.1 - 1, c.2));
         // One widened for the call is passed as a whole number.
-        let widened = |i: Id| self.p.visual && self.node(i).size == 4 && matches!(self.node(i).kind, Kind::Op(OpCode::Int(IntOp::Extension(_))));
+        let widened = |i: Id| {
+            self.p.visual && self.node(i).size == 4 && self.passed_small(i).is_none() && matches!(self.node(i).kind, Kind::Op(OpCode::Int(IntOp::Extension(_))))
+        };
         let small = |e: &Expr| matches!(e.ty(&self.vars), Ty::Int(1 | 2, _));
         let mut args: Vec<Expr> = ins
             .map(|i| match self.value(self.passed_small(i).unwrap_or(i)) {

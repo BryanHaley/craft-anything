@@ -319,8 +319,17 @@ fn yes_or_no(e: &Expr) -> bool {
     matches!(e, Expr::Un(Un::No, _) | Expr::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge | Bin::Eq | Bin::Ne | Bin::Both | Bin::Either, ..))
 }
 
-/// `c - 1 + c` is `c ? 1 : -1`.
+/// `c - 1 + c` is `c ? 1 : -1`, and `-(x - 42 != 0)` is `x == 42 ? 0 : -1`.
 fn one_of_two(e: &mut Expr) {
+    if let Expr::Un(Un::Neg, x) = e
+        && let Expr::Bin(Bin::Ne, x, z) = &**x
+        && matches!(**z, Expr::Num(0, _))
+        && let Expr::Bin(Bin::Sub, x, n) = &**x
+        && matches!(**n, Expr::Num(..))
+    {
+        *e = Expr::Choose(Box::new(Expr::Bin(Bin::Eq, x.clone(), n.clone())), Box::new(Expr::num(0)), Box::new(Expr::num(-1)));
+        return;
+    }
     let Expr::Bin(Bin::Add, a, b) = e else { return };
     let less = match &**a {
         Expr::Bin(o @ (Bin::Add | Bin::Sub), x, n) if x == b => match (**n).clone() {
