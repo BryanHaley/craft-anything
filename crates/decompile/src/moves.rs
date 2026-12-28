@@ -70,17 +70,27 @@ pub enum Kind {
     Merge,
     /// What it gives back is of another type.
     Gives,
+    /// A variable that starts over is another one from there on.
+    Split,
+    /// `v = a + b` as `v = a; v = v + b`.
+    Steps,
+    /// What a condition inside another looks at is nothing when the outer one doesn't hold.
+    Join,
+    /// What's given back is worked out some statements sooner.
+    Sooner,
+    /// `if (c) v = a;` where only the next statement looks at `v`: that has `c ? a : v` itself.
+    Within,
 }
 
 use Kind::{
-    Both, Choose, Commute, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, LeaveEarly, Merge, Negate, OneReturn, OutOfElse,
-    Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Sign, Swap, Turn, TwoReturns, Widen,
+    Both, Choose, Commute, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, Join, LeaveEarly, Merge, Negate, OneReturn,
+    OutOfElse, Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Sign, Sooner, Split, Steps, Swap, Turn, TwoReturns, Widen, Within,
 };
 
 /// Moves on a statement.
 const STATEMENT: &[Kind] = &[
     Invert, IntoElse, OutOfElse, InvertTail, LeaveEarly, OneReturn, TwoReturns, Both, Choose, First, Swap, Inline, Repeat, Pull, PullOut, Rebase, Turn, Fields,
-    Reuse, Reload,
+    Reuse, Reload, Split, Steps, Join, Sooner, Within,
 ];
 /// Moves on an expression.
 const EXPRESSION: &[Kind] = &[Commute, Regroup, Edge, Flip];
@@ -164,7 +174,24 @@ pub fn apply(s: &Source, m: Move) -> Done {
             let mut n = m.list;
             let r = in_list(&mut body, &mut n, true, &mut |b, last| statement(k, b, m.at as usize, way, last, &mut c, &facts)).flatten();
             c.body = body;
-            r
+            match r {
+                Some(true) if matches!(k, Split | Within) => {
+                    let new = c.vars.len() - 1;
+                    let mut old = None;
+                    split_from(&s.body, &c.body, new, &mut old);
+                    let right = old.is_some_and(|v| free(&c, v, new));
+                    if right && k == Within {
+                        let (facts, mut n) = (Facts::of(&c), m.list);
+                        let mut body = std::mem::take(&mut c.body);
+                        let put = in_list(&mut body, &mut n, true, &mut |b, _| inline(b, m.at as usize, &c, &facts)).flatten();
+                        c.body = body;
+                        put
+                    } else {
+                        Some(right)
+                    }
+                }
+                r => r,
+            }
         }
     };
     match done {
@@ -357,7 +384,7 @@ fn pure(e: &Expr) -> bool {
 }
 
 /// Whether control never comes out of the end.
-fn leaves(b: &[Stmt]) -> bool {
+pub fn leaves(b: &[Stmt]) -> bool {
     match b.last() {
         Some(Stmt::Return(_) | Stmt::Goto(_) | Stmt::Break | Stmt::Continue) => true,
         Some(Stmt::If(_, a, b)) => leaves(a) && leaves(b),
@@ -441,7 +468,9 @@ fn replace(b: &mut Vec<Stmt>, from: &Expr, to: &Expr) {
 
 /// `Some(true)` when done, `Some(false)` when this way doesn't apply, `None` when no way is left.
 fn statement(k: Kind, b: &mut Vec<Stmt>, i: usize, way: usize, last: bool, s: &mut Source, f: &Facts) -> Option<bool> {
-    if i >= b.len() {
+    // A `try` is no branch: nothing goes into it or comes out.
+    let tried = |s: Option<&Stmt>| matches!(s, Some(Stmt::If(c, ..)) if crate::tries::caught(c).is_some());
+    if i >= b.len() || tried(b.get(i)) || tried(b.get(i + 1)) && matches!(k, First | Swap) {
         return None;
     }
     match k {
@@ -453,8 +482,13 @@ fn statement(k: Kind, b: &mut Vec<Stmt>, i: usize, way: usize, last: bool, s: &m
         Turn => turn(b, i, way),
         Fields => fields(b, i, way, s),
         Reuse => reuse(b, i, way, s, f),
+        Steps => steps(b, i, way, s),
+        Join => join(b, i, way, s, f),
+        Sooner => sooner(b, i, way, s),
         _ if way > 0 => None,
         First => first(b, i),
+        Split => split(b, i, s),
+        Within => within(b, i, s),
         Inline => inline(b, i, s, f),
         Repeat => repeat(b, i, s, f),
         Reload => reload(b, i, f),
@@ -1149,55 +1183,211 @@ fn variable(s: &mut Source, k: Kind, v: Var, way: usize) -> Option<bool> {
             if w >= s.vars.len() || way > 40 || matches!(slot.role, Role::Object(_)) {
                 return None;
             }
-            if w == v || !is_local(s, w) || s.vars[w].ty != slot.ty || !done_before(&s.body, v, w) {
+            if w == v || !is_local(s, w) || s.vars[w].ty != slot.ty || !matches!(slot.role, Role::Param(_) | Role::Local) || !free(s, v, w) {
                 return Some(false);
             }
             renamed(s, &|x| if x == w { v } else { x });
+            crate::tree::each_body_mut(&mut s.body, &mut |l| l.retain(|x| !matches!(x, Stmt::Set(t, Expr::Var(o)) if t == o)));
         }
         _ => return None,
     }
     Some(true)
 }
 
-/// Whether `v` is done with before `w` starts, and neither is in a loop.
-fn done_before(b: &[Stmt], v: Var, w: Var) -> bool {
-    let (mut n, mut end, mut start, mut loops) = (0, 0, usize::MAX, false);
-    look(b, false, &mut |x, inside| {
-        n += 2;
-        let reads = |v| x.exprs().iter().any(|e| uses(e, v));
-        let sets = |v| matches!(x, Stmt::Set(t, _) if *t == v);
-        // In one statement, what's read is read before what's set: `w = v + 1`.
-        for (t, set) in [(reads(v), false), (sets(v), true)] {
-            if t {
-                end = n + usize::from(set);
-                loops |= inside;
-            }
+/// Whether two variables could be one.
+fn free(s: &Source, v: Var, w: Var) -> bool {
+    if let Whole::Constructor(p) = &s.whole {
+        let mut there = false;
+        for x in p {
+            crate::tree::each_expr(&x.1, &mut |e| there |= matches!(e, Expr::Var(x) | Expr::Local(x, _) if *x == v || *x == w));
         }
-        for (t, set) in [(sets(w), true), (reads(w), false)] {
-            if t {
-                start = start.min(n + usize::from(set));
-                loops |= inside;
-            }
-        }
-        loops |= matches!(x, Stmt::Goto(_) | Stmt::Label(_));
-    });
-    !loops && end > 0 && start != usize::MAX && start > end
-}
-
-fn look(b: &[Stmt], inside: bool, f: &mut dyn FnMut(&Stmt, bool)) {
-    for s in b {
-        let inside = inside || matches!(s, Stmt::Loop(..));
-        f(s, inside);
-        for x in s.bodies() {
-            look(x, inside, f);
+        if there {
+            return false;
         }
     }
+    let given = [v, w].map(|x| matches!(s.vars[x].role, Role::Param(_)));
+    crate::live::apart(&s.body, v, w, given)
+}
+
+/// The variable another took over from: what the first set of the new one was a set of.
+fn split_from(was: &[Stmt], now: &[Stmt], new: Var, old: &mut Option<Var>) {
+    for (a, b) in was.iter().zip(now) {
+        if let Stmt::Set(w, _) = b
+            && *w == new
+        {
+            *old = match a {
+                Stmt::Set(v, _) => Some(*v),
+                Stmt::If(_, x, _) => x.iter().find_map(|x| if let Stmt::Set(v, _) = x { Some(*v) } else { None }),
+                _ => None,
+            };
+            return;
+        }
+        for (x, y) in a.bodies().into_iter().zip(b.bodies()) {
+            split_from(x, y, new, old);
+            if old.is_some() {
+                return;
+            }
+        }
+    }
+}
+
+fn within(b: &mut [Stmt], i: usize, s: &mut Source) -> Option<bool> {
+    let (Stmt::If(_, x, y), Some(next)) = (&b[i], b.get(i + 1)) else { return None };
+    let [Stmt::Set(v, e)] = &x[..] else { return None };
+    let (v, e) = (*v, e.clone());
+    let mut n = 0;
+    next.exprs().iter().for_each(|x| x.each(&mut |x| n += u32::from(*x == Expr::Var(v))));
+    if !y.is_empty() || n != 1 || !pure(&e) || matches!(next, Stmt::Loop(..)) || !matches!(s.vars.get(v)?.role, Role::Param(_) | Role::Local) {
+        return None;
+    }
+    let new = new_var(s, s.vars[v].ty);
+    let Stmt::If(c, ..) = std::mem::replace(&mut b[i], Stmt::Break) else { return None };
+    b[i] = Stmt::Set(new, Expr::Choose(Box::new(c), Box::new(e), Box::new(Expr::Var(v))));
+    for x in b[i + 1].exprs_mut() {
+        x.each_mut(&mut |x| {
+            if *x == Expr::Var(v) {
+                *x = Expr::Var(new);
+            }
+        });
+    }
+    Some(true)
+}
+
+fn split(b: &mut [Stmt], i: usize, s: &mut Source) -> Option<bool> {
+    let Stmt::Set(v, _) = &b[i] else { return None };
+    let v = *v;
+    if !matches!(s.vars.get(v)?.role, Role::Param(_) | Role::Local) || fixed(&b[i..]) {
+        return None;
+    }
+    let new = new_var(s, s.vars[v].ty);
+    if let Stmt::Set(w, _) = &mut b[i] {
+        *w = new;
+    }
+    replace_sets(&mut b[i + 1..], v, new);
+    // Whether that's right shows once the whole function is there again.
+    Some(true)
+}
+
+/// Make every use and set of a variable one of another.
+fn replace_sets(b: &mut [Stmt], from: Var, to: Var) {
+    for s in b {
+        if let Stmt::Set(v, _) = s
+            && *v == from
+        {
+            *v = to;
+        }
+        for e in s.exprs_mut() {
+            e.each_mut(&mut |x| {
+                if let Expr::Var(v) | Expr::Local(v, _) = x
+                    && *v == from
+                {
+                    *v = to;
+                }
+            });
+        }
+        for x in s.bodies_mut() {
+            replace_sets(x, from, to);
+        }
+    }
+}
+
+fn steps(b: &mut Vec<Stmt>, i: usize, way: usize, s: &Source) -> Option<bool> {
+    let Stmt::Set(v, Expr::Bin(o, x, y)) = &b[i] else { return None };
+    let (v, o, x, y) = (*v, *o, (**x).clone(), (**y).clone());
+    if way > 1 || o.compares() || matches!(o, Bin::Both | Bin::Either) {
+        return None;
+    }
+    let (first, then) = if way == 0 { (x, y) } else { (y, x) };
+    let ty = s.vars.get(v)?.ty;
+    if uses(&then, v) || calls(&then) > 0 || first == Expr::Var(v) || first.ty(&s.vars).size() != ty.size() || first.ty(&s.vars).is_float() != ty.is_float() {
+        return Some(false);
+    }
+    if way == 1 && !crate::print::commutes(o) {
+        return Some(false);
+    }
+    b[i] = Stmt::Set(v, first);
+    b.insert(i + 1, Stmt::Set(v, Expr::bin(o, Expr::Var(v), then)));
+    Some(true)
+}
+
+/// The variable a condition asks whether it's nothing, and whether it holds when it isn't.
+fn asks(c: &Expr) -> Option<(Var, bool)> {
+    let Expr::Bin(o @ (Bin::Eq | Bin::Ne), x, z) = c else { return None };
+    let mut x = &**x;
+    while let Expr::Cast(t, y) = x {
+        if t.size() != 4 || t.is_float() {
+            return None;
+        }
+        x = y;
+    }
+    match (x, &**z) {
+        (Expr::Var(v), Expr::Num(0, _)) => Some((*v, *o == Bin::Ne)),
+        _ => None,
+    }
+}
+
+fn join(b: &mut Vec<Stmt>, i: usize, way: usize, s: &Source, f: &Facts) -> Option<bool> {
+    let Stmt::If(_, x, y) = &b[i] else { return None };
+    let [.., Stmt::Set(v, _), Stmt::If(t, p, q)] = &x[..] else { return None };
+    let v = *v;
+    let (w, holds) = asks(t)?;
+    let nothing = if holds { q } else { p };
+    let mut inside = 0;
+    crate::tree::each_expr(x, &mut |e| inside += u32::from(*e == Expr::Var(v)));
+    if way > 1 || w != v || nothing != y || fixed(nothing) || inside != f.uses(v) || !is_local(s, v) || s.vars.get(v)?.ty.size() != 4 {
+        return None;
+    }
+    if way == 1 && x.len() != 2 {
+        return None;
+    }
+    let Stmt::If(c, x, y) = &mut b[i] else { return None };
+    let test = x.pop()?;
+    if way == 1 {
+        let Some(Stmt::Set(_, e)) = x.pop() else { return None };
+        let set = Stmt::Set(v, Expr::Choose(Box::new(c.clone()), Box::new(e), Box::new(Expr::num(0))));
+        b[i] = set;
+    } else {
+        *y = vec![Stmt::Set(v, Expr::num(0))];
+    }
+    b.insert(i + 1, test);
+    Some(true)
+}
+
+fn sooner(b: &mut Vec<Stmt>, i: usize, way: usize, s: &mut Source) -> Option<bool> {
+    let Stmt::Return(Some(e)) = &b[i] else { return None };
+    if way > 5 || way >= i || matches!(e, Expr::Var(_) | Expr::Num(..) | Expr::Choose(..)) || calls(e) > 0 {
+        return None;
+    }
+    let ty = s.gives.filter(|t| *t != Ty::Void)?;
+    let does = Effects::of_expr(e);
+    if !b[i - 1 - way..i].iter().all(|x| does.free_of(&Effects::of(x))) {
+        return None;
+    }
+    let v = new_var(s, ty);
+    let Stmt::Return(Some(e)) = std::mem::replace(&mut b[i], Stmt::Return(Some(Expr::Var(v)))) else { return None };
+    b.insert(i - 1 - way, Stmt::Set(v, e));
+    Some(true)
+}
+
+/// Whether everything it gives back is one of a byte's first numbers.
+fn small(s: &Source) -> bool {
+    let mut all = true;
+    crate::tree::each_stmt(&s.body, &mut |x| {
+        all &= match x {
+            Stmt::Return(Some(Expr::Num(n, _))) => (0..128).contains(n),
+            Stmt::Return(Some(e)) => e.ty(&s.vars).size() == 1 || matches!(e, Expr::Bin(o, ..) if o.compares()),
+            Stmt::Give(_) => false,
+            _ => true,
+        }
+    });
+    all
 }
 
 fn gives(s: &mut Source, way: usize) -> Option<bool> {
     let others: &[Ty] = match s.gives? {
         Ty::Int(1, _) => &[Ty::Bool, Ty::Int(1, false)],
         Ty::Bool => &[Ty::Int(1, true)],
+        Ty::Int(4, true) if small(s) => &[Ty::Int(1, true), Ty::Bool, Ty::Int(4, false)],
         Ty::Int(4, true) => &[Ty::Int(4, false)],
         _ => &[],
     };

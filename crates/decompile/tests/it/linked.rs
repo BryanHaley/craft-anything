@@ -784,6 +784,40 @@ fn a_store_to_a_local_leaves_what_this_has() {
     assert!(s.contains("o0.field_4 = ") && !s.contains("i1 = "), "{s}");
 }
 
+/// A function with a `try` around a call, and a `catch (...)` that sets a number.
+#[test]
+fn what_is_done_when_something_is_thrown_is_in_a_catch() {
+    let mut c = Code::default();
+    let callee = c.function();
+    // inc dword [DATA+32]; ret
+    c.put(&[0xff, 0x05]).put(&(DATA + 32).to_le_bytes()).put(&[0xc3]);
+    let library = c.function();
+    c.put(&[0xc3]);
+    // mov eax, table; jmp library
+    let handler = c.apart(&[0xb8]);
+    c.put(&(DATA + 64).to_le_bytes()).jump(library);
+    let f = c.function();
+    // push ebp; mov ebp, esp; push -1; push handler; mov eax, fs:[0]; push eax; mov fs:[0], esp
+    c.put(&[0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68]).put(&handler.to_le_bytes()).put(&[0x64, 0xa1, 0, 0, 0, 0, 0x50, 0x64, 0x89, 0x25, 0, 0, 0, 0]);
+    // mov dword [ebp-4], 0; call callee
+    c.put(&[0xc7, 0x45, 0xfc, 0, 0, 0, 0]).call(callee);
+    let onward = AT + c.bytes.len() as u32;
+    // mov dword [ebp-4], -1; mov ecx, [ebp-12]; mov fs:[0], ecx; mov esp, ebp; pop ebp; ret
+    c.put(&[0xc7, 0x45, 0xfc, 0xff, 0xff, 0xff, 0xff, 0x8b, 0x4d, 0xf4, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x8b, 0xe5, 0x5d, 0xc3]);
+    let body = AT + c.bytes.len() as u32;
+    // mov dword [DATA+36], 77; mov eax, onward; ret
+    c.put(&[0xc7, 0x05]).put(&(DATA + 36).to_le_bytes()).put(&[77, 0, 0, 0, 0xb8]).put(&onward.to_le_bytes()).put(&[0xc3]);
+    // The table, two states, the one `try` with states 0 to 0 and 1, and what it catches.
+    let mut words = vec![0u32; 16];
+    words.extend([0x1993_0520, 2, DATA + 96, 1, DATA + 112, 0, 0, 0]);
+    words.extend([u32::MAX, 0, u32::MAX, 0, 0, 0, 1, 1, DATA + 132, 0, 0, 0, body]);
+    c.data = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let s = c.source(f);
+    let (tried, caught) = s.split_once("} catch (...) {").unwrap_or_default();
+    assert!(tried.split_once("try {").is_some_and(|t| t.1.contains(&format!("sub_{callee:08x}("))), "{s}");
+    assert!(caught.contains("= 77;"), "{s}");
+}
+
 /// A last call that's a jump puts its arguments where the function's own were, also for a function
 /// that takes any number.
 #[test]
@@ -943,4 +977,204 @@ fn a_class_with_a_table_is_built_on_its_first_part() {
     c.put(&[0x8b, 0x4c, 0x24, 8, 0x5e, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
     let s = c.source(f);
     assert!(s.contains("__declspec(novtable) T0") && s.contains(&format!("struct C_{f:08x} : T0")), "{s}");
+}
+
+/// Undoes a frame with one register pushed on top of a local's four bytes: `mov ecx, [esp+8]; pop esi;
+/// mov fs:[0], ecx; add esp, 0x10; ret`
+const LEAVE: [u8; 16] = [0x8b, 0x4c, 0x24, 8, 0x5e, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3];
+
+/// What the next round reads is set after what reads it.
+#[test]
+fn a_loops_variables_move_on_in_the_order_they_are_read() {
+    let mut c = Code::default();
+    let f = c.function();
+    // mov eax, [esp+4]; mov ecx, [eax+8]; mov dl, [ecx+0x15]; test dl, dl; jne out;
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x8b, 0x48, 8, 0x8a, 0x51, 0x15, 0x84, 0xd2, 0x75, 12]);
+    // l: mov eax, ecx; mov ecx, [eax+8]; mov dl, [ecx+0x15]; test dl, dl; je l; out: ret
+    c.put(&[0x8b, 0xc1, 0x8b, 0x48, 8, 0x8a, 0x51, 0x15, 0x84, 0xd2, 0x74, 0xf4, 0xc3]);
+    let s = c.source(f);
+    // Going round, the argument gets the variable as it still is from the round before.
+    let round = s.split_once("do {").or(s.split_once(") {")).map_or("", |x| x.1);
+    let sets: Vec<(&str, &str)> = round.lines().filter_map(|l| l.trim().strip_suffix(';')?.split_once(" = ")).collect();
+    let copy = sets.iter().position(|x| x.0 == "a1");
+    assert!(copy.is_some_and(|k| sets[..k].iter().all(|x| x.0 != sets[k].1)), "{s}");
+}
+
+/// The compiler doesn't note the end of a last part whose destructor can't throw.
+#[test]
+fn a_function_that_ends_one_part_ends_them_all() {
+    let mut c = Code::default();
+    let base = c.function();
+    // mov dword [ecx], DATA; ret
+    c.put(&[0xc7, 0x01]).put(&DATA.to_le_bytes()).put(&[0xc3]);
+    let gone = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    let work = c.function();
+    // mov dword [ecx+4], 2; ret
+    c.put(&[0xc7, 0x41, 4, 2, 0, 0, 0, 0xc3]);
+    // mov ecx, [ebp-0x10]; jmp base
+    let first = c.apart(&[0x8b, 0x4d, 0xf0]);
+    c.jump(base);
+    // mov ecx, [ebp-0x10]; add ecx, 8; jmp gone
+    let second = c.apart(&[0x8b, 0x4d, 0xf0, 0x83, 0xc1, 8]);
+    c.jump(gone);
+    let f = c.framed(vec![(-1, first), (0, second)]);
+    // push ecx; push esi; mov esi, ecx; mov [esp+4], esi; mov dword [esp+0x10], 1; call work;
+    c.put(&[0x51, 0x56, 0x8b, 0xf1, 0x89, 0x74, 0x24, 4, 0xc7, 0x44, 0x24, 0x10, 1, 0, 0, 0]).call(work);
+    // lea ecx, [esi+8]; mov byte [esp+0x10], 0; call gone; mov dword [esi], DATA;
+    c.put(&[0x8d, 0x4e, 8, 0xc6, 0x44, 0x24, 0x10, 0]).call(gone).put(&[0xc7, 0x06]).put(&DATA.to_le_bytes()).put(&LEAVE);
+    let s = c.source(f);
+    assert!(s.contains("T0 m0;") && s.contains("T1 m1;") && s.contains(&format!("::~C_{f:08x}()")), "{s}");
+}
+
+/// Two texts compared, with what follows written after each way it ends.
+#[test]
+fn a_comparison_of_strings_with_two_ends_is_one_call() {
+    let mut c = Code::default();
+    let f = c.function();
+    // mov eax, [esp+4]; mov ecx, [esp+8]; push ebx; l: mov dl, [eax]; mov bl, [ecx]; cmp dl, bl; jne d;
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x8b, 0x4c, 0x24, 8, 0x53, 0x8a, 0x10, 0x8a, 0x19, 0x3a, 0xd3, 0x75, 33]);
+    // test dl, dl; je z; mov dl, [eax+1]; mov bl, [ecx+1]; cmp dl, bl; jne d;
+    c.put(&[0x84, 0xd2, 0x74, 20, 0x8a, 0x50, 1, 0x8a, 0x59, 1, 0x3a, 0xd3, 0x75, 19]);
+    // add eax, 2; add ecx, 2; test dl, dl; jne l;
+    c.put(&[0x83, 0xc0, 2, 0x83, 0xc1, 2, 0x84, 0xd2, 0x75, 0xe0]);
+    // z: xor eax, eax; mov [DATA], eax; pop ebx; ret
+    c.put(&[0x33, 0xc0, 0xa3]).put(&DATA.to_le_bytes()).put(&[0x5b, 0xc3]);
+    // d: sbb eax, eax; sbb eax, -1; mov [DATA], eax; pop ebx; ret
+    c.put(&[0x1b, 0xc0, 0x83, 0xd8, 0xff, 0xa3]).put(&DATA.to_le_bytes()).put(&[0x5b, 0xc3]);
+    let s = c.source(f);
+    assert!(s.matches("strcmp(").count() == 2 && !s.contains("while") && !s.contains("for ("), "{s}");
+}
+
+/// A call gives back the object it makes: the function goes on with that, or with what it read
+/// from it before it noted that the object is there.
+#[test]
+fn an_object_is_there_from_the_call_that_makes_it() {
+    let mut c = Code::default();
+    let gone = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    let make = c.function();
+    // mov dword [ecx], 5; mov eax, [DATA+44]; ret
+    c.put(&[0xc7, 0x01, 5, 0, 0, 0, 0xa1]).put(&(DATA + 44).to_le_bytes()).put(&[0xc3]);
+    let work = c.function();
+    // mov eax, [DATA]; mov [ecx], eax; ret
+    c.put(&[0xa1]).put(&DATA.to_le_bytes()).put(&[0x89, 0x01, 0xc3]);
+    // lea ecx, [ebp-0x10]; jmp gone
+    let end = c.apart(&[0x8d, 0x4d, 0xf0]);
+    c.jump(gone);
+    // mov esi, eax; mov dword [esp+0x10], 0; mov ecx, esi; or with what it holds, which goes to two places:
+    // mov esi, [esp+4]; mov dword [esp+0x10], 0; mov [DATA+32], esi; mov [DATA+36], esi; lea ecx, [esp+4]
+    let stored = [0x89, 0x35, 0x20, 0x90, 0x40, 0, 0x89, 0x35, 0x24, 0x90, 0x40, 0, 0x8d, 0x4c, 0x24, 4];
+    let place = [0x8d, 0x4c, 0x24, 4];
+    for (before, after, again) in [(&[0x8b, 0xf0][..], &[0x8b, 0xce][..], &[0x8b, 0xce][..]), (&[0x8b, 0x74, 0x24, 4], &stored, &place)] {
+        let f = c.framed(vec![(-1, end)]);
+        // push ecx; push esi; lea ecx, [esp+4]; call make;
+        c.put(&[0x51, 0x56, 0x8d, 0x4c, 0x24, 4]).call(make).put(before).put(&[0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0]).put(after).call(work);
+        // It's worked on twice, so that it isn't all one expression.
+        c.put(again).call(work);
+        // lea ecx, [esp+4]; mov dword [esp+0x10], -1; call gone;
+        c.put(&[0x8d, 0x4c, 0x24, 4, 0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff]).call(gone).put(&LEAVE);
+        let s = c.source(f);
+        assert!(s.contains("T0 o") && !s.contains("// State"), "{s}");
+    }
+}
+
+/// A destructor's code is found where one way through it goes on to the other, and where the
+/// function has the part's address in a register that it moves on.
+#[test]
+fn a_destructor_in_the_functions_own_code_is_found() {
+    let mut c = Code::default();
+    let tick = c.function();
+    // inc dword [DATA+32]; ret
+    c.put(&[0xff, 0x05]).put(&(DATA + 32).to_le_bytes()).put(&[0xc3]);
+    let work = c.function();
+    // mov dword [ecx+4], 2; ret
+    c.put(&[0xc7, 0x41, 4, 2, 0, 0, 0, 0xc3]);
+    // test eax, eax; je x; cmp dword [eax+4], 0; je y; call tick; y: mov dword [DATA+36], 1; x:
+    let rest = |c: &mut Code| {
+        c.put(&[0x85, 0xc0, 0x74, 21, 0x83, 0x78, 4, 0, 0x74, 5]).call(tick).put(&[0xc7, 0x05]).put(&(DATA + 36).to_le_bytes()).put(&[1, 0, 0, 0]);
+    };
+    let gone = c.function();
+    // mov eax, [ecx]; ...; ret
+    c.put(&[0x8b, 0x01]);
+    rest(&mut c);
+    c.put(&[0xc3]);
+    // mov ecx, [ebp-0x10]; add ecx, 8; jmp gone
+    let end = c.apart(&[0x8b, 0x4d, 0xf0, 0x83, 0xc1, 8]);
+    c.jump(gone);
+    let f = c.framed(vec![(-1, end)]);
+    // push ecx; push esi; mov esi, ecx; mov [esp+4], esi; mov dword [esp+0x10], 0; call work;
+    c.put(&[0x51, 0x56, 0x8b, 0xf1, 0x89, 0x74, 0x24, 4, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0]).call(work);
+    // mov eax, [esi+8]; mov dword [esp+0x10], -1; ...
+    c.put(&[0x8b, 0x46, 8, 0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff]);
+    rest(&mut c);
+    c.put(&LEAVE);
+    let s = c.source(f);
+    assert!(s.contains("T0 m0;") && s.contains(&format!("::~C_{f:08x}()")), "{s}");
+
+    // add ecx, 4; jmp work
+    let gone = c.function();
+    c.put(&[0x83, 0xc1, 4]).jump(work);
+    let end = c.apart(&[0x8b, 0x4d, 0xf0, 0x83, 0xc1, 8]);
+    c.jump(gone);
+    let f = c.framed(vec![(-1, end)]);
+    // push ecx; push esi; mov [esp+4], ecx; lea esi, [ecx+8]; mov dword [esp+0x10], 0; mov ecx, esi; call work;
+    c.put(&[0x51, 0x56, 0x89, 0x4c, 0x24, 4, 0x8d, 0x71, 8, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0, 0x8b, 0xce]).call(work);
+    // add esi, 4; mov ecx, esi; mov dword [esp+0x10], -1; call work;
+    c.put(&[0x83, 0xc6, 4, 0x8b, 0xce, 0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff]).call(work).put(&LEAVE);
+    let s = c.source(f);
+    assert!(s.contains("T0 m0;") && s.contains(&format!("::~C_{f:08x}()")), "{s}");
+}
+
+/// An object's end noted once before a test is on both ways from there, and an end that shares
+/// its last call with other code is still one.
+#[test]
+fn an_end_the_compiler_moved_or_shared_is_found() {
+    let mut c = Code::default();
+    let free = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    let make = c.function();
+    // mov dword [ecx], DATA; ret
+    c.put(&[0xc7, 0x01]).put(&DATA.to_le_bytes()).put(&[0xc3]);
+    let ask = c.function();
+    // mov eax, [ecx]; mov eax, [eax]; mov [DATA+40], eax; ret
+    c.put(&[0x8b, 0x01, 0x8b, 0x00, 0xa3]).put(&(DATA + 40).to_le_bytes()).put(&[0xc3]);
+    // mov eax, [ecx]; cmp dword [eax], 0; jne x; jmp free; x: ret
+    let gone = c.function();
+    c.put(&[0x8b, 0x01, 0x83, 0x38, 0, 0x75, 5]).jump(free).put(&[0xc3]);
+    // lea ecx, [ebp-0x10]; jmp gone
+    let end = c.apart(&[0x8d, 0x4d, 0xf0]);
+    c.jump(gone);
+    // mov eax, [esp+4]; cmp dword [eax], 0; jne x; lea ecx, [esp+4]; call free; x:
+    let inside = |c: &mut Code| {
+        c.put(&[0x8b, 0x44, 0x24, 4, 0x83, 0x38, 0, 0x75, 9, 0x8d, 0x4c, 0x24, 4]).call(free);
+    };
+    let f = c.framed(vec![(-1, end)]);
+    // push ecx; push esi; lea ecx, [esp+4]; call make; lea ecx, [esp+4]; mov dword [esp+0x10], 0; call ask;
+    let start = [0x8d, 0x4c, 0x24, 4, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0];
+    c.put(&[0x51, 0x56, 0x8d, 0x4c, 0x24, 4]).call(make).put(&start).call(ask);
+    // test eax, eax; mov dword [esp+0x10], -1; je l;
+    c.put(&[0x85, 0xc0, 0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff, 0x74, 39]);
+    inside(&mut c);
+    // mov eax, 1
+    c.put(&[0xb8, 1, 0, 0, 0]).put(&LEAVE);
+    inside(&mut c);
+    // xor eax, eax
+    c.put(&[0x33, 0xc0]).put(&LEAVE);
+    let s = c.source(f);
+    assert!(s.contains("T0 o") && !s.contains("// State"), "{s}");
+
+    let f = c.framed(vec![(-1, end)]);
+    // push ecx; push esi; mov esi, ecx; cmp dword [DATA], 0; je on; mov ecx, esi; jmp last;
+    c.put(&[0x51, 0x56, 0x8b, 0xf1, 0x83, 0x3d]).put(&DATA.to_le_bytes()).put(&[0, 0x74, 4, 0x8b, 0xce, 0xeb, 47]);
+    // on: as before
+    c.put(&[0x8d, 0x4c, 0x24, 4]).call(make).put(&start).call(ask).put(&[0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff]);
+    // ...; last: call free
+    inside(&mut c);
+    c.put(&LEAVE);
+    let s = c.source(f);
+    assert!(s.contains("T0 o") && !s.contains("// State"), "{s}");
 }

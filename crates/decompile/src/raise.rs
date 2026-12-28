@@ -286,6 +286,9 @@ fn singles(s: &Ssa) -> bool {
 /// What stands for a value nothing has set, until the function is refused for it.
 pub const UNSET: &str = "nothing has set this";
 
+/// What asks whether something was thrown: the other way is a `try`'s body.
+pub const CAUGHT: &str = "something was thrown";
+
 /// Decide what the function gives back, and drop what it doesn't.
 pub fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
     let zero = s.raw(Kind::Undef, Vec::new(), 4, s.entry, 0);
@@ -1173,6 +1176,7 @@ impl<'a> Raise<'a> {
             | Kind::Stack(_)
             | Kind::Undef
             | Kind::Unset
+            | Kind::Caught
             | Kind::Entry(_)
             | Kind::Store
             | Kind::Call(_)
@@ -2584,6 +2588,9 @@ impl<'a> Raise<'a> {
             Kind::Const(c) if self.only_number(*c, n) => Expr::Num(signed(*c, n.size), Ty::Int(n.size.min(8), true)),
             Kind::Const(c) => self.constant(*c, n.size),
             Kind::Undef | Kind::Unset => Expr::Num(0, Ty::Int(n.size.min(4), true)),
+            Kind::Caught => {
+                Expr::Call(Box::new(Call { who: Who::Named(CAUGHT), args: Vec::new(), gives: Ty::Bool, varargs: false, returns: true, addr: n.addr }))
+            }
             Kind::Phi => Expr::num(0),
             Kind::Entry(Loc::Reg(r)) if *r == self.s.regs.ecx => Expr::This,
             // A register whose value is only kept for the caller: an argument nobody saw it was.
@@ -3652,6 +3659,19 @@ impl<'a> Raise<'a> {
                     body.extend(std::mem::take(&mut both).into_iter().map(|(v, e)| Stmt::Set(v, e)));
                 }
             }
+            // What one way reads comes before another way's set of it.
+            let mut clashes = false;
+            if !self.s.code.is_empty() {
+                let mut left = std::mem::take(&mut ways);
+                while !left.is_empty() {
+                    let read = |k: usize| {
+                        left.iter().enumerate().any(|(j, w)| j != k && w.1.iter().any(|s| left[k].1.iter().any(|x| reads(&[Stmt::Do(s.1.clone())], x.0))))
+                    };
+                    let free = (0..left.len()).find(|k| !read(*k));
+                    clashes |= free.is_none();
+                    ways.push(left.remove(free.unwrap_or(0)));
+                }
+            }
             for (k, (t, sets)) in ways.iter().enumerate() {
                 // One way's sets come before the others' too, if they're not on the way itself.
                 let spoils = |v: Var| {
@@ -3665,7 +3685,7 @@ impl<'a> Raise<'a> {
                                 })
                         })
                 };
-                let busy = block.succs.len() > 1 && sets.iter().any(|(v, _)| self.needed(*v, b, *t) || spoils(*v));
+                let busy = block.succs.len() > 1 && (clashes || sets.iter().any(|(v, _)| self.needed(*v, b, *t) || spoils(*v)));
                 let sets = sets.clone();
                 let stmts: Vec<Stmt> = sets.into_iter().map(|(v, e)| Stmt::Set(v, e)).collect();
                 if busy { edges.entry((b, *t)).or_default().extend(stmts) } else { body.extend(stmts) }

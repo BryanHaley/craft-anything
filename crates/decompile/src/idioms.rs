@@ -6,6 +6,7 @@ use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode};
 use crate::shape::clears;
 use crate::ssa::{End, Id, Kind, Ssa, Text};
 use iced_x86::{Instruction, Mnemonic};
+use std::collections::BTreeSet;
 
 /// Put the calls back.
 pub fn find(s: &mut Ssa) {
@@ -461,9 +462,19 @@ fn order(s: &mut Ssa, h: usize) -> bool {
     if (a != h && b != h) || !code(s, zero).first().is_some_and(clears) {
         return false;
     }
-    let (End::To(join), End::To(to)) = (&s.blocks[sign].end, &s.blocks[zero].end) else { return false };
-    let join = *join;
-    if *to != join || s.blocks[h].phis.is_empty() {
+    // What's done with it can be there twice, once after each.
+    let twice = {
+        let (one, two) = (code(s, sign), code(s, zero));
+        let after = one.iter().rposition(|i| i.mnemonic() == Mnemonic::Sbb).map_or(one.len(), |k| k + 1);
+        let same = one.len() > after && one.len() - after == two.len() - 1 && one[after..].iter().zip(&two[1..]).all(|(a, b)| a.to_string() == b.to_string());
+        same.then(|| one[after - 1].ip32())
+    };
+    let join = match (&s.blocks[sign].end, &s.blocks[zero].end) {
+        (End::To(a), End::To(b)) if a == b => *a,
+        _ if twice.is_some() => sign,
+        _ => return false,
+    };
+    if s.blocks[h].phis.is_empty() {
         return false;
     }
     // Both texts, by the loads of the first test in the order they're written.
@@ -479,6 +490,9 @@ fn order(s: &mut Ssa, h: usize) -> bool {
         before = Some(p);
     }
     let Some(before) = before else { return false };
+    if let Some(at) = twice.filter(|_| join == sign) {
+        return order_twice(s, [h, second, other, sign, zero], from, x, before, at);
+    }
     let ways = |b: usize, s: &Ssa| s.blocks[join].preds.iter().position(|p| *p == b);
     let (Some(i), Some(_)) = (ways(sign, s), ways(zero, s)) else { return false };
     let Some(result) = s.blocks[join]
@@ -511,6 +525,55 @@ fn order(s: &mut Ssa, h: usize) -> bool {
     b.succs = vec![join];
     b.end = End::To(join);
     for k in [sign, zero, other, second] {
+        let b = &mut s.blocks[k];
+        (b.effects, b.phis, b.preds, b.succs, b.end) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), End::Stop);
+    }
+    true
+}
+
+/// The same where what follows is there after the sign and after the zero: only the first is left.
+/// `made` is the instruction the sign is ready after.
+fn order_twice(s: &mut Ssa, [h, second, other, sign, zero]: [usize; 5], from: Vec<Id>, first: Id, before: usize, made: u32) -> bool {
+    let live = s.live();
+    let mut found: BTreeSet<Id> = BTreeSet::new();
+    let mut take = |i: Id| {
+        let i = s.resolve(i);
+        if s.node(i).addr == made && s.node(i).size == 4 {
+            found.insert(i);
+        }
+    };
+    for (k, n) in s.nodes.iter().enumerate() {
+        if live[k] && s.resolve(k as Id) == k as Id && n.addr != made {
+            n.ins.iter().for_each(|i| take(*i));
+        }
+    }
+    if let End::Return { eax, .. } = s.blocks[sign].end {
+        take(eax);
+    }
+    let [value] = found.into_iter().collect::<Vec<_>>()[..] else { return false };
+    let (at, addr) = (s.node(first).at, s.node(first).addr);
+    let n = s.raw(Kind::Text(Text::Order), from, 4, addr, h as u32);
+    s.nodes[n as usize].at = at;
+    s.moved[value as usize] = n;
+    for t in s.blocks[zero].succs.clone() {
+        let Some(k) = s.blocks[t].preds.iter().position(|p| *p == zero) else { continue };
+        s.blocks[t].preds.remove(k);
+        for p in s.blocks[t].phis.clone() {
+            let p = s.resolve(p) as usize;
+            if s.nodes[p].kind == Kind::Phi && k < s.nodes[p].ins.len() {
+                s.nodes[p].ins.remove(k);
+            }
+        }
+    }
+    s.blocks[sign].preds = vec![h];
+    s.blocks[sign].phis.clear();
+    let b = &mut s.blocks[h];
+    b.effects = vec![n];
+    b.phis.clear();
+    b.preds = vec![before];
+    b.succs = vec![sign];
+    b.end = End::To(sign);
+    for k in [zero, other, second] {
         let b = &mut s.blocks[k];
         (b.effects, b.phis, b.preds, b.succs, b.end) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), End::Stop);
     }

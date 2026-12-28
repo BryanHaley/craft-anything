@@ -16,6 +16,10 @@ pub struct Function {
     pub tables: BTreeMap<u32, u32>,
     /// Blocks an exception table reaches: `catch` bodies.
     pub handlers: BTreeSet<u32>,
+    /// Where a `try` begins, by the instruction that says so, and its `catch (...)`.
+    pub caught: BTreeMap<u32, u32>,
+    /// Where it goes on after a `catch`, by the return that says so.
+    pub onward: BTreeMap<u32, u32>,
     /// Code of its own somewhere else: where each piece starts and ends. GCC puts what's unlikely
     /// to run apart.
     pub pieces: Vec<(u32, u32)>,
@@ -154,6 +158,7 @@ impl Program {
                 limit = list.get(k).copied().unwrap_or_else(|| p.section_end(entry));
             }
             if f.end > f.entry {
+                p.find_tries(&mut f);
                 p.functions.insert(entry, f);
             }
         }
@@ -327,6 +332,46 @@ impl Program {
             }
         }
         f.end = seen.values().copied().max().unwrap_or(f.entry);
+    }
+
+    /// Find where the function's `try`s begin and where it goes on after what catches everything.
+    fn find_tries(&self, f: &mut Function) {
+        if f.handlers.is_empty() {
+            return;
+        }
+        let code = self.instructions(f);
+        let named = |i: &&Instruction| i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Immediate32 && self.exceptions.contains_key(&i.immediate32());
+        let Some(table) = code.iter().take(14).find(named).and_then(|i| self.exceptions.get(&i.immediate32())) else { return };
+        for t in &table.tries {
+            // One for a type has the object it caught as well.
+            let [Catch { type_at: 0, object: 0, code: body, .. }] = t.catches[..] else { continue };
+            let starts = |i: &&Instruction| {
+                i.mnemonic() == Mnemonic::Mov
+                    && i.op0_kind() == OpKind::Memory
+                    && i.memory_base() == Register::EBP
+                    && i.memory_index() == Register::None
+                    && i.memory_displacement32() as i32 == -4
+                    && match i.op1_kind() {
+                        OpKind::Immediate8 | OpKind::Immediate32 => i.immediate(1) as u8 == t.low as u8,
+                        // Nothing, in a register that was made it.
+                        OpKind::Register => {
+                            let r = i.op1_register().full_register32();
+                            let last = code[..code.partition_point(|j| j.ip32() < i.ip32())]
+                                .iter()
+                                .rfind(|j| j.op0_kind() == OpKind::Register && j.op0_register() == r);
+                            t.low == 0 && last.is_some_and(|j| j.mnemonic() == Mnemonic::Xor && j.op1_register() == r)
+                        }
+                        _ => false,
+                    }
+            };
+            let from = code.partition_point(|i| i.ip32() < body);
+            let back = code[from..].windows(2).take_while(|w| w[0].mnemonic() != Mnemonic::Ret).find(|w| w[1].mnemonic() == Mnemonic::Ret);
+            let (Some(start), Some([gives, back])) = (code.iter().find(starts), back) else { continue };
+            if gives.mnemonic() == Mnemonic::Mov && gives.op0_register() == Register::EAX && gives.op1_kind() == OpKind::Immediate32 {
+                f.caught.insert(start.ip32(), body);
+                f.onward.insert(back.ip32(), gives.immediate32());
+            }
+        }
     }
 
     /// The function's instructions in address order.

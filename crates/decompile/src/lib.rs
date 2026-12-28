@@ -34,6 +34,7 @@ pub mod laid;
 pub mod language;
 pub mod library;
 pub mod linked;
+pub mod live;
 pub mod maker;
 pub mod mangled;
 pub mod merge;
@@ -72,6 +73,7 @@ pub mod structure;
 pub mod style;
 pub mod sums;
 pub mod tree;
+pub mod tries;
 pub mod types;
 pub mod undone;
 pub mod untangle;
@@ -312,6 +314,7 @@ fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction], visual: b
     let gives = source.gives.is_some();
     let mut body = std::mem::take(&mut source.body);
     tree::each_body_mut(&mut body, &mut |b| raise::join_copies(b, &uses, code, visual.then_some(gives)));
+    tries::part(&mut body);
     let copied = raise::copied_stores(code);
     if !copied.is_empty() {
         raise::assign_inside(&mut body, |at| copied.contains(&at));
@@ -430,7 +433,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
                 raise::assign_inside(&mut Arc::make_mut(d).body, |_| true);
             }
         }
-        match scope::scopes(&mut out) {
+        match scope::scopes(&mut out, s.program.visual && !s.program.object) {
             Ok(()) => {
                 out.left = left;
                 placed(&mut out, &guard);

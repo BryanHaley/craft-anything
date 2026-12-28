@@ -910,6 +910,11 @@ impl Shapes {
                         }
                         break;
                     }
+                    // What catches gives back where to go on, with the stack as the `try` found it.
+                    FlowControl::Return if f.onward.contains_key(&at) => {
+                        todo.push((f.onward[&at], st));
+                        break;
+                    }
                     FlowControl::Return => {
                         sh.pops = Some(if i.op_count() > 0 { u32::from(i.immediate16()) } else { 0 });
                         // One that gives a fraction does so on every way out.
@@ -926,7 +931,11 @@ impl Shapes {
                         break;
                     }
                     FlowControl::Interrupt | FlowControl::Exception => break,
-                    _ => {}
+                    _ => {
+                        if let Some(c) = f.caught.get(&at) {
+                            todo.push((*c, st.clone()));
+                        }
+                    }
                 }
                 at = next;
             }
@@ -1354,7 +1363,10 @@ impl Shapes {
                     };
                     let number =
                         p.visual && !p.object && j.op0_kind() == OpKind::Register && j.op0_register().size() == 4 && j.op1_kind() == OpKind::Immediate8to32;
-                    let clear = clears(j) || number && set == Some(j.immediate(1));
+                    // Less itself, only the carry counts.
+                    let carry =
+                        p.visual && !p.object && j.mnemonic() == Mnemonic::Sbb && j.op1_kind() == OpKind::Register && j.op0_register() == j.op1_register();
+                    let clear = clears(j) || carry || number && set == Some(j.immediate(1));
                     for r in factory.info(j).used_registers() {
                         let (reads, writes) = match r.access() {
                             OpAccess::Read | OpAccess::CondRead => (true, false),

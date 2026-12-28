@@ -210,6 +210,8 @@ struct Matcher<'a> {
     s: &'a Ssa,
     base: Base,
     first: usize,
+    /// Where it went on to a block that others go on to as well: from which, and which.
+    shared: std::cell::RefCell<Vec<(usize, usize)>>,
 }
 
 /// What's been found so far of one destructor in the function.
@@ -236,12 +238,20 @@ fn distance(s: &Ssa, id: Id, from: impl Fn(Id) -> bool) -> Option<i32> {
     if from(id) {
         return Some(0);
     }
-    let n = s.node(id);
-    if n.kind == Kind::Op(OpCode::Int(IntOp::Add))
-        && from(s.resolve(n.ins[0]))
-        && let Some(c) = s.constant(n.ins[1])
-    {
-        return Some(signed(c, 4) as i32);
+    let mut n = s.node(id);
+    let mut far = 0i32;
+    // A few steps, where the function keeps an address on the way in a register.
+    for _ in 0..4 {
+        if n.kind != Kind::Op(OpCode::Int(IntOp::Add)) {
+            break;
+        }
+        let Some(c) = s.constant(n.ins[1]) else { break };
+        far = far.wrapping_add(signed(c, 4) as i32);
+        let on = s.resolve(n.ins[0]);
+        if from(on) {
+            return Some(far);
+        }
+        n = s.node(on);
     }
     None
 }
@@ -367,7 +377,10 @@ impl Matcher<'_> {
                     k = j + 1;
                 }
                 None if self.spare(e) => {}
-                None => return false,
+                None => {
+                    self.goes_on(cb);
+                    return false;
+                }
             }
         }
         let end = |f: &mut Found| {
@@ -389,17 +402,38 @@ impl Matcher<'_> {
             (End::Return { .. } | End::Tail(_), _) => end(f),
             (End::If { cond, yes, no }, End::If { cond: c, yes: y, no: n }) => {
                 let mut trial = f.clone();
-                if self.same(&mut trial, *cond, *c, 0) && self.edge(&mut trial, *yes, cb, *y) && self.edge(&mut trial, *no, cb, *n) {
+                if self.same(&mut trial, *cond, *c, 0) && self.both(&mut trial, cb, (*yes, *y), (*no, *n)) {
                     *f = trial;
                     return true;
                 }
-                self.opposite(f, *cond, *c) && self.edge(f, *yes, cb, *n) && self.edge(f, *no, cb, *y)
+                self.opposite(f, *cond, *c) && self.both(f, cb, (*yes, *n), (*no, *y))
             }
             (End::To(t), End::To(u)) => self.edge(f, *t, cb, *u),
             (End::To(t), End::Return { .. }) => self.idle(*t) && end(f),
             (End::Stop, End::Stop) => true,
-            _ => false,
+            _ => {
+                self.goes_on(cb);
+                false
+            }
         }
+    }
+
+    fn goes_on(&self, b: usize) {
+        if let End::To(t) = self.s.blocks[b].end
+            && self.s.blocks[t].preds.len() > 1
+        {
+            self.shared.borrow_mut().push((b, t));
+        }
+    }
+
+    /// Both ways out of a test. Where one goes on to the other, that one is to be known first.
+    fn both(&self, f: &mut Found, from: usize, a: (usize, usize), b: (usize, usize)) -> bool {
+        let mut trial = f.clone();
+        if self.edge(&mut trial, a.0, from, a.1) && self.edge(&mut trial, b.0, from, b.1) {
+            *f = trial;
+            return true;
+        }
+        self.edge(f, b.0, from, b.1) && self.edge(f, a.0, from, a.1)
     }
 
     fn opposite(&self, f: &mut Found, d: Id, c: Id) -> bool {
@@ -463,7 +497,11 @@ impl Matcher<'_> {
             }
         }
         // Nothing left to do on this way.
-        self.idle(dt) && self.leaf(f, from, ct)
+        if self.idle(dt) && self.leaf(f, from, ct) {
+            return true;
+        }
+        self.shared.borrow_mut().push((from, ct));
+        false
     }
 }
 
@@ -476,6 +514,8 @@ pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &
         Ok(into) => marks(s, g, skip, &into),
         Err(k) => return BTreeMap::from([(k, "its end is not found")]),
     }
+    // Ends put elsewhere from here on are looked at as they're put there.
+    let known = s.nodes.len() as Id;
     // Later ones first: what's taken out of a block doesn't move what's before it.
     for b in 0..s.blocks.len() {
         let mut i = s.blocks[b].effects.len();
@@ -483,8 +523,24 @@ pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &
             i -= 1;
             let Some(e) = s.blocks[b].effects.get(i).copied() else { continue };
             let Kind::Mark(k, false) = s.node(e).kind else { continue };
-            let Some((_, Some(Act::Destroy(place, by)))) = g.states.get(k) else { continue };
-            match destroyed(s, b, i + 1, *place, *by, destructors) {
+            let Some((_, Some(Act::Destroy(place, by)))) = g.states.get(k).filter(|_| e < known) else { continue };
+            let own = s.visual && !s.object;
+            let found = destroyed(s, b, i + 1, *place, *by, destructors).or_else(|why| {
+                if !own {
+                    return Err(why);
+                }
+                let before = s.clone();
+                let mut left = 24;
+                let found = unshared(s, b, e, (*place, *by), destructors, &mut left).or_else(|| {
+                    *s = before.clone();
+                    sunk(s, b, e, (*place, *by), destructors, 3)
+                });
+                found.ok_or_else(|| {
+                    *s = before;
+                    why
+                })
+            });
+            match found {
                 Ok(true) => {
                     kept.insert(k);
                 }
@@ -496,6 +552,219 @@ pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &
         }
     }
     bad
+}
+
+/// The compiler has ways that end alike share that end. Look for a destructor with ends of their
+/// own for the ways it goes.
+fn unshared(s: &mut Ssa, b: usize, mark: Id, d: (Place, u32), destructors: &BTreeMap<u32, Ssa>, left: &mut u32) -> Option<bool> {
+    let from = s.blocks[b].effects.iter().position(|e| *e == mark)? + 1;
+    let ways = shared(s, b, from, d, destructors);
+    for (p, to) in ways {
+        *left = left.checked_sub(1)?;
+        let mut trial = s.clone();
+        if !own_end(&mut trial, p, to) {
+            continue;
+        }
+        if let Ok(kept) = destroyed(&mut trial, b, from, d.0, d.1, destructors) {
+            *s = trial;
+            return Some(kept);
+        }
+        if let Some(kept) = unshared(&mut trial, b, mark, d, destructors, left) {
+            *s = trial;
+            return Some(kept);
+        }
+    }
+    None
+}
+
+/// The blocks a destructor's code goes on to with code from elsewhere: from which, and which.
+fn shared(s: &Ssa, b: usize, from: usize, d: (Place, u32), destructors: &BTreeMap<u32, Ssa>) -> Vec<(usize, usize)> {
+    let (Some(base), Some(d)) = (base(s, d.0), destructors.get(&d.1)) else { return Vec::new() };
+    let m = Matcher { d, s, base, first: b, shared: std::cell::RefCell::default() };
+    m.block(&mut Found::default(), 0, b, from);
+    let mut all = m.shared.into_inner();
+    let mut seen = BTreeSet::new();
+    all.retain(|w| seen.insert(*w));
+    all.truncate(4);
+    all
+}
+
+/// Give one way into a block the block's code for itself.
+fn own_end(s: &mut Ssa, from: usize, to: usize) -> bool {
+    let old = s.blocks[to].clone();
+    let ways = s.blocks[from].succs.iter().filter(|t| **t == to).count();
+    let few = old.effects.len() <= 6 && !old.effects.iter().any(|e| matches!(s.node(*e).kind, Kind::State(_) | Kind::Mark(..)));
+    let Some(at) = old.preds.iter().position(|p| *p == from).filter(|_| ways == 1 && old.preds.len() > 1 && from != to && few) else { return false };
+    if old.succs.contains(&to) || matches!(old.end, End::Switch { .. }) {
+        return false;
+    }
+    // What it works out is only for itself and for what joins right after.
+    let live = s.live();
+    let inside = |s: &Ssa, i: Id| {
+        let n = s.node(s.resolve(i));
+        n.block as usize == to && !matches!(n.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Entry(_) | Kind::Undef)
+    };
+    let leaks = s.nodes.iter().enumerate().any(|(k, n)| {
+        let b = n.block as usize;
+        live.get(k) == Some(&true) && b != to && !(n.kind == Kind::Phi && old.succs.contains(&b)) && n.ins.iter().any(|i| inside(s, *i))
+    });
+    let looked_at = |b: &crate::ssa::Block| match &b.end {
+        End::If { cond, .. } => inside(s, *cond),
+        End::Switch { value, .. } => inside(s, *value),
+        End::Return { eax, edx, st0 } => [eax, edx, st0].into_iter().any(|i| inside(s, *i)),
+        _ => false,
+    };
+    if leaks || s.blocks.iter().enumerate().any(|(k, b)| k != to && looked_at(b)) {
+        return false;
+    }
+    let new = s.blocks.len();
+    let mut same: HashMap<Id, Id> = HashMap::new();
+    for phi in &old.phis {
+        let n = s.node(*phi);
+        let extra = n.ins.len() - old.preds.len().min(n.ins.len());
+        let Some(v) = n.ins.get(at + extra).copied() else { return false };
+        same.insert(*phi, v);
+    }
+    let mut copies: Vec<Id> =
+        (0..s.nodes.len() as Id).filter(|i| s.nodes[*i as usize].block as usize == to && !same.contains_key(i) && inside(s, *i)).collect();
+    copies.sort_by_key(|i| s.nodes[*i as usize].at);
+    let first = s.nodes.len();
+    // Each comes after all there is, in the order they had.
+    for i in &copies {
+        let n = s.nodes[*i as usize].clone();
+        let id = s.raw(n.kind, n.ins, n.size, n.addr, new as u32);
+        same.insert(*i, id);
+    }
+    let of = |s: &Ssa, i: Id| same.get(&s.resolve(i)).copied().unwrap_or(i);
+    for k in first..s.nodes.len() {
+        s.nodes[k].ins = s.nodes[k].ins.clone().into_iter().map(|i| of(s, i)).collect();
+    }
+    // A test of what differed by where it came from is simpler here.
+    for k in first..s.nodes.len() {
+        if matches!(s.nodes[k].kind, Kind::Op(_)) {
+            s.simplify(k as Id);
+        }
+    }
+    let mut own = old.clone();
+    own.preds = vec![from];
+    own.phis.clear();
+    own.effects = old.effects.iter().map(|e| of(s, *e)).collect();
+    match &mut own.end {
+        End::If { cond, .. } => *cond = of(s, *cond),
+        End::Return { eax, edx, st0 } => [eax, edx, st0].into_iter().for_each(|i| *i = of(s, *i)),
+        _ => {}
+    }
+    for t in &old.succs {
+        let n = s.blocks[*t].preds.iter().position(|p| *p == to);
+        for phi in s.blocks[*t].phis.clone() {
+            let extra = s.nodes[phi as usize].ins.len().saturating_sub(s.blocks[*t].preds.len());
+            if let Some(v) = n.and_then(|n| s.nodes[phi as usize].ins.get(n + extra).copied()) {
+                let v = of(s, v);
+                s.nodes[phi as usize].ins.push(v);
+            }
+        }
+        s.blocks[*t].preds.push(new);
+    }
+    let ends = s.at_end.get(to).map(|m| m.iter().map(|(l, i)| (*l, of(s, *i))).collect()).unwrap_or_default();
+    s.at_end.push(ends);
+    s.blocks.push(own);
+    without(s, to, &[at]);
+    let turn = |t: &mut usize| {
+        if *t == to {
+            *t = new;
+        }
+    };
+    s.blocks[from].succs.iter_mut().for_each(turn);
+    match &mut s.blocks[from].end {
+        End::To(t) => turn(t),
+        End::If { yes, no, .. } => {
+            turn(yes);
+            turn(no);
+        }
+        _ => return false,
+    }
+    if matches!(s.blocks[from].end, End::To(_)) {
+        joined(s, from, new);
+    }
+    true
+}
+
+/// Make one block of two that only follow each other.
+fn joined(s: &mut Ssa, a: usize, b: usize) {
+    let gone = std::mem::replace(&mut s.blocks[b].end, End::Stop);
+    let effects = std::mem::take(&mut s.blocks[b].effects);
+    let succs = std::mem::take(&mut s.blocks[b].succs);
+    s.blocks[b].preds.clear();
+    for t in &succs {
+        s.blocks[*t].preds.iter_mut().filter(|p| **p == b).for_each(|p| *p = a);
+    }
+    s.nodes.iter_mut().filter(|n| n.block as usize == b).for_each(|n| n.block = a as u32);
+    s.blocks[a].effects.extend(effects);
+    s.blocks[a].succs = succs;
+    s.blocks[a].end = gone;
+    if a < s.at_end.len() && b < s.at_end.len() {
+        s.at_end[a] = std::mem::take(&mut s.at_end[b]);
+    }
+}
+
+/// An object's end that the compiler noted before a test, where every way on from there begins
+/// with the destructor: the end is on each of those.
+fn sunk(s: &mut Ssa, b: usize, mark: Id, d: (Place, u32), destructors: &BTreeMap<u32, Ssa>, depth: u32) -> Option<bool> {
+    let last = |s: &Ssa, b: usize| {
+        let i = s.blocks[b].effects.iter().position(|e| s.node(*e).kind == s.node(mark).kind)?;
+        Matcher::matters(s, b, i + 1).next().is_none().then_some(i)
+    };
+    last(s, b)?;
+    if depth == 0 || s.blocks[b].succs.is_empty() {
+        return None;
+    }
+    let (mut from, mut to) = (BTreeSet::from([b]), BTreeSet::new());
+    // Others may go on to the same places, with the same end noted.
+    loop {
+        let before = (from.len(), to.len());
+        for f in &from {
+            to.extend(s.blocks[*f].succs.iter().copied());
+        }
+        for t in &to {
+            from.extend(s.blocks[*t].preds.iter().copied());
+        }
+        if (from.len(), to.len()) == before {
+            break;
+        }
+        if from.len() > 8 {
+            return None;
+        }
+    }
+    if from.iter().any(|f| to.contains(f)) {
+        return None;
+    }
+    for f in &from {
+        let i = last(s, *f)?;
+        s.blocks[*f].effects.remove(i);
+    }
+    let mut kept = false;
+    for t in to {
+        let n = s.node(mark).clone();
+        let at = s.blocks[t].effects.first().map_or(n.at, |e| s.node(*e).at);
+        let new = s.raw(n.kind, n.ins, n.size, s.blocks[t].start, t as u32);
+        s.nodes[new as usize].at = at;
+        s.blocks[t].effects.insert(0, new);
+        kept |= match destroyed(s, t, 1, d.0, d.1, destructors) {
+            Ok(k) => k,
+            Err(_) => {
+                let before = s.clone();
+                let mut left = 24;
+                match unshared(s, t, new, d, destructors, &mut left) {
+                    Some(k) => k,
+                    None => {
+                        *s = before;
+                        sunk(s, t, new, d, destructors, depth - 1)?
+                    }
+                }
+            }
+        };
+    }
+    Some(kept)
 }
 
 fn base(s: &Ssa, place: Place) -> Option<Base> {
@@ -537,7 +806,7 @@ fn destroyed(s: &mut Ssa, b: usize, from: usize, place: Place, by: u32, destruct
     }
     let Some(d) = destructors.get(&by) else { return Err("its destructor is not called and cannot be inlined") };
     let mut f = Found::default();
-    let m = Matcher { d, s, base, first: b };
+    let m = Matcher { d, s, base, first: b, shared: std::cell::RefCell::default() };
     if !m.block(&mut f, 0, b, from) || f.own.is_some() && f.join.is_some_and(|j| !m.only_returns(j)) {
         return Err("its destructor is not where it ends");
     }
@@ -702,6 +971,19 @@ fn after(s: &Ssa, b: usize, into: i32) -> i32 {
 fn mend(s: &mut Ssa, g: &Guard, skip: &BTreeSet<usize>, destructors: &BTreeMap<u32, Ssa>) -> Result<Vec<i32>, usize> {
     'again: for _ in 0..4 * g.states.len() + 8 {
         let into = states(s, g, skip);
+        let part = |s: &Ssa, k: usize| matches!(g.states[k].1, Some(Act::Destroy(place, _)) if part_of_this(s, place).is_some());
+        // One that ends some of its parts is a destructor, which ends them all.
+        let destroys = s.visual
+            && !s.object
+            && into.iter().enumerate().take(s.blocks.len()).any(|(b, start)| {
+                let mut now = *start;
+                s.blocks[b].effects.iter().any(|e| {
+                    let Kind::State(to) = s.node(*e).kind else { return false };
+                    let (from, inner) = (g.known(now, skip), g.known(to, skip));
+                    now = to;
+                    from.iter().any(|k| !inner.contains(k) && part(s, *k))
+                })
+            });
         for b in 0..s.blocks.len() {
             if b > 0 && s.blocks[b].preds.is_empty() {
                 continue;
@@ -727,7 +1009,13 @@ fn mend(s: &mut Ssa, g: &Guard, skip: &BTreeSet<usize>, destructors: &BTreeMap<u
             let Some(k) = left.first().copied() else { continue };
             let lost = match s.blocks[b].end {
                 // A constructor leaves its parts there.
-                End::Return { .. } | End::Tail(_) => !matches!(g.states[k].1, Some(Act::Destroy(place, _)) if part_of_this(s, place).is_some()),
+                End::Return { .. } | End::Tail(_) if part(s, k) => {
+                    if destroys && ending(s, g, k, b, None, &into, skip, destructors) {
+                        continue 'again;
+                    }
+                    false
+                }
+                End::Return { .. } | End::Tail(_) => true,
                 _ => s.blocks[b].succs.iter().any(|t| !g.known(into[*t], skip).contains(&k)),
             };
             if lost {
@@ -769,7 +1057,9 @@ fn ending(s: &mut Ssa, g: &Guard, k: usize, b: usize, before: Option<usize>, int
                 return None;
             }
             let mut f = Found::default();
-            if !(Matcher { d, s, base, first: c }).block(&mut f, 0, c, from) || !f.join.is_none_or(|j| seen.contains(&j) || s.blocks[c].succs.contains(&j)) {
+            if !(Matcher { d, s, base, first: c, shared: std::cell::RefCell::default() }).block(&mut f, 0, c, from)
+                || !f.join.is_none_or(|j| seen.contains(&j) || s.blocks[c].succs.contains(&j))
+            {
                 return None;
             }
             // One that does nothing that can be seen would be anywhere.

@@ -78,6 +78,8 @@ pub enum Kind {
     Mark(usize, bool),
     /// What a call left in a register.
     Gave(Loc),
+    /// Whether something was thrown in the `try` that begins here.
+    Caught,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -471,7 +473,11 @@ const LATER: i32 = i32::MIN;
 fn blocks(p: &Program, f: &Function, code: &[Instruction]) -> Vec<Block> {
     let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.ip32(), k)).collect();
     let targets = |i: &Instruction| -> Vec<u32> {
+        if let Some(c) = f.caught.get(&i.ip32()) {
+            return vec![*c, i.next_ip32()];
+        }
         match i.flow_control() {
+            FlowControl::Return => f.onward.get(&i.ip32()).copied().into_iter().collect(),
             FlowControl::ConditionalBranch => vec![i.near_branch32(), i.next_ip32()],
             FlowControl::UnconditionalBranch => vec![i.near_branch32()],
             FlowControl::IndirectBranch => {
@@ -481,15 +487,16 @@ fn blocks(p: &Program, f: &Function, code: &[Instruction]) -> Vec<Block> {
         }
     };
     let ends = |i: &Instruction| {
-        matches!(
-            i.flow_control(),
-            FlowControl::ConditionalBranch
-                | FlowControl::UnconditionalBranch
-                | FlowControl::IndirectBranch
-                | FlowControl::Return
-                | FlowControl::Interrupt
-                | FlowControl::Exception
-        )
+        f.caught.contains_key(&i.ip32())
+            || matches!(
+                i.flow_control(),
+                FlowControl::ConditionalBranch
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+                    | FlowControl::Return
+                    | FlowControl::Interrupt
+                    | FlowControl::Exception
+            )
     };
     let mut leaders: BTreeSet<u32> = BTreeSet::from([f.entry]);
     for i in code {
@@ -2006,6 +2013,14 @@ impl Build<'_> {
         let range = self.s.blocks[b].code.clone();
         let regs = self.s.regs;
         let hand = crate::asm::stretches(&self.s.code[range.clone()], self.p.object);
+        // What catches starts with none of the registers the function had.
+        let start = self.s.code[range.start].ip32();
+        if self.f.caught.values().any(|c| *c == start) {
+            for r in [regs.eax, regs.ecx, regs.edx, 0x0c, 0x18, 0x1c] {
+                let v = self.put(Kind::Undef, Vec::new(), 4, start);
+                self.keep(Loc::Reg(r), v);
+            }
+        }
         for k in range.clone() {
             let i = self.s.code[k];
             if let Some(h) = hand.iter().find(|h| h.contains(&(k - range.start))) {
@@ -2056,7 +2071,22 @@ impl Build<'_> {
             self.in_room(&i);
         }
         let last = self.s.code[range.end - 1];
+        if self.f.caught.contains_key(&last.ip32()) {
+            let cond = self.put(Kind::Caught, Vec::new(), 1, last.ip32());
+            if let [yes, no] = self.s.blocks[b].succs[..] {
+                self.s.blocks[b].end = End::If { cond, yes, no };
+            }
+            return;
+        }
         match last.flow_control() {
+            FlowControl::Return if self.f.onward.contains_key(&last.ip32()) => {
+                // It gave back where to go on, which is nobody's number.
+                let v = self.put(Kind::Undef, Vec::new(), 4, last.ip32());
+                self.keep(Loc::Reg(regs.eax), v);
+                if let Some(t) = self.s.blocks[b].succs.first() {
+                    self.s.blocks[b].end = End::To(*t);
+                }
+            }
             FlowControl::Return => self.returned(b),
             FlowControl::ConditionalBranch | FlowControl::IndirectBranch => {}
             _ => {

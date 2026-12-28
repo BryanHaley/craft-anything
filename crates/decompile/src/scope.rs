@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Bad = (usize, &'static str);
 
 /// Give every marked object its place in the source; the state of one that has none fails.
-pub fn scopes(s: &mut Source) -> Result<(), Bad> {
+pub fn scopes(s: &mut Source, visual: bool) -> Result<(), Bad> {
     let mut body = std::mem::take(&mut s.body);
     let known: BTreeSet<usize> = s.things.keys().copied().collect();
     each_body_mut(&mut body, &mut |b| b.retain(|x| !matches!(x, Stmt::Mark(k, _) if !known.contains(k) && *k < ROOM)));
@@ -88,6 +88,12 @@ pub fn scopes(s: &mut Source) -> Result<(), Bad> {
             no_result(&mut body);
         }
     }
+    if visual {
+        let locals: BTreeMap<usize, Var> = s.things.iter().filter_map(|(k, t)| if let Where::Local(v) = t.at { Some((*k, v)) } else { None }).collect();
+        each_body_mut(&mut body, &mut |b| sooner(b, &locals));
+        each_body_mut(&mut body, &mut |b| temporaries(b, s));
+        given_back(&mut body, &locals.values().copied().collect());
+    }
     each_body_mut(&mut body, &mut |b| temporaries(b, s));
     if s.object
         && !s.things.is_empty()
@@ -105,6 +111,62 @@ pub fn scopes(s: &mut Source) -> Result<(), Bad> {
     }
     s.body = body;
     Ok(())
+}
+
+/// The compiler reads what's in a new object before it notes that the object is there: it's there
+/// from what makes it on.
+fn sooner(b: &mut Vec<Stmt>, locals: &BTreeMap<usize, Var>) {
+    for i in 1..b.len() {
+        let Stmt::Mark(k, true) = b[i] else { continue };
+        let Some(o) = locals.get(&k) else { continue };
+        let reads = |s: &Stmt| matches!(s, Stmt::Set(..)) && count(std::slice::from_ref(s), |e| matches!(e, Expr::Call(_) | Expr::Made(..))) == 0;
+        let from = b[..i].iter().rposition(|s| !reads(s)).map_or(0, |j| j + 1);
+        // Only what looks into it needs it there.
+        let looks = |s: &Stmt| touches(s, *o) && !hands_on(s, *o);
+        if from > 0 && b[from..i].iter().any(looks) && b[from..i].iter().all(|s| looks(s) || !touches(s, *o)) && touches(&b[from - 1], *o) {
+            let mark = b.remove(i);
+            b.insert(from, mark);
+        }
+    }
+}
+
+/// What a call gives back that makes an object is where the object is.
+fn given_back(body: &mut Vec<Stmt>, locals: &BTreeSet<Var>) {
+    let mut sets: BTreeMap<Var, usize> = BTreeMap::new();
+    let mut found: BTreeMap<Var, Var> = BTreeMap::new();
+    each_body_mut(body, &mut |b| {
+        for (i, s) in b.iter().enumerate() {
+            let Stmt::Set(v, e) = s else { continue };
+            *sets.entry(*v).or_default() += 1;
+            let Expr::Call(c) = e else { continue };
+            let Some(o) = locals.iter().find(|o| makes(c, **o)) else { continue };
+            // Noted as there right after, but for what's only worked out.
+            let noted = b[i + 1..].iter().find(|s| !matches!(s, Stmt::Set(..))).is_some_and(|s| matches!(s, Stmt::Mark(_, true)));
+            if noted && !b[..i].iter().any(|s| touches(s, *o)) {
+                found.insert(*v, *o);
+            }
+        }
+    });
+    found.retain(|v, _| sets.get(v) == Some(&1));
+    if found.is_empty() {
+        return;
+    }
+    each_body_mut(body, &mut |b| {
+        for s in b {
+            if matches!(s, Stmt::Set(v, _) if found.contains_key(v))
+                && let Stmt::Set(_, e) = std::mem::replace(s, Stmt::Break)
+            {
+                *s = Stmt::Do(e);
+            }
+        }
+    });
+    crate::tree::each_expr_mut(body, &mut |e| {
+        if let Expr::Var(v) = e
+            && let Some(o) = found.get(v)
+        {
+            *e = Expr::Local(*o, 0);
+        }
+    });
 }
 
 /// Have the function be a constructor, if it only gives back its object.

@@ -30,6 +30,8 @@ struct Printer<'a> {
     inside: bool,
     /// Writing the constructor of an object in the function: `this` is that object.
     making: bool,
+    /// The objects that are there only inside the constructor being written.
+    within: BTreeSet<Var>,
     /// Which of the objects passed by value each variable was last.
     passing: BTreeMap<Var, usize>,
     /// Writing a destructor's body.
@@ -84,6 +86,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         tables: Vec::new(),
         inside: false,
         making: false,
+        within: BTreeSet::new(),
         passing: BTreeMap::new(),
         ending: false,
         t,
@@ -245,7 +248,9 @@ impl<'a> Printer<'a> {
             for list in lists(source) {
                 each_expr(list, &mut |e| match e {
                     Expr::Call(c) => {
-                        if let Who::Named(n) = c.who {
+                        if let Who::Named(n) = c.who
+                            && n != crate::raise::CAUGHT
+                        {
                             named.insert(n);
                         }
                         calls.push(((**c).clone(), c.args.iter().map(|a| self.arg_type(a)).collect()));
@@ -550,7 +555,7 @@ impl<'a> Printer<'a> {
             self.named.borrow().iter().filter(|n| !top.contains(&format!("struct {n};"))).map(|n| format!("{}struct {n};\n", self.named_apart(n))).collect();
         top.push_str(&more);
         let own = |n: &&String| !self.known_classes().is_some_and(|c| (0..c.list.len()).any(|k| c.name(k) == **n));
-        for n in used.keys().chain(self.members.keys().filter(|n| !used.contains_key(*n))).filter(own) {
+        for n in used.keys().chain(self.members.keys().filter(|n| !used.contains_key(*n))).filter(own).filter(|n| !self.own_class(n)) {
             let _ = writeln!(
                 top,
                 "{}struct {n} {{ {}{}}};",
@@ -864,10 +869,7 @@ impl<'a> Printer<'a> {
                 }
                 let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!(", {t} {n}")).collect();
                 let _ = writeln!(self.out, "    __forceinline {name}({name}_{k} *{}) {{", takes.concat());
-                self.making = true;
-                self.variables(&assigned(make));
-                self.body(make, 2);
-                self.making = false;
+                self.maker(make, false);
                 self.line(1, "}");
             }
             self.out.push_str("};\n");
@@ -882,10 +884,7 @@ impl<'a> Printer<'a> {
         for (k, make) in all {
             let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
             let _ = writeln!(self.out, "struct H{k} {{\n    __forceinline int then({}) {{", takes.join(", "));
-            self.making = true;
-            self.variables(&assigned(make));
-            self.body(make, 2);
-            self.making = false;
+            self.maker(make, false);
             self.out.push_str("        return (int)this;\n    }\n};\n");
         }
     }
@@ -912,6 +911,49 @@ impl<'a> Printer<'a> {
             }
             _ => format!("{name}(0)"),
         }
+    }
+
+    /// The body of a constructor.
+    fn maker(&mut self, make: &[Stmt], idle: bool) {
+        self.making = true;
+        self.within = self.inside_of(make);
+        self.variables(&assigned(make));
+        if idle {
+            self.idle(true);
+        }
+        self.body(make, 2);
+        self.within.clear();
+        self.making = false;
+    }
+
+    /// The objects that are there only inside a constructor.
+    fn inside_of(&self, make: &[Stmt]) -> BTreeSet<Var> {
+        let mut out = BTreeSet::new();
+        each_stmt(make, &mut |x| {
+            if let Stmt::Scope(k, ..) = x
+                && let Some(Where::Local(v)) = self.s.things.get(k).map(|t| t.at)
+            {
+                out.insert(v);
+            }
+        });
+        out
+    }
+
+    /// Constructors that make what's handed back in different ways may take the same: a number
+    /// for one that isn't the first of those.
+    fn told_apart(&self, make: &[Stmt]) -> Option<usize> {
+        let mut all: Vec<Vec<Stmt>> = Vec::new();
+        each_stmt(&self.s.body, &mut |x| {
+            if let Stmt::Give(m) = x
+                && !all.contains(m)
+            {
+                all.push(m.clone());
+            }
+        });
+        let types = |m: &[Stmt]| self.taken(m).into_iter().map(|t| t.0).collect::<Vec<_>>();
+        let k = all.iter().position(|m| m[..] == *make)?;
+        let own = types(make);
+        all[..k].iter().any(|m| types(m) == own).then_some(k)
     }
 
     /// A class for each object with a destructor.
@@ -942,7 +984,8 @@ impl<'a> Printer<'a> {
                 .find(|m| m.1.2 == class && class == format!("C_{:08x}", m.0))
                 .map(|m| self.l.list(m.1.1.get(1..).unwrap_or(&[]), m.1.0.varargs));
             let make = own.map(|o| format!("{class}({o}); ")).unwrap_or_default();
-            let _ = writeln!(self.out, "struct {class} {{\n    int w[{}];\n    {make}int at() {{ return (int)this; }}", self.bytes(t).div_ceil(4).max(1));
+            let more = self.members.get(&class).filter(|_| !make.is_empty()).cloned().unwrap_or_default();
+            let _ = writeln!(self.out, "struct {class} {{\n    int w[{}];\n    {make}{more}int at() {{ return (int)this; }}", self.bytes(t).div_ceil(4).max(1));
             self.destructor(&class, t);
             self.out.push_str("};\n");
         }
@@ -969,13 +1012,7 @@ impl<'a> Printer<'a> {
             if let Some(make) = makes.get(k) {
                 let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
                 let _ = writeln!(self.out, "    __forceinline T{k}({}) {{", takes.join(", "));
-                self.making = true;
-                self.variables(&assigned(make));
-                if matches!(t.at, Where::Placed(_)) {
-                    self.idle(true);
-                }
-                self.body(make, 2);
-                self.making = false;
+                self.maker(make, matches!(t.at, Where::Placed(_)));
                 self.line(1, "}");
             }
             if t.inline {
@@ -1002,6 +1039,17 @@ impl<'a> Printer<'a> {
     /// of it is its destructor, which two could have different ones of.
     fn returned(&self) -> String {
         format!("R_{:08x}", self.s.entry)
+    }
+
+    /// Whether a class is written out for an object that its constructor makes here.
+    fn own_class(&self, class: &str) -> bool {
+        let mut any = false;
+        for l in lists(self.s) {
+            each_expr(l, &mut |e| {
+                any |= matches!(e, Expr::Made(k, c) if *k != RETURNED && self.s.things.contains_key(k) && self.class_of(*k, c) == class);
+            });
+        }
+        any && self.made.iter().any(|m| m.1.2 == class && class == format!("C_{:08x}", m.0))
     }
 
     /// The class of an object a call makes: the constructor's own, or one for each destructor
@@ -1037,13 +1085,13 @@ impl<'a> Printer<'a> {
 
     /// What a constructor needs from the function: a type, a name inside, and what to pass.
     fn taken(&self, make: &[Stmt]) -> Vec<(String, String, String)> {
-        let own = assigned(make);
+        let (own, within) = (assigned(make), self.inside_of(make));
         let (mut vars, mut places, mut outer) = (BTreeSet::new(), BTreeSet::new(), false);
         each_expr(make, &mut |e| match e {
             Expr::Var(v) if !own.contains(v) => {
                 vars.insert(*v);
             }
-            Expr::Local(v, _) => {
+            Expr::Local(v, _) if !within.contains(v) => {
                 places.insert(*v);
             }
             Expr::Outer => outer = true,
@@ -1172,14 +1220,16 @@ impl<'a> Printer<'a> {
                     makes.push(m.clone());
                 }
             });
-            let _ = writeln!(self.out, "\nstruct {0} {{\n    int w[1];\n    ~{0}();", self.returned());
-            for m in &makes {
-                let takes: Vec<String> = self.taken(m).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
+            self.out.push('\n');
+            for n in makes.iter().filter_map(|m| self.told_apart(m)).collect::<BTreeSet<_>>() {
+                let _ = writeln!(self.out, "struct {}_{n};", self.returned());
+            }
+            let _ = writeln!(self.out, "struct {0} {{\n    int w[1];\n    ~{0}();", self.returned());
+            for (_, m) in makes.iter().enumerate().filter(|(k, m)| !makes[..*k].contains(m)) {
+                let tag = self.told_apart(m).map(|n| format!("{}_{n} *", self.returned()));
+                let takes: Vec<String> = tag.into_iter().chain(self.taken(m).iter().map(|(t, n, _)| format!("{t} {n}"))).collect();
                 let _ = writeln!(self.out, "    __forceinline {}({}) {{", self.returned(), takes.join(", "));
-                self.making = true;
-                self.variables(&assigned(m));
-                self.body(m, 2);
-                self.making = false;
+                self.maker(m, false);
                 self.line(1, "}");
             }
             self.out.push_str("};\n");
@@ -1341,6 +1391,11 @@ impl<'a> Printer<'a> {
         let mut used = BTreeSet::new();
         outside(&s.body, &mut used);
         crate::tree::each_stmt(&s.body, &mut |x| {
+            if let Stmt::Give(make) = x {
+                self.inside_of(make).iter().for_each(|v| _ = used.remove(v));
+            }
+        });
+        crate::tree::each_stmt(&s.body, &mut |x| {
             if let Stmt::Here(v) = x {
                 used.remove(v);
             }
@@ -1496,6 +1551,14 @@ impl<'a> Printer<'a> {
                 };
                 self.line(depth, &t);
             }
+            Stmt::If(c, yes, no) if crate::tries::caught(c).is_some() => {
+                let (body, catch) = if crate::tries::caught(c) == Some(true) { (no, yes) } else { (yes, no) };
+                self.line(depth, "try {");
+                self.body(body, depth + 1);
+                self.line(depth, "} catch (...) {");
+                self.body(catch, depth + 1);
+                self.line(depth, "}");
+            }
             Stmt::If(c, yes, no) => {
                 let t = format!("if ({}) {{", self.e(c, 0));
                 self.line(depth, &t);
@@ -1585,8 +1648,9 @@ impl<'a> Printer<'a> {
             }
             Stmt::Then(..) => {}
             Stmt::Give(make) => {
-                let args = self.pass(make);
-                self.line(depth, &format!("return {}({args});", self.returned()));
+                let tag = self.told_apart(make).map(|n| format!("({}_{n} *)0", self.returned()));
+                let args: Vec<String> = tag.into_iter().chain(self.taken(make).into_iter().map(|t| t.2)).collect();
+                self.line(depth, &format!("return {}({});", self.returned(), args.join(", ")));
             }
             Stmt::Scope(k, make, _) if let Some(Where::Placed(v)) = self.s.things.get(k).map(|t| t.at) => {
                 let t = format!("new ((void *){}) T{k}({});", self.var(v), self.pass(make));
@@ -1761,7 +1825,7 @@ impl<'a> Printer<'a> {
             Expr::Outer if self.making => "me".to_string(),
             Expr::Outer => wrap("(int)this".to_string(), 11),
             Expr::Passed(v, n, by) => self.handed(*v, *n, *by),
-            Expr::Local(v, k) if self.making => {
+            Expr::Local(v, k) if self.making && !self.within.contains(v) => {
                 if *k == 0 {
                     format!("p{v}")
                 } else {
