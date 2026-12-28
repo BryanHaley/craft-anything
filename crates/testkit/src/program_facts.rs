@@ -350,6 +350,11 @@ pub fn calling_body(at: usize, callee_offset: usize, value: u32) -> Vec<u8> {
 /// An ELF64 x86-64 program of exactly these functions, each 16-byte aligned, named in `.symtab`
 /// unless its name is empty. `.text` loads at 0x1000; `layout` gives each function's offset.
 pub fn elf_with_functions(funcs: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    elf_with_data(funcs, &[]).0
+}
+
+/// [`elf_with_functions`] with data it only reads, and the address that has.
+pub fn elf_with_data(funcs: &[(&str, Vec<u8>)], data: &[u8]) -> (Vec<u8>, u64) {
     let offsets = layout(funcs.iter().map(|f| f.1.len()));
     let mut text = Vec::new();
     for (i, f) in funcs.iter().enumerate() {
@@ -373,7 +378,12 @@ pub fn elf_with_functions(funcs: &[(&str, Vec<u8>)]) -> Vec<u8> {
         syms.extend_from_slice(&(text_addr + offsets[i] as u64).to_le_bytes());
         syms.extend_from_slice(&(f.1.len() as u64).to_le_bytes());
     }
-    elf_from_sections(&[(".text", 1, 6, text, 0, 0), (".symtab", 2, 0, syms, 3, 24), (".strtab", 3, 0, strs, 0, 0)])
+    let at = (text_addr + text.len() as u64 + 15) & !15;
+    let names = if data.is_empty() { 3 } else { 4 };
+    let mut sections =
+        vec![(".text", 1, 6, text, 0, 0), (".rodata", 1, 2, data.to_vec(), 0, 0), (".symtab", 2, 0, syms, names, 24), (".strtab", 3, 0, strs, 0, 0)];
+    sections.retain(|s| s.0 != ".rodata" || !data.is_empty());
+    (elf_from_sections(&sections), at)
 }
 
 /// The offsets [`elf_with_functions`] gives bodies of these lengths.

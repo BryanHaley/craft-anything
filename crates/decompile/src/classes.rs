@@ -36,6 +36,12 @@ pub struct Class {
     pub size: Option<i32>,
     pub constructors: Vec<u32>,
     pub destructor: Option<u32>,
+    /// Nothing makes one by itself: its constructor doesn't ask for memory, or its destructor
+    /// doesn't give it back, where the compiler has them do it for every other class.
+    pub bare: bool,
+    /// The source has no destructor for it: one the compiler writes itself doesn't give the object
+    /// its table back first.
+    pub unwritten: bool,
 }
 
 /// What a function is to its class.
@@ -65,6 +71,8 @@ pub struct Classes {
     /// By the first class that has the place, and the place.
     pub shapes: BTreeMap<(usize, usize), Shape>,
     /// What an object asks its memory from, and gives it back to.
+    /// How many arguments each constructor takes, once that's known ([`Classes::apply`]).
+    pub takes: BTreeMap<u32, usize>,
     pub allocates: BTreeSet<u32>,
     pub frees: BTreeSet<u32>,
     flow: Flow,
@@ -162,37 +170,101 @@ fn loaded(e: &Expr) -> Option<&Expr> {
     }
 }
 
-/// The object and the place of a call through its table, by what is called.
-fn through_table(at: &Expr, object: &Expr) -> Option<(u32, Entries)> {
-    let of_object = |e: &Expr| loaded(e).is_some_and(|a| bare(a) == bare(object));
+/// What each variable that's set once holds.
+type Once = HashMap<Var, Expr>;
+
+fn set_once(s: &Source) -> Once {
+    let mut out: HashMap<Var, Option<Expr>> = HashMap::new();
+    each_stmt(&s.body, &mut |x| {
+        if let Stmt::Set(v, e) = x {
+            out.entry(*v).and_modify(|o| *o = None).or_insert_with(|| Some(e.clone()));
+        }
+    });
+    let param = |v: &Var| !matches!(s.vars.get(*v).map(|x| &x.role), Some(Role::Local));
+    out.into_iter().filter(|(v, _)| !param(v)).filter_map(|(v, e)| Some((v, e?))).collect()
+}
+
+/// The place of a call through its object's table, by what is called.
+fn through_table(at: &Expr, object: &Expr, once: &Once) -> Option<(u32, Entries)> {
+    // The compiler keeps the table, or what it read there, where it's read more than once.
+    fn held<'e>(e: &'e Expr, once: &'e Once) -> &'e Expr {
+        match bare(e) {
+            Expr::Var(v) => once.get(v).map_or(bare(e), bare),
+            e => e,
+        }
+    }
+    let of_object = |e: &Expr| {
+        loaded(held(e, once)).is_some_and(|a| bare(a) == bare(object) || held(a, once) == held(object, once) && matches!(held(a, once), Expr::Var(_)))
+    };
     let place = |e: &Expr| {
-        let (table, k) = apart(loaded(e)?);
+        let (table, k) = apart(loaded(held(e, once))?);
         (of_object(table) && k >= 0 && k % 4 == 0).then_some(k as u32)
     };
     if let Some(k) = place(at) {
         return Some((k, Entries::Whole));
     }
-    let Expr::Bin(Bin::Add, a, b) = bare(at) else { return None };
+    let Expr::Bin(Bin::Add, a, b) = held(at, once) else { return None };
     let one = |x: &Expr, y: &Expr| place(x).filter(|_| of_object(y));
     one(a, b).or_else(|| one(b, a)).map(|k| (k, Entries::FromStart))
 }
 
-/// Write each call through its first argument's table as one.
-fn virtual_calls(sources: &mut [Source]) -> Entries {
-    let mut from_start = 0i32;
+/// How the program's own tables say where a method is. Where some calls add the table's address, those
+/// that don't go through tables something else made, as a system's interfaces in C are.
+fn entries_of(sources: &[Source]) -> Entries {
+    let mut from_start = false;
     for s in sources {
+        let once = set_once(s);
+        each_expr(&s.body, &mut |e| {
+            if let Expr::Call(c) = e
+                && let (Who::Pointer { at, .. }, Some(object)) = (&c.who, c.args.first())
+            {
+                from_start |= matches!(through_table(at, object, &once), Some((_, Entries::FromStart)));
+            }
+        });
+    }
+    if from_start { Entries::FromStart } else { Entries::Whole }
+}
+
+/// Write each call through its first argument's table as one.
+fn virtual_calls(sources: &mut [Source], entries: Entries) {
+    for s in sources {
+        let once = set_once(s);
+        let mut some = false;
         each_expr_mut(&mut s.body, &mut |e| {
             if let Expr::Call(c) = e
                 && let Who::Pointer { at, .. } = &c.who
                 && let Some(object) = c.args.first()
-                && let Some((k, how)) = through_table(at, object)
+                && let Some((k, how)) = through_table(at, object, &once)
+                && how == entries
             {
-                from_start += if how == Entries::FromStart { 1 } else { -1 };
                 c.who = Who::Virtual(k);
+                some = true;
             }
         });
+        // What only the call's place was worked out with is no longer needed.
+        while some {
+            let mut used: BTreeSet<Var> = BTreeSet::new();
+            each_expr(&s.body, &mut |e| {
+                if let Expr::Var(v) | Expr::Local(v, _) | Expr::Stepped(v, _) = e {
+                    used.insert(*v);
+                }
+            });
+            some = false;
+            crate::tree::each_body_mut(&mut s.body, &mut |b| {
+                b.retain(|x| {
+                    let gone = matches!(x, Stmt::Set(v, e) if once.contains_key(v) && !used.contains(v) && no_calls(e));
+                    some |= gone;
+                    !gone
+                });
+            });
+        }
     }
-    if from_start > 0 { Entries::FromStart } else { Entries::Whole }
+}
+
+fn no_calls(e: &Expr) -> bool {
+    let mut ok = true;
+    e.each(&mut |x| ok &= !matches!(x, Expr::Call(_) | Expr::Made(..) | Expr::Assign(..) | Expr::Step(..) | Expr::Stepped(..)));
+    ok
 }
 
 /// A constructor that's given no memory asks for it: the statements after that, how many bytes it
@@ -204,11 +276,26 @@ fn asks_for_memory(body: &[Stmt], this: Var) -> Option<(usize, i32, u32)> {
     }
     let [Stmt::Set(v, e), rest @ ..] = &yes[..] else { return None };
     let Expr::Call(call) = bare(e) else { return None };
-    let (Who::At { at, .. }, [size]) = (&call.who, &call.args[..]) else { return None };
+    // What gives memory may be outside, where nothing says it takes only the size.
+    let (Who::At { at, .. }, [size, ..]) = (&call.who, &call.args[..]) else { return None };
     let Expr::Num(size, _) = bare(size) else { return None };
     // Nothing there: nothing is made.
-    let nothing = matches!(rest, [Stmt::If(c, gone, none)] if none.is_empty() && tested(c) == Some((this, true)) && matches!(gone.last(), Some(Stmt::Return(_))));
+    let nothing =
+        matches!(rest, [Stmt::If(c, gone, none)] if none.is_empty() && tested(c) == Some((this, true)) && matches!(gone.last(), Some(Stmt::Return(_))));
     (*v == this && nothing && (1..0x100_0000).contains(size)).then_some((1, *size as i32, *at))
+}
+
+fn uses(body: &[Stmt], v: Var) -> bool {
+    let mut found = sets(body, v);
+    each_expr(body, &mut |e| found |= matches!(e, Expr::Var(w) if *w == v));
+    found
+}
+
+/// Whether a function never says what it gives: the object, left where it came in, if anything.
+fn says_nothing(body: &[Stmt], this: Var) -> bool {
+    let mut ok = !sets(body, this);
+    each_stmt(body, &mut |s| ok &= !matches!(s, Stmt::Return(Some(_))));
+    ok
 }
 
 /// Whether all it gives back is the object, and it isn't put somewhere else on the way.
@@ -314,9 +401,42 @@ struct Finder<'a> {
     /// What's outside the program, by name.
     outside: &'a BTreeMap<u32, String>,
     entries: Entries,
+    /// What stands in tables for methods that are left to others, where it has no name.
+    pure: BTreeSet<u32>,
 }
 
+/// Places in tables that one outside function has from which it's what stands for no method.
+const PURE: usize = 3;
+
 impl Finder<'_> {
+    fn entry(&self, table: u32, k: u32) -> Option<u32> {
+        let w = self.p.image.u32(table.wrapping_add(4 * k))?;
+        Some(if self.entries == Entries::FromStart { table.wrapping_add(w) } else { w })
+    }
+
+    fn is_own(&self, a: u32) -> bool {
+        self.p.functions.contains_key(&a) || self.p.open.contains(&a)
+    }
+
+    /// One function nobody wrote that's in several places of the tables is there for no method.
+    fn find_pure(&mut self, starts: &BTreeSet<u32>) {
+        let mut places: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for t in starts {
+            for k in 0..SLOTS {
+                if k > 0 && starts.contains(&t.wrapping_add(4 * k)) {
+                    break;
+                }
+                match self.entry(*t, k) {
+                    Some(a) if self.is_own(a) => {}
+                    // The first is a destructor or a method, or this is no table.
+                    Some(a) if k > 0 && self.p.image.is_code(a & !1) => _ = places.entry(a).or_default().insert(k),
+                    _ => break,
+                }
+            }
+        }
+        self.pure = places.into_iter().filter(|p| p.1.len() >= PURE).map(|p| p.0).collect();
+    }
+
     /// A table's methods, up to where another starts.
     fn table(&self, at: u32, starts: &BTreeSet<u32>) -> Vec<Option<u32>> {
         let pure = |a: u32| {
@@ -329,12 +449,11 @@ impl Finder<'_> {
             if k > 0 && starts.contains(&place) {
                 break;
             }
-            let Some(w) = self.p.image.u32(place) else { break };
-            let to = if self.entries == Entries::FromStart { at.wrapping_add(w) } else { w };
-            if self.p.functions.contains_key(&to) || self.p.open.contains(&to) {
-                out.push(Some(to));
-            } else if pure(to) {
+            let Some(to) = self.entry(at, k) else { break };
+            if self.pure.contains(&to) || pure(to) {
                 out.push(None);
+            } else if self.is_own(to) {
+                out.push(Some(to));
             } else {
                 break;
             }
@@ -346,7 +465,8 @@ impl Finder<'_> {
 /// The classes of a program, by the first draft of every function; none when nothing says it has any.
 /// Calls through tables are written as such in the sources.
 pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]) -> Option<Classes> {
-    let entries = virtual_calls(sources);
+    let entries = entries_of(sources);
+    virtual_calls(sources, entries);
     let this = |s: &Source| if s.member || s.object { None } else { s.params.first().and_then(|q| q.1) };
     // What's put at an object's start and looks like a table is one.
     let mut starts: BTreeSet<u32> = BTreeSet::new();
@@ -360,11 +480,13 @@ pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]
             }
         });
     }
-    let finder = Finder { p, outside, entries };
+    let mut finder = Finder { p, outside, entries, pure: BTreeSet::new() };
+    finder.find_pure(&starts);
     let tables: BTreeMap<u32, Vec<Option<u32>>> = starts.iter().map(|t| (*t, finder.table(*t, &starts))).filter(|t| !t.1.is_empty()).collect();
     if tables.is_empty() {
         return None;
     }
+    let in_tables: BTreeSet<u32> = tables.values().flatten().flatten().copied().collect();
     let mut out = Classes { entries, ..Classes::default() };
     let mut by_table: BTreeMap<u32, usize> = BTreeMap::new();
     for (t, slots) in tables {
@@ -379,7 +501,9 @@ pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]
         let asked = asks_for_memory(&s.body, v);
         let body = &s.body[asked.map_or(0, |a| a.0)..];
         let table = body.iter().enumerate().filter_map(|(k, x)| Some((k, *by_table.get(&gives_table(x, v)?)?))).next_back();
-        if gives_object(body, v) && (asked.is_some() || table.is_some()) {
+        // One nothing makes by itself is only called by those built on it, which know their object.
+        let quiet = table.is_some() && !in_tables.contains(&s.entry) && says_nothing(body, v);
+        if (gives_object(body, v) || quiet) && (asked.is_some() || table.is_some()) {
             let class = table.map_or_else(
                 || {
                     out.list.push(Class { at: s.entry, ..Class::default() });
@@ -391,6 +515,8 @@ pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]
                 out.list[class].size = Some(size);
                 out.allocates.insert(from);
             }
+            // One constructor that asks is enough to say an object of its own can be made.
+            out.list[class].bare = asked.is_none() && (out.list[class].constructors.is_empty() || out.list[class].bare);
             out.list[class].constructors.push(s.entry);
             out.of.insert(s.entry, (class, Is::Constructor));
             let before = &body[..table.map_or(body.len(), |t| t.0)];
@@ -420,6 +546,34 @@ pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]
             out.of.insert(*entry, (*class, Is::Destructor));
         }
     }
+    // A destructor is where other classes have theirs: one that has little to do says less.
+    let places: BTreeSet<usize> = out.list.iter().filter_map(|c| c.slots.iter().position(|f| f.is_some() && *f == c.destructor)).collect();
+    {
+        for s in sources.iter().filter(|s| s.params.len() <= 2) {
+            let Some(v) = this(s) else { continue };
+            let class = out.list.iter().position(|c| c.destructor.is_none() && places.iter().any(|k| c.slots.get(*k) == Some(&Some(s.entry))));
+            let (Some(class), false, false) = (class, out.of.contains_key(&s.entry), sets(&s.body, v)) else { continue };
+            let e = ending(&s.body, v, s.params.get(1).and_then(|q| q.1));
+            let own = s.body.iter().find(|x| !matches!(x, Stmt::Set(..))).and_then(|x| gives_table(x, v)).is_some_and(|t| Some(t) == out.list[class].table);
+            // What it seems to give is what the last call left.
+            let flagged = s.params.get(1).and_then(|q| q.1).is_some_and(|f| uses(&s.body, f));
+            if e.is_some() || own && !flagged {
+                out.list[class].destructor = Some(s.entry);
+                out.of.insert(s.entry, (class, Is::Destructor));
+                destroys.push((s.entry, class, e.unwrap_or(Ending { from: s.body.len(), base: None, frees: None })));
+            }
+        }
+    }
+    for (entry, class, e) in &destroys {
+        let stores = sources.iter().find(|s| s.entry == *entry).and_then(|s| Some((s, this(s)?))).is_none_or(|(s, v)| {
+            let mut found = false;
+            each_stmt(&s.body, &mut |x| found |= gives_table(x, v).is_some());
+            found
+        });
+        // One made by none of its constructors says so here too: it never gives memory back.
+        out.list[*class].bare |= e.frees.is_none() && out.list[*class].constructors.is_empty();
+        out.list[*class].unwritten = !stores && e.base.is_some() && e.from == 0;
+    }
     for (entry, class, e) in &destroys {
         if let (Some(b), Some((_, Is::Destructor))) = (e.base, out.of.get(entry)) {
             bases.push((*class, b));
@@ -434,15 +588,47 @@ pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]
             out.list[class].parent = Some(parent);
         }
     }
+    // One that calls another on its object that isn't known for a destructor would lose that call.
+    loop {
+        let lost: Vec<(u32, usize)> = destroys
+            .iter()
+            .filter(|(f, _, e)| out.of.contains_key(f) && e.base.is_some_and(|b| !matches!(out.of.get(&b), Some((_, Is::Destructor)))))
+            .map(|(f, c, _)| (*f, *c))
+            .collect();
+        if lost.is_empty() {
+            break;
+        }
+        for (f, c) in lost {
+            out.of.remove(&f);
+            out.list[c].destructor = None;
+            out.list[c].unwritten = false;
+        }
+    }
+    // A compiler that has the caller ask says nothing by it.
+    if out.allocates.is_empty() {
+        out.list.iter_mut().for_each(|c| c.bare = false);
+    }
     out.listed();
     out.follow(sources);
     out.methods(sources);
-    out.sizes();
+    out.sizes(sources);
+    // With those known, a member of a parent is told from one of its own.
+    out.follow(sources);
     out.shape(sources);
     Some(out)
 }
 
 impl Classes {
+    /// Whether this can only be C++. A program in C may give a structure a table of functions too, and
+    /// call through it; its compiler adds nothing of its own.
+    pub fn certain(&self, outside: &BTreeMap<u32, String>) -> bool {
+        const NAMES: &[&str] = &["__nw__", "__dl__", "__pvfn", "_Znw", "_Znaj", "_ZdlPv", "__cxa_pure_virtual", "__pure_virtual", "__builtin_new"];
+        let made = self.list.iter().any(|c| c.table.is_some() && !c.constructors.is_empty());
+        let named = || outside.values().any(|n| NAMES.iter().any(|m| n.trim_start_matches('_').starts_with(m.trim_start_matches('_'))));
+        let ends = || self.list.iter().any(|c| c.parent.is_some() && c.destructor.is_some());
+        made && (self.entries == Entries::FromStart || !self.allocates.is_empty() || ends() || named())
+    }
+
     pub fn name(&self, class: usize) -> String {
         format!("Class_{:08x}", self.list[class].at)
     }
@@ -512,8 +698,7 @@ impl Classes {
     /// Which class each place that holds an address has one of.
     fn follow(&mut self, sources: &[Source]) {
         let mut flow = Flow::default();
-        let vars: HashMap<u32, Vec<Option<Var>>> =
-            sources.iter().filter(|s| !s.member).map(|s| (s.entry, s.params.iter().map(|q| q.1).collect())).collect();
+        let vars: HashMap<u32, Vec<Option<Var>>> = sources.iter().filter(|s| !s.member).map(|s| (s.entry, s.params.iter().map(|q| q.1).collect())).collect();
         for (f, (c, _)) in &self.of {
             if let Some(Some(v)) = vars.get(f).and_then(|v| v.first()) {
                 flow.add(Place::Var(*f, *v), &[(*c, 0)].into());
@@ -603,8 +788,12 @@ impl Classes {
         // Those that can't be written as methods are the plain functions they also are.
         let fits: BTreeSet<u32> = sources
             .iter()
-            .filter(|s| !s.member && !s.object && !s.chosen && !s.gathered && s.params.first().is_some_and(|q| q.0.size() == 4 && !q.0.is_float()))
-            .filter(|s| match (self.of.get(&s.entry), s.params[0].1) {
+            .filter(|s| !s.member && !s.object && !s.chosen && !s.gathered)
+            .filter(|s| match s.params.first() {
+                Some(q) => q.0.size() == 4 && !q.0.is_float(),
+                None => matches!(self.of.get(&s.entry), Some((_, Is::Virtual(_)))),
+            })
+            .filter(|s| match (self.of.get(&s.entry), s.params.first().and_then(|q| q.1)) {
                 (Some((_, Is::Virtual(_))), Some(v)) => !sets(&s.body, v),
                 _ => true,
             })
@@ -616,20 +805,35 @@ impl Classes {
         }
     }
 
-    /// A class nothing makes by itself is as big as what's in it, and no bigger than one built on it.
-    fn sizes(&mut self) {
+    /// A class nothing makes by itself is as big as what its own methods use of it, and no bigger
+    /// than one built on it.
+    fn sizes(&mut self, sources: &[Source]) {
         let mut most: BTreeMap<usize, i32> = BTreeMap::new();
-        for p in self.flow.held.keys() {
-            if let Place::Field(c, at) = p {
-                let m = most.entry(*c).or_default();
-                *m = (*m).max(at + 4);
-            }
+        for s in sources {
+            let mut note = |t: Ty, a: &Expr| {
+                if let (Expr::Var(v), k) = apart(a)
+                    && let Some(c) = self.of_var(s.entry, *v)
+                {
+                    let m = most.entry(c).or_default();
+                    *m = (*m).max(k + t.size() as i32);
+                }
+            };
+            each_expr(&s.body, &mut |e| {
+                if let Expr::At(t, a) = e {
+                    note(*t, a);
+                }
+            });
+            each_stmt(&s.body, &mut |x| {
+                if let Stmt::Store(t, a, ..) = x {
+                    note(*t, a);
+                }
+            });
         }
         for c in 0..self.list.len() {
             if self.list[c].size.is_none() {
                 let below = (0..self.list.len()).filter(|d| *d != c && self.is_a(*d, c)).filter_map(|d| self.list[d].size).min();
                 let has = most.get(&c).copied().unwrap_or(0).max(if self.list[c].table.is_some() { 4 } else { 0 });
-                self.list[c].size = below.map(|b| b.min(has)).filter(|s| *s > 0);
+                self.list[c].size = Some((has + 3) / 4 * 4).map(|h| below.map_or(h, |b| b.min(h))).filter(|s| *s > 0);
             }
         }
         // None is smaller than what it's built on.
@@ -741,14 +945,25 @@ impl Classes {
         c.destructor.filter(|_| ended)
     }
 
-    /// [`Classes::apply`] for a source whose calls through tables aren't written as such yet.
-    pub fn prepare(&self, s: &mut Source) {
-        virtual_calls(std::slice::from_mut(s));
-        self.apply(s);
+    /// Write every function as the method it is, and its calls as calls of methods. Where a
+    /// constructor's first store may be its own or that of a class put inline in it, one way, or
+    /// the `other`.
+    pub fn apply(&mut self, all: &mut [&mut Source], other: bool) {
+        for s in all.iter_mut() {
+            self.own(s);
+        }
+        // Calls are written by what each constructor turned out to take.
+        self.takes = all.iter().filter(|s| matches!(s.whole, Whole::Constructor(_))).map(|s| (s.entry, s.params.len())).collect();
+        for s in all.iter_mut() {
+            self.calls(s);
+            if other && s.table.is_some() {
+                s.inherited = usize::from(s.inherited == 0 && s.body.len() > 1);
+            }
+        }
     }
 
-    /// Write a function as the method it is, and its calls as calls of methods.
-    pub fn apply(&self, s: &mut Source) {
+    fn own(&self, s: &mut Source) {
+        virtual_calls(std::slice::from_mut(s), self.entries);
         let own = self.of.get(&s.entry).copied();
         if let Some((class, is)) = own
             && let Some(Some(v)) = s.params.first().map(|q| q.1).or(Some(None))
@@ -756,10 +971,13 @@ impl Classes {
             self.as_method(s, v, class, is);
         } else if let Some((_, Is::Virtual(_) | Is::Method)) = own {
             // It doesn't look at the object.
-            s.params.remove(0);
+            s.params.drain(..s.params.len().min(1));
             s.member = true;
             shift(s);
         }
+    }
+
+    fn calls(&self, s: &mut Source) {
         self.guarded_deletes(&mut s.body);
         each_expr_mut(&mut s.body, &mut |e| {
             let Expr::Call(c) = e else { return };
@@ -772,6 +990,7 @@ impl Classes {
                 Is::Constructor if matches!(bare(&c.args[0]), Expr::Num(0, _)) => {
                     if let (Some(size), Some(from)) = (self.list[class].size, self.allocates.first()) {
                         c.args.remove(0);
+                        c.args.truncate(self.takes.get(&at).copied().unwrap_or(usize::MAX));
                         c.who = Who::New { at, size: size as u32, from: *from };
                     }
                 }
@@ -797,7 +1016,10 @@ impl Classes {
                 let at = s.body.iter().rposition(|x| gives_table(x, v).is_some() && gives_table(x, v) == table);
                 let before = at.unwrap_or(0);
                 let base = s.body[..at.unwrap_or(s.body.len())].iter().position(|x| {
-                    calls_on(x, v).and_then(at_of).and_then(|b| self.of.get(&b)).is_some_and(|(c, i)| *i == Is::Constructor && self.list[class].parent == Some(*c))
+                    calls_on(x, v)
+                        .and_then(at_of)
+                        .and_then(|b| self.of.get(&b))
+                        .is_some_and(|(c, i)| *i == Is::Constructor && self.list[class].parent == Some(*c))
                 });
                 // What's done before the base is made is worked out for its arguments.
                 if let Some(at) = at {
@@ -811,14 +1033,24 @@ impl Classes {
                     s.base = Some(call);
                 }
                 s.inherited = before.saturating_sub(usize::from(base.is_some()));
+                // The compiler puts a store of what came in a register in front of others by itself.
+                if s.body[..s.inherited].iter().all(|x| matches!(x, Stmt::Store(_, _, e, _) if matches!(bare(e), Expr::Var(_)))) {
+                    s.inherited = 0;
+                }
+                // What was only handed on when asking for memory isn't an argument.
+                while let Some((_, last)) = s.params.last()
+                    && s.params.len() > 1
+                    && last.is_none_or(|w| !uses(&s.body, w) && !s.base.as_ref().is_some_and(|b| uses(&[Stmt::Do(Expr::Call(Box::new(b.clone())))], w)))
+                {
+                    s.params.pop();
+                }
                 s.whole = Whole::Constructor(Vec::new());
                 s.gives = None;
                 without_result(&mut s.body);
             }
             Is::Destructor => {
                 let flag = s.params.get(1).and_then(|q| q.1);
-                let Some(e) = ending(&s.body, v, flag) else { return };
-                s.body.truncate(e.from);
+                s.body.truncate(ending(&s.body, v, flag).map_or(s.body.len(), |e| e.from));
                 if let Some(k) = s.body.iter().position(|x| gives_table(x, v).is_some()) {
                     s.body.remove(k);
                     s.table = table;
@@ -844,34 +1076,77 @@ impl Classes {
             }
         }
         shift(s);
+        same_object(s);
     }
 
-    /// `if (x) delete x;` is what `delete x` comes to.
+    /// `delete x` looks whether there is an `x` first: the look is its own, unless more is done where
+    /// there is one, and then the compiler knows.
     fn guarded_deletes(&self, body: &mut Vec<Stmt>) {
         crate::tree::each_body_mut(body, &mut |b| {
             for s in b {
-                let Stmt::If(c, yes, no) = s else { continue };
-                let only = match (&c, &yes[..]) {
-                    (Expr::Bin(Bin::Ne, x, z), [Stmt::Do(Expr::Call(call))]) if no.is_empty() && matches!(bare(z), Expr::Num(0, _)) => {
-                        self.deletes(call).filter(|o| bare(o) == bare(x)).is_some()
-                    }
-                    _ => false,
-                };
-                if only && let Some(d) = yes.pop() {
+                let Stmt::If(Expr::Bin(Bin::Ne, x, z), yes, no) = s else { continue };
+                if !matches!(bare(z), Expr::Num(0, _)) {
+                    continue;
+                }
+                let Some(Stmt::Do(Expr::Call(call))) = yes.first_mut() else { continue };
+                if self.could_delete(call).is_none_or(|o| bare(o) != bare(x)) {
+                    continue;
+                }
+                if let Some(Expr::Num(_, t)) = call.args.last_mut() {
+                    *t = DELETED;
+                }
+                if yes.len() == 1
+                    && no.is_empty()
+                    && let Some(d) = yes.pop()
+                {
                     *s = d;
                 }
             }
         });
     }
 
-    /// The object a call through its table destroys and frees.
-    pub fn deletes<'c>(&self, c: &'c Call) -> Option<&'c Expr> {
+    /// The object a call through its table may destroy and free: where some class has its destructor.
+    fn could_delete<'c>(&self, c: &'c Call) -> Option<&'c Expr> {
         let (Who::Virtual(k), [object, one]) = (&c.who, &c.args[..]) else { return None };
-        let slot = *k as usize / 4;
-        let is = |c: &Class| c.slots.get(slot).copied().flatten().is_some_and(|f| matches!(self.of.get(&f), Some((_, Is::Destructor))));
-        // Every class with a destructor in a table has it in the same place.
+        let is = |c: &Class| c.slots.get(*k as usize / 4).copied().flatten().is_some_and(|f| matches!(self.of.get(&f), Some((_, Is::Destructor))));
         (matches!(bare(one), Expr::Num(1, _)) && self.list.iter().any(is)).then_some(object)
     }
+}
+
+/// How the flag of a call that's a `delete` is told from a number that's handed on.
+const DELETED: Ty = Ty::Bool;
+
+/// The object a `delete` is of, and where its class has its destructor.
+pub fn deleted(c: &Call) -> Option<(&Expr, usize)> {
+    match (&c.who, &c.args[..]) {
+        (Who::Virtual(k), [object, Expr::Num(1, t)]) if *t == DELETED => Some((object, *k as usize / 4)),
+        _ => None,
+    }
+}
+
+/// A variable that only ever holds the object is the object.
+fn same_object(s: &mut Source) {
+    let copies: BTreeSet<Var> = set_once(s).into_iter().filter(|(_, e)| matches!(bare(e), Expr::This)).map(|c| c.0).collect();
+    let mut looked_into = false;
+    each_expr(&s.body, &mut |e| {
+        looked_into |= matches!(e, Expr::Local(v, _) | Expr::Stepped(v, _) if copies.contains(v));
+        // The compiler makes a copy for a call through the table, and one that isn't written as such
+        // needs it said.
+        if let Expr::Call(c) = e
+            && let Who::Pointer { at, .. } = &c.who
+        {
+            at.each(&mut |x| looked_into |= matches!(x, Expr::Var(v) if copies.contains(v)));
+        }
+    });
+    if copies.is_empty() || looked_into {
+        return;
+    }
+    each_expr_mut(&mut s.body, &mut |e| {
+        if matches!(e, Expr::Var(v) if copies.contains(v)) {
+            *e = Expr::This;
+        }
+    });
+    crate::tree::each_body_mut(&mut s.body, &mut |b| b.retain(|x| !matches!(x, Stmt::Set(v, Expr::This | Expr::Cast(..)) if copies.contains(v))));
 }
 
 /// Arguments counted without the object.
@@ -885,10 +1160,16 @@ fn shift(s: &mut Source) {
 
 fn without_result(body: &mut Vec<Stmt>) {
     crate::tree::each_body_mut(body, &mut |b| {
-        for s in b {
-            if matches!(s, Stmt::Return(Some(_))) {
-                *s = Stmt::Return(None);
+        let mut k = 0;
+        while k < b.len() {
+            if let Stmt::Return(e @ Some(_)) = &mut b[k]
+                && let Some(e) = e.take()
+                && !no_calls(&e)
+            {
+                b.insert(k, Stmt::Do(e));
+                k += 1;
             }
+            k += 1;
         }
     });
     if matches!(body.last(), Some(Stmt::Return(None))) {
@@ -1024,4 +1305,160 @@ pub fn uses_of(c: &Classes, sources: &[Source]) -> BTreeMap<usize, BTreeMap<(i32
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::{Image, Section};
+    use crate::program::Function;
+    use crate::tree::{INT, Slot};
+
+    const PARENT: u32 = 0x2000;
+    const CHILD: u32 = 0x2100;
+    const PURE: u32 = 0x9000;
+
+    /// Tables of a parent (destructor, a method it leaves to others, one of its own) and of a child
+    /// that has the first two.
+    fn program(entries: Entries) -> (Program, BTreeMap<u32, String>) {
+        let mut data = vec![0u8; 0x200];
+        let mut put = |table: u32, k: u32, to: u32| {
+            let at = (table - PARENT + 4 * k) as usize;
+            let w = if entries == Entries::FromStart { to.wrapping_sub(table) } else { to };
+            data[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        for (k, f) in [0x1100, PURE, 0x1200].into_iter().enumerate() {
+            put(PARENT, k as u32, f);
+        }
+        for (k, f) in [0x1300, 0x1400, 0x1200].into_iter().enumerate() {
+            put(CHILD, k as u32, f);
+        }
+        let section = Section { name: "data".into(), va: PARENT, size: 0x200, offset: 0, raw: 0x200, code: false, writable: false };
+        let functions = [0x1000, 0x1100, 0x1200, 0x1300, 0x1400, 0x1500, 0x1600].map(|e| (e, Function { entry: e, end: e + 0x10, ..Function::default() }));
+        let image = Image { data, sections: vec![section], ..Image::default() };
+        (Program { image, functions: functions.into(), ..Program::default() }, [(PURE, "__pvfn".to_string())].into())
+    }
+
+    fn call(at: u32, args: Vec<Expr>) -> Expr {
+        let who = Who::At { at, member: false, fast: false, stdcall: false };
+        Expr::Call(Box::new(Call { who, args, gives: INT, varargs: false, returns: true, addr: 0 }))
+    }
+
+    fn field(object: Expr, at: i64) -> Expr {
+        Expr::bin(Bin::Add, object, Expr::num(at))
+    }
+
+    /// A function with `params` arguments, which are its first variables.
+    fn source(entry: u32, params: usize, locals: usize, body: Vec<Stmt>) -> Source {
+        let role = |k: usize| if k < params { Role::Param(k as u32) } else { Role::Local };
+        let vars = (0..params + locals).map(|k| Slot { role: role(k), ty: INT }).collect();
+        Source { entry, vars, params: (0..params).map(|k| (INT, Some(k))).collect(), gives: Some(INT), body, ..Source::default() }
+    }
+
+    fn through(entries: Entries, object: Expr, k: i64, args: Vec<Expr>) -> Expr {
+        let table = || Expr::At(INT, Box::new(object.clone()));
+        let place = Expr::At(INT, Box::new(field(table(), k)));
+        let at = if entries == Entries::FromStart { Expr::bin(Bin::Add, place, table()) } else { place };
+        let mut c = call(0, std::iter::once(object.clone()).chain(args).collect());
+        if let Expr::Call(c) = &mut c {
+            c.who = Who::Pointer { at: Box::new(at), stdcall: false };
+        }
+        c
+    }
+
+    fn sources(entries: Entries) -> Vec<Source> {
+        let this = || Expr::Var(0);
+        let table = |t| Stmt::Store(INT, this(), Expr::Global(t), 0);
+        let none = |v| Expr::bin(Bin::Eq, Expr::Var(v), Expr::num(0));
+        let leave = || Stmt::Return(Some(Expr::Var(0)));
+        let freed = || Stmt::If(Expr::bin(Bin::Ne, Expr::Var(1), Expr::num(0)), vec![Stmt::Return(Some(call(0x1700, vec![Expr::Var(0)])))], vec![]);
+        vec![
+            source(0x1000, 1, 0, vec![table(PARENT), Stmt::Store(INT, field(this(), 4), Expr::num(7), 0), leave()]),
+            source(0x1100, 2, 0, vec![table(PARENT), freed(), leave()]),
+            source(0x1200, 1, 0, vec![Stmt::Return(Some(Expr::At(INT, Box::new(field(this(), 4)))))]),
+            source(0x1300, 2, 1, vec![table(CHILD), Stmt::Set(2, call(0x1100, vec![this(), Expr::num(0)])), freed(), Stmt::Return(Some(Expr::Var(2)))]),
+            source(0x1400, 2, 0, vec![Stmt::Return(Some(Expr::Var(1)))]),
+            // The child's constructor, which asks for its own memory.
+            source(
+                0x1500,
+                1,
+                0,
+                vec![
+                    Stmt::If(none(0), vec![Stmt::Set(0, call(0x1800, vec![Expr::num(12)])), Stmt::If(none(0), vec![leave()], vec![])], vec![]),
+                    Stmt::Do(call(0x1000, vec![this()])),
+                    table(CHILD),
+                    Stmt::Store(INT, field(this(), 8), Expr::num(1), 0),
+                    leave(),
+                ],
+            ),
+            // Someone who makes one, asks it something and ends it.
+            source(
+                0x1600,
+                0,
+                1,
+                vec![
+                    Stmt::Set(0, call(0x1500, vec![Expr::num(0)])),
+                    Stmt::Do(through(entries, Expr::Var(0), 4, vec![Expr::num(3)])),
+                    Stmt::If(Expr::bin(Bin::Ne, Expr::Var(0), Expr::num(0)), vec![Stmt::Do(through(entries, Expr::Var(0), 0, vec![Expr::num(1)]))], vec![]),
+                    Stmt::Return(None),
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_programs_classes_are_read_from_its_tables_and_constructors() {
+        for entries in [Entries::FromStart, Entries::Whole] {
+            let (p, outside) = program(entries);
+            let mut all = sources(entries);
+            let mut c = find(&p, &outside, &mut all).expect("it has classes");
+            let class = |t| c.list.iter().position(|x| x.table == Some(t)).unwrap();
+            let (parent, child) = (class(PARENT), class(CHILD));
+            assert_eq!(c.list[child].parent, Some(parent), "its constructor makes the parent first");
+            assert_eq!(c.list[parent].slots, [Some(0x1100), None, Some(0x1200)], "one is left to those built on it");
+            assert_eq!(c.list[child].size, Some(12));
+            let is = |f| c.of.get(&f).copied();
+            assert_eq!([is(0x1000), is(0x1500)], [Some((parent, Is::Constructor)), Some((child, Is::Constructor))]);
+            assert_eq!([is(0x1100), is(0x1300)], [Some((parent, Is::Destructor)), Some((child, Is::Destructor))]);
+            assert_eq!([is(0x1200), is(0x1400)], [Some((parent, Is::Virtual(2))), Some((child, Is::Virtual(1)))], "one both have is the parent's");
+            assert_eq!(c.of_var(0x1600, 0), Some(child));
+            assert!(c.certain(&BTreeMap::new()));
+
+            c.apply(&mut all.iter_mut().collect::<Vec<_>>(), false);
+            let made = all.iter().find(|s| s.entry == 0x1500).unwrap();
+            assert!(made.base.is_some() && made.table == Some(CHILD) && made.body.len() == 1, "{made:?}");
+            let ended = all.iter().find(|s| s.entry == 0x1300).unwrap();
+            assert!(ended.body.is_empty() && ended.whole == Whole::Destructor, "the compiler does all of it: {ended:?}");
+            let types = crate::types::Types::of(&p, &all).with_classes(c, &all);
+            let text = |e| {
+                crate::print::print_in(
+                    &p,
+                    &types,
+                    all.iter().find(|s| s.entry == e).unwrap(),
+                    &crate::language::Language { plus: true, ..crate::language::PLAIN },
+                )
+            };
+            let t = text(0x1500);
+            assert!(t.contains("struct Class_00002100 : Class_00002000 {") && t.contains("Class_00002100::Class_00002100() : Class_00002000()"), "{t}");
+            let t = text(0x1600);
+            assert!(t.contains("new Class_00002100()") && t.contains("->virtual_4(3)") && t.contains("delete i"), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_table_of_functions_in_a_structure_can_be_c() {
+        let (p, _) = program(Entries::Whole);
+        let mut all = sources(Entries::Whole);
+        // One structure gets its table, and nothing is built on it or asks for its own memory.
+        all.retain(|s| [0x1000, 0x1200].contains(&s.entry));
+        let c = find(&p, &BTreeMap::new(), &mut all).expect("it could be a class");
+        assert!(!c.certain(&BTreeMap::new()) && c.certain(&[(0x9000, "__nw__FUi".to_string())].into()));
+    }
+
+    #[test]
+    fn a_program_without_tables_of_methods_has_no_classes() {
+        let (p, outside) = program(Entries::Whole);
+        let mut all = vec![source(0x1000, 1, 0, vec![Stmt::Store(INT, Expr::Var(0), Expr::num(1), 0), Stmt::Return(Some(Expr::Var(0)))])];
+        assert!(find(&p, &outside, &mut all).is_none());
+    }
 }

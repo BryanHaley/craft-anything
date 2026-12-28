@@ -77,13 +77,18 @@ fn functions(mut bytes: Vec<u8>, names: &[&str], underscored: bool) -> BTreeMap<
 /// Whether two compilations of a function are the same code. A name only one of them has (a string's
 /// label is numbered through the file) says nothing.
 fn same(a: &[String], b: &[String]) -> bool {
-    let masked = |t: &str| t.split_once("sym:").map_or_else(|| t.to_string(), |(head, tail)| {
-        let end = tail.find(|c: char| ",]+-) ".contains(c)).unwrap_or(tail.len());
-        // A function or a global keeps its name; what a compiler numbers doesn't.
-        let name = &tail[..end];
-        let own = name.starts_with(['$', '.', '@', 'L']) || name.starts_with("??_C") || name.contains("$SG");
-        if own { format!("{head}far{}", &tail[end..]) } else { t.to_string() }
-    });
+    let masked = |t: &str| {
+        t.split_once("sym:").map_or_else(
+            || t.to_string(),
+            |(head, tail)| {
+                let end = tail.find(|c: char| ",]+-) ".contains(c)).unwrap_or(tail.len());
+                // A function or a global keeps its name; what a compiler numbers doesn't.
+                let name = &tail[..end];
+                let own = name.starts_with(['$', '.', '@', 'L']) || name.starts_with("??_C") || name.contains("$SG");
+                if own { format!("{head}far{}", &tail[end..]) } else { t.to_string() }
+            },
+        )
+    };
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || masked(x) == masked(y))
 }
 

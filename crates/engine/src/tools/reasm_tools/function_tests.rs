@@ -583,7 +583,13 @@ mod tests {
     }
 
     fn tests(args: &[u32]) -> Tests {
-        let cases = args.iter().map(|a| Case { name: format!("with {a}"), args: vec![json!(a)], registers: BTreeMap::new(), memory: Vec::new(), calls: BTreeMap::new() });
+        let cases = args.iter().map(|a| Case {
+            name: format!("with {a}"),
+            args: vec![json!(a)],
+            registers: BTreeMap::new(),
+            memory: Vec::new(),
+            calls: BTreeMap::new(),
+        });
         Tests { entry: "0x401000".into(), returns: Returns::Int32, cases: cases.collect() }
     }
 

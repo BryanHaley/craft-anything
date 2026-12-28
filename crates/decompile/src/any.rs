@@ -20,8 +20,12 @@ use crate::tree::{Bin, Call, Expr, INT, Loop, Role, Slot, Source, Stmt, Ty, Un, 
 use crate::types::Types;
 use crate::visual::Visual;
 use crate::{CHOICES, as_whole, plain, raise, shape_up, structure, tree};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
+
+/// Functions from which a program is read by several at once.
+const MANY: usize = 128;
 
 #[derive(Debug)]
 pub struct Any {
@@ -46,6 +50,8 @@ pub struct Written {
     pub text: Result<String, String>,
     /// The same without the callees put in front of it, for when those don't compile with it.
     pub alone: Option<String>,
+    /// It's C++.
+    pub plus: bool,
 }
 
 /// How near what was made is to the original.
@@ -399,40 +405,65 @@ impl Any {
 
     /// Every function's source.
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
-        self.written(lifter, self.visual.as_ref(), &|_| true)
+        self.written(lifter, self.visual.as_ref(), &|_| true, false)
     }
 
     /// The source of some functions, going only by those for what structures are.
     pub fn decompile_some(&self, lifter: &Lifter, some: &dyn Fn(u32) -> bool) -> Vec<Written> {
-        self.written(lifter, self.visual.as_ref(), some)
+        self.written(lifter, self.visual.as_ref(), some, false)
     }
 
     /// The same by the other front end, where there are two: of what one writes in a way its
     /// compiler makes other code of, the other may write what was there.
     pub fn other_way(&self, lifter: &Lifter) -> Vec<Written> {
-        if self.visual.is_some() { self.written(lifter, None, &|_| true) } else { Vec::new() }
+        if self.visual.is_some() || self.classes.get().is_some() { self.written(lifter, None, &|_| true, true) } else { Vec::new() }
     }
 
-    fn written(&self, lifter: &Lifter, visual: Option<&Visual>, some: &dyn Fn(u32) -> bool) -> Vec<Written> {
-        let mut relied: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        let mut one = |e: u32| {
-            let (s, on) = self.source(e, lifter, visual)?;
-            relied.insert(e, on);
-            Ok(s)
+    fn written(&self, lifter: &Lifter, visual: Option<&Visual>, some: &dyn Fn(u32) -> bool, other: bool) -> Vec<Written> {
+        type Read = Result<(Source, BTreeSet<u32>), String>;
+        let list: Vec<u32> = self.program.functions.keys().filter(|e| some(**e)).copied().collect();
+        // Each stretch of a big program has a lifter of its own: one can't be shared.
+        let read: Vec<(u32, Read)> = if list.len() < MANY {
+            list.iter().map(|e| (*e, self.source(*e, lifter, visual))).collect()
+        } else {
+            let (processor, shares) = (lifter.processor, lifter.shares.get());
+            list.par_chunks(MANY / 4)
+                .flat_map_iter(|c| {
+                    let own = Lifter::new(processor).ok();
+                    if let Some(l) = &own {
+                        l.shares.set(shares);
+                    }
+                    let one = |e: &u32| (*e, own.as_ref().map_or_else(|| Err("no processor definition".to_string()), |l| self.source(*e, l, visual)));
+                    c.iter().map(one).collect::<Vec<_>>()
+                })
+                .collect()
         };
-        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().filter(|e| some(**e)).map(|e| (*e, one(*e))).collect();
+        let mut relied: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut all: Vec<(u32, Result<Source, String>)> = Vec::with_capacity(read.len());
+        for (e, r) in read {
+            all.push((
+                e,
+                r.map(|(s, on)| {
+                    relied.insert(e, on);
+                    s
+                }),
+            ));
+        }
         let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
         if let Some(v) = visual {
             return self.visual_texts(v, all, &sources);
         }
         let (mut all, mut sources) = (all, sources);
-        let classes = if self.language.plus { crate::classes::find(&self.program, &self.laid.missing, &mut sources) } else { None };
-        if let Some(c) = &classes {
-            for (_, s) in &mut all {
-                if let Ok(s) = s {
-                    c.prepare(s);
-                }
-            }
+        let mut language = self.language;
+        let mut classes = None;
+        if language.plus || language.both {
+            // Calls through tables are only written as such in what's kept.
+            let mut read = sources.clone();
+            classes = crate::classes::find(&self.program, &self.laid.missing, &mut read).filter(|c| language.plus || c.certain(&self.laid.missing));
+            language.plus |= classes.is_some();
+        }
+        if let Some(c) = &mut classes {
+            c.apply(&mut all.iter_mut().filter_map(|s| s.1.as_mut().ok()).collect::<Vec<_>>(), other);
             sources = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
         }
         let mut types = Types::of(&self.program, &sources);
@@ -442,7 +473,7 @@ impl Any {
         }
         types.single = true;
         let texts: BTreeMap<u32, Result<String, String>> =
-            all.into_iter().map(|(entry, s)| (entry, s.map(|s| crate::print::print_in(&self.program, &types, &s, &self.language)))).collect();
+            all.into_iter().map(|(entry, s)| (entry, s.map(|s| crate::print::print_in(&self.program, &types, &s, &language)))).collect();
         let callees: BTreeMap<u32, Vec<u32>> = sources
             .iter()
             .map(|s| {
@@ -456,8 +487,8 @@ impl Any {
                 (!own.is_empty()).then(|| crate::seen::in_front(text, &own, before))?
             });
             match (front, text) {
-                (Some(f), Ok(t)) => Written { entry: *entry, text: Ok(f), alone: Some(t.clone()) },
-                (_, t) => Written { entry: *entry, text: t.clone(), alone: None },
+                (Some(f), Ok(t)) => Written { entry: *entry, text: Ok(f), alone: Some(t.clone()), plus: language.plus },
+                (_, t) => Written { entry: *entry, text: t.clone(), alone: None, plus: language.plus },
             }
         };
         texts.iter().map(written).collect()
@@ -540,7 +571,12 @@ impl Any {
         let types = Types::of(program, sources);
         let mut out: Vec<Written> = all
             .into_iter()
-            .map(|(entry, s)| Written { entry, text: s.map(|s| crate::print::print_in(program, &types, &s, &self.language)), alone: None })
+            .map(|(entry, s)| Written {
+                entry,
+                text: s.map(|s| crate::print::print_in(program, &types, &s, &self.language)),
+                alone: None,
+                plus: self.language.plus,
+            })
             .collect();
         let texts: BTreeMap<u32, String> = out.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
         for w in &mut out {

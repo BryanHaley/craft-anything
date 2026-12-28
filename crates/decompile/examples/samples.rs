@@ -47,10 +47,12 @@ fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[
     let Some(l) = lifter(mode(original)) else { return failed("no processor definition") };
     let language = maker.language(original.processor, flags);
     // Only this front end reads what C++ adds.
-    let plus = cpp && maker.convention() == Some("x86-visual") || std::env::var_os("SAMPLES_CPP").is_some();
+    let plus = cpp && maker.convention() == Some("x86-visual") || std::env::var("SAMPLES_CPP").is_ok_and(|v| v != "0");
     // To see what each is worth: `HABITS=-tails,+rereads`.
     let mut language = language;
     language.plus = plus;
+    // `SAMPLES_CPP=0` for C whatever the program was.
+    language.both &= std::env::var("SAMPLES_CPP").as_deref() != Ok("0");
     for h in std::env::var("HABITS").unwrap_or_default().split(',') {
         let on = h.starts_with('+');
         let place = match h.trim_start_matches(['+', '-']) {
@@ -84,7 +86,7 @@ fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[
         Some(o) => any.decompile_some(&l, &|e| o.split(',').any(|n| n == name(e))),
         None => any.decompile(&l),
     });
-    let run = Tries { maker, any: &any, lifter: &l, flags, cpp: plus };
+    let run = Tries { maker, any: &any, lifter: &l, flags };
     let (mut done, mut sources) = run.compare(first, &name, out);
     // One more try for those that didn't come out the same.
     let missed = |d: &Done| !d.near.as_ref().is_some_and(|n| n.exact);
@@ -151,24 +153,23 @@ struct Tries<'a> {
     any: &'a Any,
     lifter: &'a Lifter,
     flags: &'a [String],
-    cpp: bool,
 }
 
 impl Tries<'_> {
     /// Compile what was written, and compare each with the original; its texts go with it.
     fn compare(&self, written: Vec<Written>, name: &dyn Fn(u32) -> String, out: &Path) -> (Vec<Done>, Vec<(u32, String)>) {
-        let Self { maker, any, lifter: l, flags, cpp: plus } = *self;
+        let Self { maker, any, lifter: l, flags } = *self;
         if written.is_empty() {
             return (Vec::new(), Vec::new());
         }
         let _ = std::fs::create_dir_all(out);
-        let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: plus })).collect();
+        let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: w.plus })).collect();
         let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
         let mut made = compiled(maker, &units, flags, &out.join("work"));
         // One that doesn't compile with its callees may alone.
         let fine: Vec<usize> = (0..written.len()).filter(|k| written[*k].text.is_ok()).collect();
         let again: Vec<usize> = (0..made.len()).filter(|k| made[*k].is_err() && written[fine[*k]].alone.is_some()).collect();
-        let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: plus })).collect();
+        let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: written[fine[*k]].plus })).collect();
         if !units.is_empty() {
             for (k, m) in again.into_iter().zip(compiled(maker, &units, flags, &out.join("work"))) {
                 made[k] = m;

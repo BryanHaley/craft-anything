@@ -977,7 +977,8 @@ fn data_referred(img: &Image, prog: &Program, f: &Function, places: &[u64], call
     let mut out: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
     for i in prog.instructions(img, f, true) {
         let Some(k) = at.get(&i.addr) else { continue };
-        let refs = i.refs.iter().copied().filter(|a| img.is_mapped(*a) && !img.is_exec(*a) && !at.contains_key(a) && !callees.contains_key(a) && !f.contains(*a));
+        let refs =
+            i.refs.iter().copied().filter(|a| img.is_mapped(*a) && !img.is_exec(*a) && !at.contains_key(a) && !callees.contains_key(a) && !f.contains(*a));
         let refs: Vec<u64> = refs.filter(|a| flow_target(&i.flow) != Some(*a)).collect();
         if !refs.is_empty() {
             out.insert(*k, refs);
@@ -1499,6 +1500,31 @@ mod tests {
         assert_eq!(same.matched, same.out_of, "{:?}", same.first_difference);
         let other = caller_score(&caller_and_two(2, 0, true), &caller_and_two(1, 0, true));
         assert!(other.matched < other.out_of, "{other:?}");
+    }
+
+    #[test]
+    fn the_same_instructions_reading_other_data_are_told_apart() {
+        // mov eax, [rip+d]; ret, reading so far into data with two numbers and a text twice.
+        let program = |at: i32| {
+            let code = |to: i32| [vec![0x8b, 0x05], to.to_le_bytes().to_vec(), vec![0xc3]].concat();
+            let data = [&1u32.to_le_bytes()[..], &2u32.to_le_bytes(), b"hello\0\0\0hello\0"].concat();
+            let start = tk::program_facts::elf_with_data(&[("f", code(0))], &data).1;
+            let (bytes, _) = tk::program_facts::elf_with_data(&[("f", code(start as i32 + at - 0x1006))], &data);
+            let img = Image::parse(Arc::<[u8]>::from(bytes)).expect("image");
+            let prog = Program::analyze(&img, &Limits::default(), &NoControl).expect("program");
+            (img, prog)
+        };
+        let of = |a: i32, b: i32| {
+            let ((oi, op), (ri, rp)) = (program(a), program(b));
+            let moved = [Moved { was: 0x1000, original: 0x1000, rebuild: 0x1000 }];
+            let s = score_programs_moved((&oi, &op), (&ri, &rp), &[Wanted { original: "f".into(), rebuild: "f".into() }], &moved, &NoControl).expect("score");
+            s.functions[0].clone()
+        };
+        let (same, other) = (of(0, 0), of(0, 4));
+        assert_eq!((same.matched, other.matched), (2, 2), "the instructions alone don't show it");
+        assert!(same.elsewhere.is_empty() && other.elsewhere.len() == 1, "{other:?}");
+        assert_ne!(same.print, other.print);
+        assert!(of(8, 16).elsewhere.is_empty(), "another copy of the same text is the same text");
     }
 
     #[test]

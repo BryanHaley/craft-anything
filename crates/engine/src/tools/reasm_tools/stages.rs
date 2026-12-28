@@ -198,7 +198,10 @@ pub fn untested(folder: &Path, s: &Stages, sessions: u32) -> Vec<Draft> {
         .into_iter()
         .filter(|d| {
             let k = key(d.entry);
-            !results.get(&k).is_some_and(|r| r.passed) && !s.left(d.entry) && !s.untested.contains_key(&k) && s.sessions.get(&k).copied().unwrap_or(0) < sessions
+            !results.get(&k).is_some_and(|r| r.passed)
+                && !s.left(d.entry)
+                && !s.untested.contains_key(&k)
+                && s.sessions.get(&k).copied().unwrap_or(0) < sessions
         })
         .collect()
 }
@@ -370,6 +373,27 @@ pub fn listed(folder: &Path) -> Vec<(u64, String, Vec<String>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_code_with_the_same_score_is_a_change() {
+        let made = |matched, print: &str| Made { matched, out_of: 10, print: print.into() };
+        let before: BTreeMap<String, Made> =
+            [("0x10", made(8, "a")), ("0x20", made(8, "b")), ("0x30", made(8, "c")), ("0x40", made(8, "d")), ("0x50", made(9, "e"))]
+                .map(|(k, m)| (k.to_string(), m))
+                .into();
+        let after: BTreeMap<String, Made> =
+            [("0x10", made(8, "a")), ("0x20", made(8, "x")), ("0x30", made(7, "y")), ("0x40", made(10, "z"))].map(|(k, m)| (k.to_string(), m)).into();
+        assert_eq!(changed(&before, &after), Changed { fell: vec![0x30, 0x50], other: vec![0x20] }, "one that came to match in full is what it should be");
+    }
+
+    #[test]
+    fn a_decompilers_function_is_told_from_a_persons() {
+        assert!(is_rough("int f(int a)\n{\n    if (a) goto L1;\n    return 0;\nL1:;\n    return 1;\n}"));
+        assert!(is_rough("int f(Fire *a)\n{\n    return *(int *)((int)a + 268);\n}"));
+        assert!(!is_rough("int f(Fire *a)\n{\n    // goto the next: *(int *)((int)a) is its heat\n    return a->heat;\n}"));
+        let long = format!("int f(int a)\n{{\n{}    return a;\n}}", "    a = a + 1;\n".repeat(LONG));
+        assert!(is_rough(&long) && !is_rough(&long.replacen("    a =", "    // Counts up.\n    a =", 1)), "much code says what it is for");
+    }
 
     #[test]
     fn each_function_that_breaks_the_check_is_found() {

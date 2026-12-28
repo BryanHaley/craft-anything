@@ -277,6 +277,8 @@ impl Maker {
             aligns,
             ours,
             returns: self.family == "mpw",
+            // Those whose own way with constructors, destructors and tables was looked at.
+            both: self.cpp.is_some() && self.family == "ads",
             habits: self.habits(processor, flags),
             ..PLAIN
         };

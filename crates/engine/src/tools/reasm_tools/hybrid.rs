@@ -1550,6 +1550,8 @@ struct Kept(String);
 struct Declared {
     items: Vec<String>,
     named: BTreeMap<String, Vec<usize>>,
+    /// The declarations each one uses.
+    uses: Vec<Vec<usize>>,
     /// Those that count whatever a function uses: directives, and enumerations, whose names are
     /// inside them.
     always: String,
@@ -1563,7 +1565,8 @@ impl Declared {
     fn open(folder: &Path) -> Declared {
         use super::small_model::{Kind, items};
         let shared = super::shared::text(folder);
-        let mut out = Declared { items: Vec::new(), named: BTreeMap::new(), always: std::fs::read_to_string(folder.join("include/context.h")).unwrap_or_default() };
+        let mut out =
+            Declared { items: Vec::new(), named: BTreeMap::new(), uses: Vec::new(), always: std::fs::read_to_string(folder.join("include/context.h")).unwrap_or_default() };
         for i in items(&shared) {
             let text = &shared[i.start..i.end];
             if i.kind == Kind::Directive || words_of(text).contains("enum") {
@@ -1574,18 +1577,23 @@ impl Declared {
             out.named.entry(name).or_default().push(out.items.len());
             out.items.push(text.to_string());
         }
+        // Once for all functions: a program's shared declarations are thousands, and each function
+        // that uses one uses what that one does.
+        out.uses = out.items.iter().map(|t| out.used_in(t)).collect();
         out
+    }
+
+    fn used_in(&self, text: &str) -> Vec<usize> {
+        words_of(text).into_iter().filter_map(|w| self.named.get(w)).flatten().copied().collect()
     }
 
     /// Every declaration `text` uses, and what those use.
     fn used_by(&self, text: &str) -> String {
         let mut seen: BTreeSet<usize> = BTreeSet::new();
-        let mut todo: Vec<&str> = words_of(text).into_iter().collect();
-        while let Some(w) = todo.pop() {
-            for k in self.named.get(w).into_iter().flatten() {
-                if seen.insert(*k) {
-                    todo.extend(words_of(&self.items[*k]));
-                }
+        let mut todo = self.used_in(text);
+        while let Some(k) = todo.pop() {
+            if seen.insert(k) {
+                todo.extend(self.uses[k].iter().filter(|u| !seen.contains(u)));
             }
         }
         seen.into_iter().map(|k| self.items[k].as_str()).collect::<Vec<_>>().join("\n")
@@ -1619,10 +1627,10 @@ fn kept_object(folder: &Path, m: &Manifest, rec: &Record, statics: &BTreeMap<u64
     let words = words_of(&text);
     let others: BTreeSet<&str> =
         rec.functions.iter().filter(|g| g.entry != f.entry && g.from == "c" && words.contains(g.symbol.as_str())).map(|g| g.symbol.as_str()).collect();
-    // As it's laid out, too: a compiler can make other code of the same words on other lines
-    // (`__LINE__` and `assert` are only the plainest way), and nobody would see it here.
     // A copy of the split (a small model's tries are built in one) has the same objects.
     let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).map(|s| super::small_model::in_copy(s, folder, Path::new("split"))).collect();
+    // As it's laid out, too: a compiler can make other code of the same words on other lines
+    // (`__LINE__` and `assert` are only the plainest way), and nobody would see it here.
     let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, f.copies, text, uses]);
     Some(Kept(format!("{FIRST_OBJECTS}/{:x}_{}", f.entry, craft_anything_evidence::sha256_hex(made_of.to_string().as_bytes()))))
 }
@@ -2334,7 +2342,8 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
                 aside.push(f);
                 // A shared header with an error in it fails them all, and once says it.
                 let why = why.unwrap_or_default();
-                let why = if set_aside.len() < WHOLE_REASONS { why } else { why.lines().find(|l| l.contains("error")).unwrap_or(&why).chars().take(300).collect() };
+                let why =
+                    if set_aside.len() < WHOLE_REASONS { why } else { why.lines().find(|l| l.contains("error")).unwrap_or(&why).chars().take(300).collect() };
                 set_aside.push(json!({
                     "entry": format!("{:#x}", f.entry),
                     "symbol": f.symbol,
@@ -2409,7 +2418,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             symbols.remove(k);
             files.retain(|_, e| *e != f.entry);
             aside.push(f);
-            set_aside.push(json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "source": f.source, "why": "a function built from assembly jumps into it"}));
+            set_aside.push(
+                json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "source": f.source, "why": "a function built from assembly jumps into it"}),
+            );
         }
     }
     rests.retain(|f, _| files.contains_key(f));
@@ -3275,7 +3286,10 @@ mod tests {
         let provide = |v: &[(&str, &str)]| v.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect::<Vec<_>>();
         let asked = ["?Do@Fire@@QAEHH@Z".to_string()];
         assert_eq!(decorated_slots(&asked, &provide(&[("?Do@Fire@@QAEXH@Z", "L_401360")])), provide(&[("?Do@Fire@@QAEHH@Z", "L_401360")]));
-        assert!(decorated_slots(&asked, &provide(&[("?Do@Fire@@QAEXH@Z", "L_1"), ("?Do@Fire@@QAEXPAD@Z", "L_2")])).is_empty(), "two of the name are not told apart");
+        assert!(
+            decorated_slots(&asked, &provide(&[("?Do@Fire@@QAEXH@Z", "L_1"), ("?Do@Fire@@QAEXPAD@Z", "L_2")])).is_empty(),
+            "two of the name are not told apart"
+        );
     }
 
     #[test]

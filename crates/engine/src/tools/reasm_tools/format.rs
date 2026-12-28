@@ -239,15 +239,24 @@ pub fn format(folder: &Path, cancel: &Cancel) -> Result<Formatted, ToolError> {
     for some in files.chunks(AT_ONCE) {
         let stop = cancel.clone();
         let ran = Process::new(&program)
-            .args(std::iter::once("-i".to_string()).chain(std::iter::once("--style=file".to_string())).chain(some.iter().map(|f| f.0.strip_prefix(folder).unwrap_or(&f.0).display().to_string())))
+            .args(
+                std::iter::once("-i".to_string())
+                    .chain(std::iter::once("--style=file".to_string()))
+                    .chain(some.iter().map(|f| f.0.strip_prefix(folder).unwrap_or(&f.0).display().to_string())),
+            )
             .cwd(folder.to_path_buf())
             .timeout(TIME)
             .cancel_when(move || stop())
             .run()
-            .map_err(|e| ToolError::new(ErrorCode::FeatureMissing, format!("clang-format couldn't be run ({}).", e.message)).with_remediation("Install LLVM's clang-format, or the clang toolchain Craft Anything offers in Settings, Engines."));
+            .map_err(|e| {
+                ToolError::new(ErrorCode::FeatureMissing, format!("clang-format couldn't be run ({}).", e.message))
+                    .with_remediation("Install LLVM's clang-format, or the clang toolchain Craft Anything offers in Settings, Engines.")
+            });
         let ran = match ran {
             Ok(r) if r.success => continue,
-            Ok(r) => ToolError::new(ErrorCode::ProgramFailed, format!("clang-format failed: {}", r.stderr_text().lines().take(5).collect::<Vec<_>>().join("\n"))),
+            Ok(r) => {
+                ToolError::new(ErrorCode::ProgramFailed, format!("clang-format failed: {}", r.stderr_text().lines().take(5).collect::<Vec<_>>().join("\n")))
+            }
             Err(e) => e,
         };
         failed = Some(ran);
@@ -286,6 +295,13 @@ fn native_match_format(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_formatter_is_kept_off_what_is_between_its_marks() {
+        let text = format!("int a;\n{}\nint b;", guarded("int f() { return 1; }"));
+        assert!(left_alone(&text, text.find("int f").unwrap()));
+        assert!(!left_alone(&text, 0) && !left_alone(&text, text.find("int b").unwrap()));
+    }
 
     #[test]
     fn layout_is_told_from_code() {

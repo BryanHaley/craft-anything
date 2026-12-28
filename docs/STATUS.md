@@ -1140,13 +1140,32 @@ and a builder in one conversation is told the same steps with the same tools):
 | 1. Whole | The matching decompiler writes every function, and all that compile go in the build, matching or not | The program builds; what doesn't is the original's assembly for now |
 | 2. Check | The project's check runs on it. When it fails, the function at fault is found by halving and the lead corrects its source | The check passes |
 | 3, 4. The same | The models write unit tests (`native_match_test`: inputs only, run on the original and the rebuild in the emulator) for each function that doesn't match, and correct its source until it passes | Every such function passes, and the check still does |
-| 5. Readable | One of each shared declaration (`native_match_share`), real names everywhere (`native_match_rename`), the source laid out in LLVM's style (`native_match_format`, and again before every commit from then on; the style is in the split's `.clang-format`), files and headers by what they do (`native_match_group`) | No function's score fell |
+| 5. Readable | One of each shared declaration (`native_match_share`); real names everywhere (`native_match_rename`); the source laid out (`native_match_format`); each function that still reads as a decompiler's gone over by the models; files and headers by what they do (`native_match_group`), each then compiled whole (`native_match_files`); a README, a table of names and how well it matches (`native_match_document`) | Every function's code is what it was, and the check passes on the tidied source |
 | 6. Match | Each function to an exact match, as before | The project's goal |
 
 Each round of a step is committed in the project's history. A function that can't be made to pass in
 steps 2 to 4 stays the original's assembly until step 6, and the run says so with why. A project with
 no check and no kept runs of the original has only the unit tests to hold it, and is told that. A
 project whose functions had sessions before there were steps goes on matching.
+
+Step 5 is how BioShock's source was made readable, with what that taught:
+
+- A score that didn't fall doesn't say a function's code stayed the same. The build gives each a
+  `print` of its instructions and what they refer to; a function whose print changed has to pass its
+  unit tests again or is put back. The build also names functions whose instructions all match but
+  that read or point to other data than the original (`elsewhere`).
+- Layout can change code. LLVM's 80 columns split long strings in two, and ADS then no longer kept
+  one copy of equal ones. The profile is LLVM's with 120 columns, `BreakStringLiterals: false` and
+  nothing that reorders, adds or takes out anything; and what it does is compiled, not assumed. A
+  function the compiler makes other code of keeps its layout between `clang-format off` and `on`.
+- A function beside others in a file can be other code than alone (54 of BioShock's 2,597), so
+  grouped files are compiled whole, and one that differs gets a file of its own.
+- A C++ program should come out as C++. 32-bit Visual C++ passes `this` in a register of its own;
+  for other compilers the decompiler (`crates/decompile/src/classes.rs`) reads the classes from the
+  program: its tables of methods, constructors and destructors, which of them call which, and what
+  is passed where. Each class is written built on its parent with its own members, and with `new`,
+  `delete` and virtual calls. It does so where the program shows it was C++ and the compiler's own
+  way was looked at: ADS 1.2 so far. Programs of GCC, Clang and others still come out as C.
 
 What isn't there yet: step 1 writes for 32-bit x86 programs made by Visual C++ only, so others start
 at step 6 as before; unit tests run 32-bit x86 code; sharing and grouping move C and C++ source.

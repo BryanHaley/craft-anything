@@ -82,6 +82,8 @@ pub const MATCHING_KIT: &[&str] = &[
     "native_match_rename",
     "native_match_format",
     "native_match_group",
+    "native_match_files",
+    "native_match_document",
     "native_reasm_hybrid",
     "native_reasm_swap",
     "native_instructions_compare",

@@ -409,7 +409,9 @@ pub(super) fn by_itself(text: &str, keep: &[&str]) -> Option<String> {
         .iter()
         .filter(|i| i.kind == Kind::Declaration)
         .filter_map(|i| Some((class(&i.key)?, &text[i.start..i.end])))
-        .filter(|(n, t)| t.split_once('{').is_some_and(|(_, b)| b.contains('{')) || found.iter().any(|d| d.kind == Kind::Definition && d.key.starts_with(&format!("{n}::"))))
+        .filter(|(n, t)| {
+            t.split_once('{').is_some_and(|(_, b)| b.contains('{')) || found.iter().any(|d| d.kind == Kind::Definition && d.key.starts_with(&format!("{n}::")))
+        })
         .collect();
     let own = |i: &Item| keep.contains(&i.key.rsplit("::").next().unwrap_or(&i.key));
     let mut todo: Vec<&str> = found
@@ -4244,7 +4246,11 @@ mod tests {
         let out = by_itself(&text, &["Make"]).unwrap();
         assert!(out.contains("w = a;") && out.contains("return Mine(a).w;"), "{out}");
         assert!(out.contains("struct Theirs;") && out.contains("int Other(Theirs t);") && !out.contains("broken"), "{out}");
-        assert_eq!(out.lines().position(|l| l.contains("int Make(")), text.lines().position(|l| l.contains("int Make(")), "errors are told by the file's own lines");
+        assert_eq!(
+            out.lines().position(|l| l.contains("int Make(")),
+            text.lines().position(|l| l.contains("int Make(")),
+            "errors are told by the file's own lines"
+        );
     }
 
     /// A function that gets arguments in registers its compiler chose is compiled static, with a

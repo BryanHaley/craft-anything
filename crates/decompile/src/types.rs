@@ -648,6 +648,12 @@ impl Types {
     /// With the program's classes, each a layout of its own members: what points to an object of one
     /// goes by which class it is, not by all that anything reads through pointers like it.
     pub fn with_classes(mut self, c: Classes, sources: &[Source]) -> Self {
+        // What's still only known by how it's used isn't one of them.
+        for l in &mut self.layouts {
+            if let Some(rest) = l.name.strip_prefix("Class_") {
+                l.name = format!("Data_{rest}_");
+            }
+        }
         let first_of = self.layouts.len();
         self.of_class = (0..c.list.len()).map(|k| first_of + k).collect();
         let mut uses = crate::classes::uses_of(&c, sources);

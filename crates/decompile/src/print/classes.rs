@@ -38,10 +38,22 @@ impl<'a> Printer<'a> {
         self.points(e).and_then(|l| self.layout(l)?.class)
     }
 
+    /// A new object where a pointer to its class, or one it's built on, is wanted.
+    pub(super) fn new_object(&self, c: &Call, l: usize) -> Option<String> {
+        let Who::New { at, .. } = c.who else { return None };
+        let own = self.t.layout_of(self.is_of(at)?.0)?;
+        (own == l || self.derives(own, l)).then(|| self.class_call(c))?.map(|t| t.trim_start_matches("(int)").to_string())
+    }
+
     /// A call that a class says how to write.
     pub(super) fn class_call(&self, c: &Call) -> Option<String> {
         let known = self.known_classes()?;
-        let object = |class: usize, e: &Expr| self.ptr(e, self.t.layout_of(class).unwrap_or(0), 20);
+        // What's called on a class needs it declared: one that isn't is deleted without its destructor.
+        let object = |class: usize, e: &Expr| {
+            let l = self.t.layout_of(class).unwrap_or(0);
+            self.full(l);
+            self.ptr(e, l, 20)
+        };
         let given = |from: usize| c.args.iter().skip(from).map(|a| self.as_type(a, INT)).collect::<Vec<_>>().join(", ");
         match &c.who {
             Who::New { at, .. } => {
@@ -66,15 +78,21 @@ impl<'a> Printer<'a> {
                 })
             }
             Who::Virtual(k) => {
-                if let Some(o) = known.deletes(c) {
-                    let class = self.class_at(o)?;
-                    let slot = *k as usize / 4;
-                    known.list[class].slots.get(slot)?;
-                    return Some(format!("delete {}", object(class, o)));
+                if let Some((o, slot)) = crate::classes::deleted(c) {
+                    let class = self.class_at(o).filter(|c| known.list[*c].slots.len() > slot);
+                    return Some(match class {
+                        Some(class) => format!("delete {}", object(class, o)),
+                        // One of a class nobody knows, with its destructor there.
+                        None => {
+                            self.ended.borrow_mut().insert(slot);
+                            format!("delete (E{slot} *){}", self.tight(o))
+                        }
+                    });
                 }
                 let class = self.class_at(c.args.first()?)?;
                 let (name, shape) = known.method(class, *k as usize / 4)?;
-                (shape.takes + 1 == c.args.len() && (shape.gives || c.gives == Ty::Void)).then(|| format!("{}->{name}({})", object(class, &c.args[0]), given(1)))
+                (shape.takes + 1 == c.args.len() && (shape.gives || c.gives == Ty::Void))
+                    .then(|| format!("{}->{name}({})", object(class, &c.args[0]), given(1)))
             }
             _ => None,
         }
@@ -131,15 +149,24 @@ impl<'a> Printer<'a> {
                     continue;
                 }
                 let end = class.slots[k].is_some_and(|f| matches!(known.of.get(&f), Some((_, Is::Destructor))))
-                    || known.list.iter().any(|x| x.slots.get(k).copied().flatten().is_some_and(|f| matches!(known.of.get(&f), Some((d, Is::Destructor)) if known.is_a(*d, c))));
+                    || known
+                        .list
+                        .iter()
+                        .any(|x| x.slots.get(k).copied().flatten().is_some_and(|f| matches!(known.of.get(&f), Some((d, Is::Destructor)) if known.is_a(*d, c))));
+                let left = if class.slots[k].is_none() { " = 0" } else { "" };
                 let _ = match known.method(c, k) {
-                    _ if end => write!(body, "virtual ~{name}(); "),
-                    Some((n, s)) => {
-                        write!(body, "virtual {} {n}({}){}; ", if s.gives { "int" } else { "void" }, vec!["int"; s.takes].join(", "), if class.slots[k].is_none() { " = 0" } else { "" })
-                    }
-                    None if theirs.is_some() => Ok(()),
-                    None => write!(body, "virtual void slot_{:x}(); ", 4 * k),
+                    // The compiler writes it.
+                    _ if end && class.unwritten => Ok(()),
+                    _ if end => write!(body, "virtual ~{name}(){left}; "),
+                    Some((n, s)) => write!(body, "virtual {} {n}({}){left}; ", if s.gives { "int" } else { "void" }, vec!["int"; s.takes].join(", ")),
+                    None => write!(body, "virtual void slot_{:x}(){left}; ", 4 * k),
                 };
+            }
+            // One that's only ever a part of another has something left to that other.
+            if class.bare && class.slots.iter().all(Option::is_some) {
+                body.push_str("virtual void left_to_others() = 0; ");
+            } else if !class.bare && class.parent.is_some_and(|p| known.chain(p).iter().any(|c| known.list[*c].bare && known.list[*c].slots.iter().all(Option::is_some))) {
+                body.push_str("virtual void left_to_others(); ");
             }
             if class.table.is_none() && class.destructor.is_some() {
                 let _ = write!(body, "~{name}(); ");
@@ -147,8 +174,11 @@ impl<'a> Printer<'a> {
             for f in made.iter().filter(|f| self.is_of(**f).is_some_and(|o| o.0 == c)) {
                 let _ = write!(body, "{name}({}); ", self.constructor_takes(*f));
             }
-            // One that has another built on it here, whose constructor isn't called: the compiler
-            // would look for one that takes nothing.
+            // The compiler makes one's parent with what takes nothing.
+            let makes = self.is_of(self.s.entry).filter(|o| o.1 == Is::Destructor && known.list[o.0].unwritten);
+            if makes.is_some_and(|o| known.list[o.0].parent == Some(c)) {
+                let _ = write!(body, "{name}(); ");
+            }
             body.push_str(self.members.get(&name).map_or("", |m| m));
             let from = class.parent.and_then(|p| known.list[p].size).unwrap_or(if class.table.is_some() { 4 } else { 0 });
             let unseen = self.unseen.as_ref().filter(|_| own == self.is_of(self.s.entry).filter(|o| o.0 == c).and(own) && own.is_some());
@@ -156,7 +186,11 @@ impl<'a> Printer<'a> {
             let named = |x: usize| self.star(x);
             if let Some((text, _)) = unseen {
                 let on = parent.as_ref().map_or(String::new(), |p| format!(" : {p}"));
-                let table = if class.parent.is_none() && class.table.is_some() { body.split_inclusive("; ").filter(|d| d.starts_with("virtual")).collect::<String>().replace(&name, &format!("{name}_base")) } else { String::new() };
+                let table = if class.parent.is_none() && class.table.is_some() {
+                    body.split_inclusive("; ").filter(|d| d.starts_with("virtual")).collect::<String>().replace(&name, &format!("{name}_base"))
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(out, "struct {name}_base{on} {{ {table}{}\n{text}}};", l.members_from(from, &named, Some(split), self.l));
                 let _ = writeln!(out, "struct {name} : {name}_base {{ {body}{}}};", l.members_from(split, &named, class.size, self.l));
                 continue;
@@ -230,6 +264,13 @@ impl<'a> Printer<'a> {
                     None => String::new(),
                 };
                 let _ = writeln!(self.out, "\n{name}::{name}({params}){on}\n{{");
+            }
+            Is::Destructor if self.known_classes().is_some_and(|c| c.list[class].unwritten) => {
+                let _ = writeln!(
+                    self.out,
+                    "\n// Its source has no destructor: the compiler writes this one for whoever makes an object.\n{name} *craft_makes_{name}()\n{{\n    return new {name};\n}}"
+                );
+                return true;
             }
             Is::Destructor => {
                 let _ = writeln!(self.out, "\n{name}::~{name}()\n{{");

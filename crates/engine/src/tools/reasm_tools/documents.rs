@@ -122,9 +122,14 @@ pub fn write_all(folder: &Path, new: &BTreeMap<String, String>) -> Result<Vec<St
     let mut left: Vec<(&&str, &usize)> = kinds.iter().collect();
     left.sort_by_key(|k| std::cmp::Reverse(k.1));
     let why: String = left.iter().filter_map(|(k, n)| Some(format!("| {} | {n} |\n", KINDS.iter().find(|x| x.0 == **k)?.1))).collect();
-    let compiler = rec.compiler.version.clone().unwrap_or_else(|| Path::new(&rec.compiler.program).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
+    let compiler = rec
+        .compiler
+        .version
+        .clone()
+        .unwrap_or_else(|| Path::new(&rec.compiler.program).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
     let flags: Vec<&str> = rec.flags.iter().chain(&rec.extra_flags).map(String::as_str).collect();
-    let share = if out_of > 0 { format!("{:.1}% of their {out_of} instructions match", 100.0 * matched as f64 / out_of as f64) } else { "none is scored yet".into() };
+    let share =
+        if out_of > 0 { format!("{:.1}% of their {out_of} instructions match", 100.0 * matched as f64 / out_of as f64) } else { "none is scored yet".into() };
     let matching = format!(
         "<!-- {OURS} -->\n# How well the code matches\n\nA function matches when the original's compiler ({compiler}) turns its source into the same instructions as in {program}. Of {total} functions written here, {} do, and {share}.\n\n{table}\n## What is left in the others\n\nA function that doesn't match can still do the same: `tests/` has the inputs each was run with beside the original. What differs first in each:\n\n| | Functions |\n|---|---|\n{why}\nnames.csv has the figure for each function.\n",
         bands[10]
@@ -163,6 +168,10 @@ fn native_match_document(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         return Err(ToolError::invalid("folder must be an absolute path (a split's folder)"));
     }
     let done = write_all(&folder, &p.about)?;
-    let summary = if done.is_empty() { "Every one of these files was written by a person, so none was changed.".to_string() } else { format!("Wrote {}.", done.join(", ")) };
+    let summary = if done.is_empty() {
+        "Every one of these files was written by a person, so none was changed.".to_string()
+    } else {
+        format!("Wrote {}.", done.join(", "))
+    };
     Ok(ToolOutput::Value(json!({"summary": summary, "written": done})))
 }

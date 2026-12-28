@@ -59,6 +59,8 @@ struct Printer<'a> {
     scalars: BTreeMap<u32, Ty>,
     /// The constructor of a class between the function's and its parent, and where its members end.
     unseen: Option<(String, i32)>,
+    /// Where the destructors are of classes nobody knows, for a `delete` of one.
+    ended: RefCell<BTreeSet<usize>>,
 }
 
 pub fn function_name(a: u32) -> String {
@@ -97,6 +99,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         members: BTreeMap::new(),
         scalars: BTreeMap::new(),
         unseen: None,
+        ended: RefCell::default(),
     };
     for s in pr.sources() {
         pr.vars.insert(s.entry, t.locals(s));
@@ -538,11 +541,15 @@ impl<'a> Printer<'a> {
             let _ = writeln!(top, "{}struct {n};", self.named_apart(n));
         }
         let classes = self.class_texts(&used);
+        for k in self.ended.borrow().iter() {
+            let before: String = (0..*k).map(|j| format!("virtual void s{j}(); ")).collect();
+            let _ = writeln!(top, "struct E{k} {{ {before}virtual ~E{k}(); }};");
+        }
         // Those name others in turn.
         let more: String =
             self.named.borrow().iter().filter(|n| !top.contains(&format!("struct {n};"))).map(|n| format!("{}struct {n};\n", self.named_apart(n))).collect();
         top.push_str(&more);
-        let own = |n: &&String| !n.starts_with("Class_") || self.known_classes().is_none();
+        let own = |n: &&String| !self.known_classes().is_some_and(|c| (0..c.list.len()).any(|k| c.name(k) == **n));
         for n in used.keys().chain(self.members.keys().filter(|n| !used.contains_key(*n))).filter(own) {
             let _ = writeln!(
                 top,
@@ -630,7 +637,8 @@ impl<'a> Printer<'a> {
         let Role::Object(b) = self.s.vars.get(v)?.role else { return None };
         let k = self.points(&Expr::Local(v, 0))?;
         let l = self.layout(k)?;
-        if self.making || b % self.l.int() != 0 || l.plain.is_some() || self.thing(v).is_some() {
+        // One of a class declared as such would be made and ended by the compiler too.
+        if self.making || b % self.l.int() != 0 || l.plain.is_some() || l.class.is_some() || self.thing(v).is_some() {
             return None;
         }
         if self.strides.get(&k).copied().unwrap_or_else(|| l.size()) == b as i32 {
@@ -693,6 +701,7 @@ impl<'a> Printer<'a> {
             Expr::Var(v) if self.l.wide && !self.inside && self.declared(*v).is_some_and(|k| self.star(k) == self.star(l)) => return self.var(*v),
             Expr::Cast(t, x) if self.l.wide && t.size() == 8 && x.is_address() => return self.ptr(x, l, rank),
             Expr::Call(c) if matches!(c.who, Who::At { at, .. } if self.gives(at, c.gives) == Some(l)) => return self.call(c),
+            Expr::Call(c) if let Some(new) = self.new_object(c, l) => return new,
             Expr::This if self.plain() && self.t.class(self.s.entry).is_some_and(|k| k == l || self.derives(k, l)) => return "this".to_string(),
             Expr::Var(v) if self.declared(*v).is_some_and(|k| self.derives(k, l)) => return self.var(*v),
             Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s, self.l.returns),

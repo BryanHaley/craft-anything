@@ -78,11 +78,8 @@ fn talk(
         let Some((r, _)) = smm::ask(slot.model.as_mut(), &request, line.stop, &wait, None)? else { return Ok(false) };
         (line.spent)(&r.usage, &r.model, slot.local);
         let text = r.message.text();
-        let told = if text.trim().is_empty() {
-            Some("That answer had nothing in it. Answer with only the block asked for.".to_string())
-        } else {
-            judge(&text)?
-        };
+        let told =
+            if text.trim().is_empty() { Some("That answer had nothing in it. Answer with only the block asked for.".to_string()) } else { judge(&text)? };
         let Some(told) = told else { return Ok(true) };
         messages.push(r.message);
         messages.push(Msg::user_text(&told));
@@ -203,8 +200,16 @@ fn not_built(v: &Value, entry: u64) -> Option<String> {
         return Some(f["why"].as_str().unwrap_or("it can't be built from source: other code uses labels inside it").to_string());
     }
     if v["built"] != true {
-        let undefined = v["undefined"].as_array().filter(|u| !u.is_empty()).map(|u| format!("\nNothing defines: {}", u.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
-        return Some(format!("{}\n{}{}", v["summary"].as_str().unwrap_or("The build failed"), v["why"].as_str().unwrap_or_default(), undefined.unwrap_or_default()));
+        let undefined = v["undefined"]
+            .as_array()
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("\nNothing defines: {}", u.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
+        return Some(format!(
+            "{}\n{}{}",
+            v["summary"].as_str().unwrap_or("The build failed"),
+            v["why"].as_str().unwrap_or_default(),
+            undefined.unwrap_or_default()
+        ));
     }
     None
 }
@@ -269,7 +274,8 @@ fn mend(slot: &mut ModelSlot, level: Option<Effort>, b: &Bench<'_>, d: &Draft, l
         }
     }
     let failing = |r: &Value| {
-        let lines: Vec<String> = r["cases"].as_array().into_iter().flatten().filter_map(|c| Some(format!("- {}: {}", c["name"].as_str()?, c["difference"].as_str()?))).collect();
+        let lines: Vec<String> =
+            r["cases"].as_array().into_iter().flatten().filter_map(|c| Some(format!("- {}: {}", c["name"].as_str()?, c["difference"].as_str()?))).collect();
         lines.join("\n")
     };
     out.passed = wrong.is_none() && last.as_ref().is_some_and(|r| r["passed"] == true);
@@ -419,8 +425,11 @@ impl Worker {
             let which = smm::unlinked(&built, &BTreeMap::new());
             let which: Vec<String> = which.into_iter().filter(|e| !s.held.contains_key(e)).collect();
             if which.is_empty() {
-                return Err(ToolError::new(ErrorCode::ProgramFailed, format!("{} doesn't build from its first drafts: {}", split.module, not_built(&built, 0).unwrap_or_default()))
-                    .with_remediation("Build it with native_reasm_hybrid to see all of what it said, and correct or remove the function it names."));
+                return Err(ToolError::new(
+                    ErrorCode::ProgramFailed,
+                    format!("{} doesn't build from its first drafts: {}", split.module, not_built(&built, 0).unwrap_or_default()),
+                )
+                .with_remediation("Build it with native_reasm_hybrid to see all of what it said, and correct or remove the function it names."));
             }
             for e in which {
                 s.held.insert(e, "it uses names nothing in the program defines".into());
@@ -437,7 +446,8 @@ impl Worker {
         let from_source = built["from_c"].as_u64().unwrap_or(0);
         s.next(Stage::Check);
         st::keep(&split.folder, &s)?;
-        let rest = if s.held.is_empty() { String::new() } else { format!(". {} don't build yet, so they are the original's assembly until step 3", s.held.len()) };
+        let rest =
+            if s.held.is_empty() { String::new() } else { format!(". {} don't build yet, so they are the original's assembly until step 3", s.held.len()) };
         Ok(format!("{}: {from_source} functions are built from source{rest}", split.module))
     }
 
@@ -520,7 +530,10 @@ impl Worker {
             st::build_from(&split.folder, &held)?;
             let v = self.hybrid(&split.folder)?;
             if v["built"] != true {
-                return Err(ToolError::new(ErrorCode::ProgramFailed, format!("{} stopped building while looking for what breaks the check: {}", split.module, not_built(&v, 0).unwrap_or_default())));
+                return Err(ToolError::new(
+                    ErrorCode::ProgramFailed,
+                    format!("{} stopped building while looking for what breaks the check: {}", split.module, not_built(&v, 0).unwrap_or_default()),
+                ));
             }
             let (ok, now) = self.check_whole(ws, splits)?.unwrap_or((true, String::new()));
             self.tell(format!("The check {} with {n} of {} drafts of {} from source.", if ok { "passes" } else { "fails" }, all.len(), split.module));
@@ -597,7 +610,10 @@ impl Worker {
         Ok(Some(if mended {
             format!("{}: {} at {:#x} made the check fail and is mended", split.module, d.symbol, d.entry)
         } else {
-            format!("{}: {} at {:#x} makes the check fail and isn't mended yet, so it is the original's assembly until its unit tests show why", split.module, d.symbol, d.entry)
+            format!(
+                "{}: {} at {:#x} makes the check fail and isn't mended yet, so it is the original's assembly until its unit tests show why",
+                split.module, d.symbol, d.entry
+            )
         }))
     }
 
@@ -648,7 +664,9 @@ impl Worker {
             super::swarm::mirror(&base, folder)?;
             super::swarm::rebase_record(&base, folder)?;
             let source = d.source.strip_prefix(&base).map_or_else(|_| d.source.clone(), |r| folder.join(r));
-            let call = |tool: &str, params: Value| engines[lane].call(tool, params, CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted).with_cancel(cancel.clone()));
+            let call = |tool: &str, params: Value| {
+                engines[lane].call(tool, params, CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted).with_cancel(cancel.clone()))
+            };
             let b = Bench { call: &call, folder, module: &split.module, answers };
             let mut own = mend(slot, level, &b, &Draft { source, ..d.clone() }, &Line { stop: &stop, say: &say, spent: &spent })?;
             own.draft = d.clone();
@@ -790,7 +808,11 @@ impl Worker {
     fn tidy_step(&mut self, ws: &Workspace, small: &mut SmallModel, splits: &[Split], split: &Split) -> Result<String, ToolError> {
         let mut s = step_of(&split.folder);
         let folder = split.folder.clone();
-        let movable = st::drafts(&folder).iter().map(|d| d.source.clone()).chain([PathBuf::from("a.cpp")]).all(|p| lookup::language_of(&p.to_string_lossy(), true).is_some_and(|l| l.taken_apart));
+        let movable = st::drafts(&folder)
+            .iter()
+            .map(|d| d.source.clone())
+            .chain([PathBuf::from("a.cpp")])
+            .all(|p| lookup::language_of(&p.to_string_lossy(), true).is_some_and(|l| l.taken_apart));
         if !s.shared {
             if movable && st::has_drafts_files(&folder) {
                 let line = self.share(split, &mut s)?;
@@ -833,12 +855,20 @@ impl Worker {
             s.next(Stage::Check);
             s.passed_with = 0;
             st::keep(&folder, &s)?;
-            return Ok(format!("{}: the check fails on the tidied source, so what breaks it is looked for first: {}", split.module, smm::cut(said.trim(), 300)));
+            return Ok(format!(
+                "{}: the check fails on the tidied source, so what breaks it is looked for first: {}",
+                split.module,
+                smm::cut(said.trim(), 300)
+            ));
         }
         s.next(Stage::Match);
         st::keep(&folder, &s)?;
         let wrote = documents::write_all(&folder, &BTreeMap::new())?;
-        Ok(format!("{}: the tidied source passes the check{}", split.module, if wrote.is_empty() { String::new() } else { format!("; {} say what is where", wrote.join(", ")) }))
+        Ok(format!(
+            "{}: the tidied source passes the check{}",
+            split.module,
+            if wrote.is_empty() { String::new() } else { format!("; {} say what is where", wrote.join(", ")) }
+        ))
     }
 
     /// A round of making functions read as a person would write them. The code the compiler makes of
@@ -851,7 +881,11 @@ impl Worker {
         if left.is_empty() {
             s.readable = true;
             s.sessions.clear();
-            return Ok(format!("{}: every function has been gone over to read as a person would write it; {} still have a decompiler's jumps or casts, as the compiler made other code of them without", split.module, st::rough(&folder).len()));
+            return Ok(format!(
+                "{}: every function has been gone over to read as a person would write it; {} still have a decompiler's jumps or casts, as the compiler made other code of them without",
+                split.module,
+                st::rough(&folder).len()
+            ));
         }
         let jobs: Vec<&st::Rough> = left.iter().take((1 + small.workers.len()) * READABLE_EACH).collect();
         let shared = craft_anything_engine::tools::reasm_tools::shared::text(&folder);
@@ -938,7 +972,11 @@ impl Worker {
             let failed = v["failed"].as_array().map_or(0, Vec::len);
             let not = if failed == 0 { String::new() } else { format!("; {failed} files don't compile whole yet, only function by function") };
             if changed.is_empty() {
-                let own = if alone == 0 { String::new() } else { format!(", with {alone} functions in files of their own because they are other code beside the rest") };
+                let own = if alone == 0 {
+                    String::new()
+                } else {
+                    format!(", with {alone} functions in files of their own because they are other code beside the rest")
+                };
                 return Ok(format!("; compiled whole, the files give the same code{own}{not}"));
             }
             let before = self.scores(folder)?;
@@ -968,7 +1006,9 @@ impl Worker {
         Ok(match self.laid_out(folder) {
             Ok((changed, 0)) => format!(". {changed} files are laid out in LLVM's style, and will be before each commit"),
             Ok((changed, kept)) => {
-                format!(". {changed} files are laid out in LLVM's style, and will be before each commit; {kept} functions keep the layout they had, as the compiler makes other code of them in a new one")
+                format!(
+                    ". {changed} files are laid out in LLVM's style, and will be before each commit; {kept} functions keep the layout they had, as the compiler makes other code of them in a new one"
+                )
             }
             Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
             Err(e) => format!(". The source couldn't be laid out: {}", e.message),
@@ -1087,7 +1127,13 @@ impl Worker {
             let worse = self.worse(folder, &before)?;
             if worse.is_empty() {
                 s.own_copies = own.iter().map(|e| key(*e)).collect();
-                return Ok(format!("{}: {} functions share one of each of {} declarations; {} keep their own copies, as they came out worse without", split.module, done.functions, done.declarations, own.len()));
+                return Ok(format!(
+                    "{}: {} functions share one of each of {} declarations; {} keep their own copies, as they came out worse without",
+                    split.module,
+                    done.functions,
+                    done.declarations,
+                    own.len()
+                ));
             }
             if worse.len() >= before.len() {
                 break;
@@ -1158,7 +1204,8 @@ impl Worker {
         if let Some(e) = error {
             return Err(e);
         }
-        let hurt = if came.undone == 0 { String::new() } else { format!("; {} answers changed what the compiler makes of a function and were put back", came.undone) };
+        let hurt =
+            if came.undone == 0 { String::new() } else { format!("; {} answers changed what the compiler makes of a function and were put back", came.undone) };
         Ok(format!(
             "{}: {} things have real names ({} refused, as the name was taken or none){hurt}; {} functions left to look at",
             split.module,
@@ -1221,7 +1268,9 @@ impl Worker {
                 given = files_in(&v, &known);
                 let said = v["about"].as_object().into_iter().flatten().filter_map(|(f, a)| Some((f.clone(), a.as_str()?.trim().to_string())));
                 about.extend(said.filter(|(f, a)| given.contains_key(f) && !a.is_empty()));
-                Ok(given.is_empty().then(|| "It names no file under src/ with functions of the list. Answer as {\"src/Name.cpp\": [\"0x401000\"]}.".to_string()))
+                Ok(given
+                    .is_empty()
+                    .then(|| "It names no file under src/ with functions of the list. Answer as {\"src/Name.cpp\": [\"0x401000\"]}.".to_string()))
             })?;
             let placed: BTreeSet<u64> = files.values().chain(given.values()).flatten().copied().collect();
             for (f, e) in given {
@@ -1247,7 +1296,13 @@ impl Worker {
             if worse.is_empty() {
                 let rest = before.len().saturating_sub(done.moved.len());
                 documents::write_all(&folder, &about)?;
-                return Ok(format!("{}: {} functions are in {} files by what they do, with {} headers; {rest} keep a file of their own", split.module, done.moved.len(), files.len(), done.headers));
+                return Ok(format!(
+                    "{}: {} functions are in {} files by what they do, with {} headers; {rest} keep a file of their own",
+                    split.module,
+                    done.moved.len(),
+                    files.len(),
+                    done.headers
+                ));
             }
             was.put_back()?;
             if worse.len() >= before.len() {
@@ -1300,7 +1355,9 @@ fn readable_text(r: &st::Rough, shared: &str) -> String {
 /// The function in an answer, with the comment above it.
 fn rewritten(text: &str, r: &st::Rough) -> Result<String, String> {
     let code = smm::code_block(text).ok_or("There was no source in that answer. Give the whole function in one fenced block.")?;
-    let Some(own) = tidy::definition(&code, &r.symbol) else { return Err(format!("That doesn't define {}. Keep its name, and give the whole function.", r.symbol)) };
+    let Some(own) = tidy::definition(&code, &r.symbol) else {
+        return Err(format!("That doesn't define {}. Keep its name, and give the whole function.", r.symbol));
+    };
     let others = craft_anything_engine::tools::reasm_tools::small_model::items(&code).len();
     if others > 1 {
         return Err("Give only the function: what else it uses is declared already.".into());
@@ -1310,7 +1367,9 @@ fn rewritten(text: &str, r: &st::Rough) -> Result<String, String> {
 
 /// The names in an answer; whatever isn't as asked is left out.
 fn names_in(v: &Value) -> tidy::Names {
-    let pairs = |v: &Value| -> BTreeMap<String, String> { v.as_object().into_iter().flatten().filter_map(|(k, n)| Some((k.clone(), n.as_str()?.trim().to_string()))).collect() };
+    let pairs = |v: &Value| -> BTreeMap<String, String> {
+        v.as_object().into_iter().flatten().filter_map(|(k, n)| Some((k.clone(), n.as_str()?.trim().to_string()))).collect()
+    };
     tidy::Names {
         names: pairs(&v["names"]),
         members: v["members"].as_object().into_iter().flatten().map(|(k, m)| (k.clone(), pairs(m))).collect(),
@@ -1332,7 +1391,11 @@ fn grouping_text(module: &str, part: &[(u64, String, Vec<String>, String)], so_f
             format!("{e:#x} {n}{place}{calls}\n")
         })
         .collect();
-    let files = if so_far.is_empty() { String::new() } else { format!("\nFiles named so far, to go on using: {}\n", so_far.keys().cloned().collect::<Vec<_>>().join(", ")) };
+    let files = if so_far.is_empty() {
+        String::new()
+    } else {
+        format!("\nFiles named so far, to go on using: {}\n", so_far.keys().cloned().collect::<Vec<_>>().join(", "))
+    };
     format!(
         "Put the functions of {module} into source files by what they do, as its author would have. They are in the order the original has them, where functions of one file are next to each other; a name in brackets is the file the original's own text says a function is near.\n{files}\n{list}\nAnswer with one ```json block that has every address once: {{\"src/Fire.cpp\": [\"0x401000\", \"0x401040\"]}}. Name each file for its subject, straight under src/, with the extension of the program's language. Files of 5 to 40 functions read best. In the same object, \"about\" says in a few words what each file is about: {{\"about\": {{\"src/Fire.cpp\": \"How fire spreads and burns out\"}}}}."
     )
@@ -1340,13 +1403,21 @@ fn grouping_text(module: &str, part: &[(u64, String, Vec<String>, String)], so_f
 
 /// The files an answer names under src/, with the functions of the list each has.
 fn files_in(v: &Value, known: &BTreeSet<u64>) -> BTreeMap<String, Vec<u64>> {
-    let ok = |f: &str| f.strip_prefix("src/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c))) && lookup::language_of(f, true).is_some_and(|l| l.taken_apart);
+    let ok = |f: &str| {
+        f.strip_prefix("src/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c)))
+            && lookup::language_of(f, true).is_some_and(|l| l.taken_apart)
+    };
     v.as_object()
         .into_iter()
         .flatten()
         .filter(|(f, _)| ok(f))
         .map(|(f, e)| {
-            let entries = e.as_array().into_iter().flatten().filter_map(|a| u64::from_str_radix(a.as_str()?.trim_start_matches("0x"), 16).ok()).filter(|e| known.contains(e));
+            let entries = e
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| u64::from_str_radix(a.as_str()?.trim_start_matches("0x"), 16).ok())
+                .filter(|e| known.contains(e));
             (f.clone(), entries.collect::<Vec<u64>>())
         })
         .filter(|(_, e)| !e.is_empty())
@@ -1371,14 +1442,33 @@ mod tests {
                 return Err(crate::http::status_error("DeepSeek", 402, r#"{"error":{"message":"Insufficient Balance"}}"#));
             }
             let message = Msg { role: crate::model::Speaker::Assistant, blocks: vec![crate::model::Block::Text { text: self.0.remove(0) }] };
-            Ok(crate::model::TurnResult { message, stop: crate::model::StopReason::EndTurn, usage: Usage::default(), model: "scripted".into(), follow_up: None })
+            Ok(crate::model::TurnResult {
+                message,
+                stop: crate::model::StopReason::EndTurn,
+                usage: Usage::default(),
+                model: "scripted".into(),
+                follow_up: None,
+            })
         }
     }
 
     fn slot(answers: &[&str]) -> (ModelSlot, Arc<Mutex<Vec<String>>>) {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let model = Box::new(Scripted(answers.iter().map(|a| (*a).to_string()).collect(), heard.clone()));
-        (ModelSlot { name: "scripted".into(), model, local: true, effort: None, max_turns: 0, context_tokens: 0, compact: None, stall: None, tools: crate::config::ToolList::default() }, heard)
+        (
+            ModelSlot {
+                name: "scripted".into(),
+                model,
+                local: true,
+                effort: None,
+                max_turns: 0,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+                tools: crate::config::ToolList::default(),
+            },
+            heard,
+        )
     }
 
     #[test]
@@ -1392,8 +1482,26 @@ mod tests {
     }
 
     #[test]
+    fn only_the_function_itself_is_taken_from_a_rewrite() {
+        let r = st::Rough {
+            entry: 0x1000,
+            symbol: "Fire_Heat".into(),
+            source: "Fire.cpp".into(),
+            text: "int Fire_Heat(Fire *f) { return *(int *)((int)f + 4); }".into(),
+        };
+        let answer = |c: &str| rewritten(&format!("Here:\n```cpp\n{c}\n```"), &r);
+        assert_eq!(
+            answer("// How hot it is.\nint Fire_Heat(Fire *f)\n{\n    return f->heat;\n}").unwrap(),
+            "// How hot it is.\nint Fire_Heat(Fire *f)\n{\n    return f->heat;\n}"
+        );
+        assert!(answer("int Heat(Fire *f) { return f->heat; }").unwrap_err().contains("Fire_Heat"), "it keeps its name");
+        assert!(answer("struct Fire { int heat; };\nint Fire_Heat(Fire *f) { return f->heat; }").is_err(), "a type of its own could change what others are");
+    }
+
+    #[test]
     fn an_answer_is_read_for_only_what_was_asked() {
-        let v = json_in("Here:\n```json\n{\"src/Fire.cpp\": [\"0x1000\", \"0x9999\"], \"../evil.cpp\": [\"0x1000\"], \"src/a.exe\": [\"0x1000\"]}\n```").unwrap();
+        let v =
+            json_in("Here:\n```json\n{\"src/Fire.cpp\": [\"0x1000\", \"0x9999\"], \"../evil.cpp\": [\"0x1000\"], \"src/a.exe\": [\"0x1000\"]}\n```").unwrap();
         assert_eq!(files_in(&v, &[0x1000].into()), [("src/Fire.cpp".to_string(), vec![0x1000])].into(), "files under src/ with functions of the list");
         let n = names_in(&json!({"names": {"sub_00001000": "Fire_Spread", "x": 3}, "locals": {"0x1000": {"a1": "seconds"}}}));
         assert_eq!(n.names, [("sub_00001000".to_string(), "Fire_Spread".to_string())].into());
@@ -1407,7 +1515,16 @@ mod tests {
         let (lead, _) = slot(&[]);
         let (worker, _) = slot(&["a", "b", "c", "d"]);
         let mut small = SmallModel {
-            slot: lead, level: None, prices: BTreeMap::new(), attempts: 1, workers: vec![worker], out: BTreeSet::new(), workers_level: None, permuter_passes: 0, second: Vec::new(), second_level: None,
+            slot: lead,
+            level: None,
+            prices: BTreeMap::new(),
+            attempts: 1,
+            workers: vec![worker],
+            out: BTreeSet::new(),
+            workers_level: None,
+            permuter_passes: 0,
+            second: Vec::new(),
+            second_level: None,
         };
         let stop = Stop::default();
         let jobs = [1, 2, 3];

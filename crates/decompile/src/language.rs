@@ -167,6 +167,9 @@ impl Habits {
 pub struct Language {
     /// C++: classes, functions told apart by what they take, `extern "C"`.
     pub plus: bool,
+    /// Its compiler takes C++ too, which is written where the program shows it was
+    /// ([`crate::classes::Classes::certain`]).
+    pub both: bool,
     /// How a function that never comes back is declared: what goes before, and after.
     pub never: (&'static str, &'static str),
     /// Takes `__attribute__((aligned))`, and goes by it: data known only as bytes is read a byte
@@ -220,6 +223,7 @@ pub const TO_TEN: &[u16] = &[
 /// What Visual C++ takes as C++.
 pub const VISUAL: Language = Language {
     plus: true,
+    both: false,
     never: ("__declspec(noreturn) ", ""),
     aligns: false,
     ours: "",
@@ -241,6 +245,7 @@ pub const VISUAL: Language = Language {
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
 pub const PLAIN: Language = Language {
     plus: false,
+    both: false,
     never: ("", ""),
     aligns: false,
     ours: "",
