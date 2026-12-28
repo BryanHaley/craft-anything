@@ -72,11 +72,15 @@ pub struct Stages {
     /// Functions that keep their own copies of the shared declarations.
     #[serde(default)]
     pub own_copies: BTreeSet<String>,
-    /// Which part of the tidying is done: shared, named, grouped.
+    /// Which part of the tidying is done: shared, named, readable, grouped.
     #[serde(default)]
     pub shared: bool,
     #[serde(default)]
     pub named: bool,
+    #[serde(default)]
+    pub readable: bool,
+    #[serde(default)]
+    pub grouped: bool,
     /// What the check said when it last failed.
     #[serde(default)]
     pub check_said: String,
@@ -199,13 +203,48 @@ pub fn untested(folder: &Path, s: &Stages, sessions: u32) -> Vec<Draft> {
         .collect()
 }
 
-/// The scores that fell from `before` to `after`, or went: functions a step made worse.
-pub fn fell(before: &BTreeMap<String, u64>, after: &BTreeMap<String, u64>) -> Vec<u64> {
-    before
-        .iter()
-        .filter(|(e, m)| after.get(*e).copied().unwrap_or(0) < **m)
-        .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
-        .collect()
+/// What a build made of a function.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Made {
+    pub matched: u64,
+    pub out_of: u64,
+    /// A print of its instructions and of what they refer to.
+    pub print: String,
+}
+
+/// What a build ([`super::hybrid`]'s result) made of each function, by address (0x…).
+pub fn made(built: &serde_json::Value) -> BTreeMap<String, Made> {
+    let one = |f: &serde_json::Value| {
+        let made = Made { matched: f["matched"].as_u64()?, out_of: f["out_of"].as_u64()?, print: f["print"].as_str().unwrap_or_default().to_string() };
+        Some((f["entry"].as_str()?.to_string(), made))
+    };
+    built["functions"].as_array().into_iter().flatten().filter_map(one).collect()
+}
+
+/// How a step that should change nothing the compiler makes changed something.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// Functions that match less than before, or are gone.
+    pub fell: Vec<u64>,
+    /// Those that match no less and are other code now, or refer to other things: what was known of
+    /// what they do no longer holds. One that came to match in full is what it should be.
+    pub other: Vec<u64>,
+}
+
+pub fn changed(before: &BTreeMap<String, Made>, after: &BTreeMap<String, Made>) -> Changed {
+    let mut out = Changed::default();
+    for (k, was) in before {
+        let Ok(entry) = u64::from_str_radix(k.trim_start_matches("0x"), 16) else { continue };
+        match after.get(k) {
+            Some(now) if now.matched >= was.matched => {
+                if now.print != was.print && now.matched < now.out_of {
+                    out.other.push(entry);
+                }
+            }
+            _ => out.fell.push(entry),
+        }
+    }
+    out
 }
 
 /// The drafts whose source makes a check fail. `passes(n)`: whether it passes with the first `n` of
@@ -252,6 +291,49 @@ pub fn unnamed(folder: &Path) -> Vec<Unnamed> {
         })
         .collect();
     out.sort_by_key(|u| u.entry);
+    out
+}
+
+/// A function whose source still reads as a decompiler wrote it.
+pub struct Rough {
+    pub entry: u64,
+    pub symbol: String,
+    pub source: PathBuf,
+    /// Its definition alone.
+    pub text: String,
+}
+
+/// Lines of a function from which it should say what it does.
+const LONG: usize = 30;
+
+/// Whether a definition reads as a decompiler's: jumps, memory reached through a number made a
+/// pointer, or much code with no word on what it is for.
+fn is_rough(text: &str) -> bool {
+    let code = super::hybrid::strip_comments(text);
+    let jumps = code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w == "goto");
+    let squeezed: String = code.split_whitespace().collect();
+    let through_number = squeezed.contains("*)(int)") || squeezed.contains("*)((int)") || squeezed.contains("*)(*(");
+    jumps || through_number || (text.lines().count() >= LONG && code.trim() == text.trim())
+}
+
+/// The functions built from source that don't read as a person would write them yet.
+pub fn rough(folder: &Path) -> Vec<Rough> {
+    let Ok(Some(rec)) = load_record(folder) else { return Vec::new() };
+    let cpp = super::hybrid::split_is_cpp(folder);
+    let mut out: Vec<Rough> = rec
+        .functions
+        .iter()
+        .filter(|f| f.from == "c")
+        .filter_map(|f| {
+            let source = tidy::source_of(folder, f);
+            super::lookup::language_of(&source.to_string_lossy(), cpp).filter(|l| l.taken_apart)?;
+            let text = std::fs::read_to_string(&source).ok()?;
+            let own = tidy::definition(&text, &f.symbol)?;
+            let text = text[own.start..own.end].to_string();
+            is_rough(&text).then(|| Rough { entry: f.entry, symbol: f.symbol.clone(), source, text })
+        })
+        .collect();
+    out.sort_by_key(|r| r.entry);
     out
 }
 

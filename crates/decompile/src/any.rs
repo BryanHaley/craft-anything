@@ -2,6 +2,7 @@
 //! the result with the original.
 
 use crate::abi::abi;
+use crate::classes::Classes;
 use crate::field::{Form, Order};
 use crate::flow::Code;
 use crate::front::Front;
@@ -20,6 +21,7 @@ use crate::types::Types;
 use crate::visual::Visual;
 use crate::{CHOICES, as_whole, plain, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 #[derive(Debug)]
 pub struct Any {
@@ -29,6 +31,8 @@ pub struct Any {
     front: Front,
     shapes: Shapes,
     visual: Option<Visual>,
+    /// The program's classes, once its source was written as C++.
+    classes: OnceLock<Classes>,
 }
 
 /// The C library's functions that never come back, without the underscores before them.
@@ -171,7 +175,7 @@ impl Any {
         program.own = protos.iter().filter_map(|(a, p)| Some((*a, front.own_arguments(p)?))).collect();
         let shapes = Shapes { protos, ..Shapes::default() };
         let visual = front.abi.visual.then(|| Visual::new(&laid, &language, &program.never));
-        Some(Self { laid, program, language: Language { wide, ..language }, front, shapes, visual })
+        Some(Self { laid, program, language: Language { wide, ..language }, front, shapes, visual, classes: OnceLock::new() })
     }
 
     fn source(&self, entry: u32, lifter: &Lifter, visual: Option<&Visual>) -> Result<(Source, BTreeSet<u32>), String> {
@@ -421,7 +425,21 @@ impl Any {
         if let Some(v) = visual {
             return self.visual_texts(v, all, &sources);
         }
+        let (mut all, mut sources) = (all, sources);
+        let classes = if self.language.plus { crate::classes::find(&self.program, &self.laid.missing, &mut sources) } else { None };
+        if let Some(c) = &classes {
+            for (_, s) in &mut all {
+                if let Ok(s) = s {
+                    c.prepare(s);
+                }
+            }
+            sources = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
+        }
         let mut types = Types::of(&self.program, &sources);
+        if let Some(c) = classes {
+            let _ = self.classes.set(c.clone());
+            types = types.with_classes(c, &sources);
+        }
         types.single = true;
         let texts: BTreeMap<u32, Result<String, String>> =
             all.into_iter().map(|(entry, s)| (entry, s.map(|s| crate::print::print_in(&self.program, &types, &s, &self.language)))).collect();
@@ -556,6 +574,17 @@ impl Any {
         last
     }
 
+    /// The original's address that a compiled name is of. `there` is what the original has in the same
+    /// place, for a class with several constructors.
+    pub fn address_of(&self, name: &str, there: Option<u32>) -> Option<u32> {
+        address_in(name).or_else(|| self.classes.get()?.function(name, there))
+    }
+
+    /// Where a function is in what was made of its source.
+    pub fn made_of(&self, entry: u32, made: &Laid) -> Option<u32> {
+        made.functions.iter().find(|f| self.address_of(&f.name, Some(entry)) == Some(entry)).map(|f| f.at)
+    }
+
     /// Compare what was made for a function with the original.
     pub fn compare(&self, entry: u32, made: &Laid, at: u32, lifter: &Lifter) -> Option<Near> {
         let (ours, theirs) = (Self::instructions(made, at, lifter)?, Self::instructions(&self.laid, entry, lifter)?);
@@ -604,7 +633,7 @@ impl Any {
         }
         // A call of a function in the same file is filled in already, for where that one is.
         for (k, to) in inner_calls(made, at, &ours) {
-            let theirs = made.functions.iter().find(|f| f.at == to).and_then(|f| address_in(&f.name));
+            let theirs = made.functions.iter().find(|f| f.at == to).and_then(|f| self.address_of(&f.name, None));
             let place = entry + k;
             if let Some(to) = theirs {
                 let n = distance(made);
@@ -662,7 +691,8 @@ impl Any {
 
     /// The place in the original that something the made code uses stands for.
     fn place(&self, made: &Laid, x: &Fix, (at, entry): (u32, u32), here: u32, ours: u32, theirs: u32) -> Option<u32> {
-        if let Some(a) = x.name.as_deref().and_then(address_in) {
+        let there = self.laid.fixes.get(&here).map(Fix::to);
+        if let Some(a) = x.name.as_deref().and_then(|n| self.address_of(n, there)) {
             return Some(a.wrapping_add(x.add as u32));
         }
         if let Some(n) = made.missing.get(&x.symbol) {

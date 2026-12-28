@@ -56,6 +56,7 @@ const MAX_PROGRAM: u64 = 1 << 30;
 const EXCERPT: usize = 1_500;
 
 mod first_pass;
+pub mod documents;
 pub mod format;
 pub mod function_tests;
 pub mod headers;
@@ -72,6 +73,7 @@ pub mod shuffle;
 pub mod small_model;
 pub mod stages;
 pub mod tidy;
+pub mod whole_files;
 pub mod whole;
 pub use first_pass::{FIRST_PASS_TOOL, FIRST_SOURCE, FOLDER as FIRST_PASS_FOLDER, first_pass_done, first_source, is_draft};
 pub use library::{LIBRARY, LIBRARY_TOOL, LIBRARY_VERSION, LibraryRecord, library_entries, read_library};
@@ -107,6 +109,8 @@ pub fn specs() -> Vec<ToolSpec> {
     v.extend(function_tests::specs());
     v.extend(tidy::specs());
     v.extend(format::specs());
+    v.extend(whole_files::specs());
+    v.extend(documents::specs());
     v.extend(roadmap::specs());
     v.extend(shuffle::specs());
     v.extend(inside::specs());

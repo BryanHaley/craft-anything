@@ -9,6 +9,7 @@ pub mod asm;
 pub mod bits;
 pub mod bytes;
 pub mod cases;
+pub mod classes;
 pub mod compiler;
 pub mod copies;
 pub mod dated;

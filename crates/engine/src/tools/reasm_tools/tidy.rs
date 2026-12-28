@@ -107,6 +107,9 @@ pub struct GroupParams {
     pub folder: String,
     /// Each file under src/ and its functions' addresses (0x…).
     pub files: BTreeMap<String, Vec<String>>,
+    /// What each file is about, in a few words: a new file starts with it.
+    #[serde(default)]
+    pub about: BTreeMap<String, String>,
 }
 
 fn folder_of(s: &str) -> Result<PathBuf, ToolError> {
@@ -133,9 +136,14 @@ fn put(p: &Path, text: &str) -> Result<(), ToolError> {
     write(p, text.as_bytes())
 }
 
-fn source_of(folder: &Path, f: &Function) -> PathBuf {
+pub(super) fn source_of(folder: &Path, f: &Function) -> PathBuf {
     let p = PathBuf::from(&f.source);
     if p.is_absolute() { p } else { folder.join(p) }
+}
+
+/// Where `symbol` (or a class's member of that name) is defined in `text`.
+pub fn definition(text: &str, symbol: &str) -> Option<Item> {
+    items(text).into_iter().find(|i| i.kind == Kind::Definition && i.key.rsplit("::").next() == Some(symbol))
 }
 
 /// Everything a tidying step may change, as it was.
@@ -157,6 +165,11 @@ impl Snapshot {
             }
         }
         Ok(Snapshot(files, dirs))
+    }
+
+    /// What a file held.
+    pub fn text_of(&self, path: &Path) -> Option<String> {
+        self.0.iter().find(|f| f.0 == path).map(|f| String::from_utf8_lossy(&f.1).into_owned())
     }
 
     pub fn put_back(&self) -> Result<(), ToolError> {
@@ -981,7 +994,7 @@ pub struct Grouped {
 }
 
 /// Move functions into the files named, with what each file's functions use most in its header.
-pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>) -> Result<Grouped, ToolError> {
+pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>, about: &BTreeMap<String, String>) -> Result<Grouped, ToolError> {
     let mut rec = record(folder)?;
     let manifest = load_manifest(folder)?;
     let cpp = super::hybrid::split_is_cpp(folder);
@@ -998,7 +1011,11 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>) -> Result<Groupe
         let target = folder.join(file);
         let mut text = match std::fs::read_to_string(&target) {
             Ok(t) => t,
-            Err(_) => "#include \"../include/context.h\"\n".to_string(),
+            Err(_) => {
+                let mark = lookup::language_of(file, cpp).and_then(|l| l.line_comments.first());
+                let head = about.get(file).zip(mark).map(|(a, m)| format!("{m} {}.\n\n", a.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.')));
+                head.unwrap_or_default() + "#include \"../include/context.h\"\n"
+            }
         };
         if !text.contains(INCLUDE_LINE) {
             let after = text.find("include/context.h\"").and_then(|i| text[i..].find('\n').map(|n| i + n + 1)).unwrap_or(0);
@@ -1044,7 +1061,12 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>) -> Result<Groupe
                 done.left.push((entry, format!("{file} has another {}", c.key)));
                 continue;
             }
-            let new: Vec<&str> = moves.iter().filter(|i| !has.iter().any(|h| h.key == i.key)).map(|i| source[i.start..i.end].trim()).collect();
+            // One the formatter was kept off stays so where it goes.
+            let as_it_is = |i: &Item| {
+                let text = source[i.start..i.end].trim();
+                if super::format::left_alone(&source, i.start) { super::format::guarded(text) } else { text.to_string() }
+            };
+            let new: Vec<String> = moves.iter().filter(|i| !has.iter().any(|h| h.key == i.key)).map(|i| as_it_is(i)).collect();
             // In place of its line for the assembly, or after the rest.
             let stub = asm.get(&entry).and_then(|a| has.iter().find(|h| h.kind == Kind::AsmStub && h.key == *a).cloned());
             let body = new.join("\n\n");
@@ -1223,7 +1245,7 @@ fn native_match_group(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let p: GroupParams = parse_params(params)?;
     let folder = folder_of(&p.folder)?;
     let files = p.files.iter().map(|(f, e)| Ok((f.clone(), e.iter().map(|a| address(a)).collect::<Result<Vec<_>, _>>()?))).collect::<Result<_, ToolError>>()?;
-    let done = group(&folder, &files)?;
+    let done = group(&folder, &files, &p.about)?;
     let left: Vec<Value> = done.left.iter().map(|(e, why)| json!({"entry": format!("{e:#x}"), "why": why})).collect();
     Ok(ToolOutput::Value(json!({
         "summary": format!("Moved {} functions into {} files, with {} headers; {} stay where they were. Build it (native_reasm_hybrid) to see that no score fell.", done.moved.len(), files.len(), done.headers, left.len()),
@@ -1327,7 +1349,7 @@ mod tests {
                 for (e, _, _, place) in super::super::stages::listed(&folder).into_iter().filter(|l| !own.contains(&l.0)) {
                     files.entry(if place.is_empty() || !place.ends_with(".cpp") { "src/Program.cpp".into() } else { place }).or_default().push(e);
                 }
-                let done = group(&folder, &files).unwrap();
+                let done = group(&folder, &files, &BTreeMap::new()).unwrap();
                 println!("{} moved into {} files, {} headers, {} left: {:?}", done.moved.len(), files.len(), done.headers, done.left.len(), done.left.iter().take(6).collect::<Vec<_>>());
             }
             other => panic!("no step {other}"),
@@ -1415,7 +1437,7 @@ mod tests {
         share(&f, &BTreeSet::new()).unwrap();
         let types = text(&f, TYPES).replace("struct Class_20 {", "struct Helper { void Set(Unknown*) { DAT_00004000 = 1; } };\nstruct Class_20 {").replace("struct Class_10;", "struct Unknown;\nstruct Class_10;");
         std::fs::write(f.join(TYPES), types).unwrap();
-        group(&f, &[("src/Fire.cpp".to_string(), vec![0x1000, 0x2000])].into()).unwrap();
+        group(&f, &[("src/Fire.cpp".to_string(), vec![0x1000, 0x2000])].into(), &BTreeMap::new()).unwrap();
         // Nothing uses the helper, so it stays, and what it uses with it.
         assert!(text(&f, TYPES).contains("struct Unknown;") && text(&f, TYPES).contains("extern int DAT_00004000;") && !text(&f, "include/Fire.h").contains("DAT_00004000"), "{}", text(&f, TYPES));
     }
@@ -1425,7 +1447,7 @@ mod tests {
         let (_d, f) = split();
         share(&f, &BTreeSet::new()).unwrap();
         let before = Snapshot::take(&f).unwrap();
-        let done = group(&f, &[("src/Fire.cpp".to_string(), vec![0x2000, 0x1000])].into()).unwrap();
+        let done = group(&f, &[("src/Fire.cpp".to_string(), vec![0x2000, 0x1000])].into(), &BTreeMap::new()).unwrap();
         assert_eq!((done.moved.len(), done.left.len(), done.headers), (2, 0, 1), "{done:?}");
         let fire = text(&f, "src/Fire.cpp");
         assert!(fire.find("Class_10::sub_00001000").unwrap() < fire.find("int sub_00002000").unwrap(), "the program's order: {fire}");

@@ -401,6 +401,9 @@ pub struct Source {
     pub table: Option<u32>,
     /// The constructor of the class its class is built on, which a constructor calls first.
     pub base: Option<Call>,
+    /// Statements at its start that a constructor put inline did, before the object had its own
+    /// table ([`crate::classes`]).
+    pub inherited: usize,
     /// States whose objects are left as plain code, and why.
     pub left: Vec<(usize, &'static str)>,
     /// Labels something jumps to.

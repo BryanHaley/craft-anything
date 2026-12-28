@@ -1,5 +1,6 @@
 //! The source tree as C++ text, each function a file of its own with what it uses declared.
 
+use crate::classes::Is;
 use crate::language::{Language, Own, Places, VISUAL};
 use crate::program::Program;
 use crate::scope::{NEW, assigned};
@@ -9,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+mod classes;
 mod short;
 
 use short::own_change;
@@ -55,6 +57,8 @@ struct Printer<'a> {
     members: BTreeMap<String, String>,
     /// Data declared as the number it is.
     scalars: BTreeMap<u32, Ty>,
+    /// The constructor of a class between the function's and its parent, and where its members end.
+    unseen: Option<(String, i32)>,
 }
 
 pub fn function_name(a: u32) -> String {
@@ -92,6 +96,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         used: RefCell::default(),
         members: BTreeMap::new(),
         scalars: BTreeMap::new(),
+        unseen: None,
     };
     for s in pr.sources() {
         pr.vars.insert(s.entry, t.locals(s));
@@ -431,6 +436,18 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, self.l.attributes));
             }
         }
+        // A class declares those itself.
+        decls.retain(|(k, _), c| !self.is_of(*k & !(1 << 31)).is_some_and(|o| o.1 != Is::Method && !matches!(c.who, Who::At { member: false, .. })));
+        if self.known_classes().is_some() {
+            let known = |c: &Call| self.class_call(c).is_some();
+            let mut cast: Vec<(u32, Vec<Ty>, Ty)> = Vec::new();
+            for (c, types) in calls.iter().filter(|(c, _)| matches!(c.who, Who::Virtual(_)) && !known(c)) {
+                if let Who::Virtual(k) = c.who {
+                    cast.push((k, types.get(1..).unwrap_or(&[]).to_vec(), c.gives));
+                }
+            }
+            self.tables.retain(|t| cast.contains(t));
+        }
         let several = |k: u32| decls.keys().filter(|d| d.0 == k).count() > 1;
         for (key, c) in decls.iter().filter(|d| d.0.0 != self.s.entry && !self.p.known.contains_key(&d.0.0)) {
             let k = &key.0;
@@ -520,7 +537,13 @@ impl<'a> Printer<'a> {
         for n in self.named.borrow().iter() {
             let _ = writeln!(top, "{}struct {n};", self.named_apart(n));
         }
-        for n in used.keys().chain(self.members.keys().filter(|n| !used.contains_key(*n))) {
+        let classes = self.class_texts(&used);
+        // Those name others in turn.
+        let more: String =
+            self.named.borrow().iter().filter(|n| !top.contains(&format!("struct {n};"))).map(|n| format!("{}struct {n};\n", self.named_apart(n))).collect();
+        top.push_str(&more);
+        let own = |n: &&String| !n.starts_with("Class_") || self.known_classes().is_none();
+        for n in used.keys().chain(self.members.keys().filter(|n| !used.contains_key(*n))).filter(own) {
             let _ = writeln!(
                 top,
                 "{}struct {n} {{ {}{}}};",
@@ -529,6 +552,7 @@ impl<'a> Printer<'a> {
                 self.members.get(n).map_or("", |f| f)
             );
         }
+        top.push_str(&classes);
         if self.s.gathered && !copies.contains(&(4 * self.s.params.len() as u32)) {
             top = format!("struct S{0} {{ int w[{1}]; }};\n{top}", 4 * self.s.params.len(), self.s.params.len());
         } else if self.s.gathered {
@@ -656,7 +680,7 @@ impl<'a> Printer<'a> {
 
     /// The function's own class is the one its `this` points to here.
     fn plain(&self) -> bool {
-        self.s.whole == Whole::Plain && self.s.member && !self.s.object && !self.inside && !self.making && !self.ending
+        (self.s.whole == Whole::Plain || self.is_of(self.s.entry).is_some()) && self.s.member && !self.s.object && !self.inside && !self.making && !self.ending
     }
 
     /// An expression as a pointer to a structure.
@@ -669,7 +693,8 @@ impl<'a> Printer<'a> {
             Expr::Var(v) if self.l.wide && !self.inside && self.declared(*v).is_some_and(|k| self.star(k) == self.star(l)) => return self.var(*v),
             Expr::Cast(t, x) if self.l.wide && t.size() == 8 && x.is_address() => return self.ptr(x, l, rank),
             Expr::Call(c) if matches!(c.who, Who::At { at, .. } if self.gives(at, c.gives) == Some(l)) => return self.call(c),
-            Expr::This if self.plain() && self.t.class(self.s.entry) == Some(l) => return "this".to_string(),
+            Expr::This if self.plain() && self.t.class(self.s.entry).is_some_and(|k| k == l || self.derives(k, l)) => return "this".to_string(),
+            Expr::Var(v) if self.declared(*v).is_some_and(|k| self.derives(k, l)) => return self.var(*v),
             Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s, self.l.returns),
             Expr::At(t, a) if t.size() == self.l.word().size() && !t.is_float() => {
                 if let Some((s, _, Some(to))) = self.lvalue(a) {
@@ -717,8 +742,8 @@ impl<'a> Printer<'a> {
         }
         let (vars, more) = self.vars.get(&self.s.entry)?;
         let (l, k) = self.t.within(e, self.s, vars, more)?;
-        let layout = self.layout(l).filter(|x| x.plain.is_none())?;
-        layout.fields.get(&k).filter(|_| k > 0)?;
+        self.layout(l).filter(|x| x.plain.is_none())?;
+        self.t.field(l, more, k).filter(|_| k > 0)?;
         self.full(l);
         Some(format!("&{}->field_{k:x}", self.ptr(from, l, 20)))
     }
@@ -749,7 +774,7 @@ impl<'a> Printer<'a> {
         let (vars, more) = self.vars.get(&self.s.entry)?;
         let (l, k) = self.t.within(a, self.s, vars, more)?;
         let layout = self.layout(l)?;
-        let f = layout.fields.get(&k)?;
+        let f = self.t.field(l, more, k)?;
         if layout.plain.is_some() {
             return (from == a).then(|| (format!("*{}", self.ptr(from, l, 11)), f.ty, None));
         }
@@ -767,6 +792,9 @@ impl<'a> Printer<'a> {
 
     /// The class a member function is declared in.
     fn class(&self, at: u32) -> String {
+        if let Some((_, l)) = self.is_of(at).zip(self.t.class(at)) {
+            return self.full(l);
+        }
         if !self.made.contains_key(&at)
             && (at != self.s.entry || self.plain())
             && let Some(l) = self.t.class(at)
@@ -1148,6 +1176,9 @@ impl<'a> Printer<'a> {
         }
         let rest = s.vars.iter().any(|v| v.role == Role::Rest);
         let params = params.join(", ") + if rest { ", ..." } else { "" };
+        if self.class_function() {
+            return;
+        }
         if s.whole != Whole::Plain {
             let class = format!("C_{:08x}", s.entry);
             let base = s.base.as_ref().and_then(|c| Some((c, key(&c.who)?)));
@@ -1915,6 +1946,9 @@ impl<'a> Printer<'a> {
     }
 
     fn calling(&self, c: &Call, made: bool) -> String {
+        if let Some(text) = self.class_call(c).filter(|_| !made) {
+            return text;
+        }
         let types_of_new = key(&c.who).and_then(|k| self.args.get(&(k, self.arity(c)))).cloned();
         let args = |from: usize| self.passed(c, made, from);
         let me = |class: String| match c.args.first() {

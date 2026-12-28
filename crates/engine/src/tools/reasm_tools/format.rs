@@ -1,13 +1,16 @@
 //! `native_match_format`: a split's source laid out by the formatter its language has, in that
-//! formatter's own standard style (LLVM's, for clang-format).
+//! formatter's own standard style (LLVM's, for clang-format) without the parts of it that do more
+//! than move space.
 //!
 //! The first time writes the style in the split's folder (`.clang-format`), and from then on the
 //! source is laid out again before each commit, so a commit's changes are changes of the code. The
-//! person can edit that file. Layout changes nothing the compiler makes: a file whose code would
-//! come out otherwise is left as it was.
+//! person can edit that file. A file whose words would come out otherwise is left as it was, but
+//! the same words are not always the same instructions: a compiler can go by the line something is
+//! on. So a build has to follow, and a function whose code did change is put back with the
+//! formatter told to keep off it ([`leave`]).
 
 use super::first_pass::FOLDER as DRAFTS;
-use super::hybrid::{SPLIT_ASM_MACRO, load_manifest, split_is_cpp};
+use super::hybrid::{load_manifest, split_is_cpp};
 use super::lookup::{self, Language};
 use super::write;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
@@ -22,9 +25,24 @@ use std::time::Duration;
 pub const FORMAT_TOOL: &str = "native_match_format";
 /// The style file, which is also what says a split's source is kept laid out.
 pub const STYLE: &str = ".clang-format";
-/// LLVM's own style, but for the order of includes: the order of a system's headers matters
-/// (windows.h before those that need it).
-const STYLE_TEXT: &str = "# The program's source is laid out with this before each commit.\nBasedOnStyle: LLVM\nSortIncludes: Never\n";
+/// LLVM's own style, but for what puts lines in another order (a system's headers need theirs:
+/// windows.h before those that use it), adds or takes out anything, or breaks up text
+/// ([`same_code`]); and with longer lines, so fewer statements are broken over several.
+const STYLE_TEXT: &str = "# The program's source is laid out with this before each commit.
+# What is changed from LLVM's style keeps the formatter from doing more than moving space, so that
+# the compiler makes the same instructions.
+BasedOnStyle: LLVM
+ColumnLimit: 120
+SortIncludes: Never
+IncludeBlocks: Preserve
+SortUsingDeclarations: false
+FixNamespaceComments: false
+BreakStringLiterals: false
+ReflowComments: false
+";
+/// What the formatter goes by, around source it leaves as it is.
+const OFF: &str = "// clang-format off";
+const ON: &str = "// clang-format on";
 /// Files given to one run of the formatter.
 const AT_ONCE: usize = 100;
 const TIME: Duration = Duration::from_secs(300);
@@ -33,7 +51,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: FORMAT_TOOL,
         title: "Lay out the source",
-        summary: "In instruction matching, lay out a split's source and headers with clang-format in LLVM's style, and keep it so: from then on it is done again before each commit. Do it once the names are real (native_match_rename). The style is in the split's .clang-format, which the person can edit. Nothing the compiler makes changes. C and C++; other languages' files are left as they are and counted.",
+        summary: "In instruction matching, lay out a split's source and headers with clang-format in LLVM's style, and keep it so: from then on it is done again before each commit. Do it once the names are real (native_match_rename). The style is in the split's .clang-format, which the person can edit. Only space moves, but a compiler can still make other instructions of a function in another layout: build after it (native_reasm_hybrid), and put `// clang-format off` and `// clang-format on` around one whose code changed, with its earlier layout. C and C++; other languages' files are left as they are and counted.",
         beginner: "Tidies how the code is laid out, without changing what it does.",
         toolset: Toolset::Native,
         effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -150,28 +168,48 @@ pub(super) fn squeezed(text: &str, language: &Language) -> String {
     out
 }
 
-/// Text in quotes that the formatter broke over lines, whole again where a split's own macro names
-/// a file.
-fn with_whole_stubs(text: &str) -> String {
-    let open = format!("{SPLIT_ASM_MACRO}(");
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(&open) {
-        let (before, from) = rest.split_at(at);
-        out.push_str(before);
-        let Some(end) = from.find(");") else { break };
-        let name: String = from[open.len()..end].split('"').skip(1).step_by(2).collect();
-        out.push_str(&format!("{open}\"{name}\");"));
-        rest = &from[end + 2..];
-    }
-    out.push_str(rest);
-    out
+/// Whether two layouts are of the same code. Text broken in two is other code: a compiler that keeps
+/// one copy of equal strings needn't know a joined one for the same (ADS 1.2 doesn't, and BioShock's
+/// HackingGame::Render, whose hints are each there twice, came out otherwise for it).
+fn same_code(a: &str, b: &str, language: &Language) -> bool {
+    squeezed(a, language) == squeezed(b, language)
 }
 
-/// Whether two layouts are of the same code: text broken in two reads as one.
-fn same_code(a: &str, b: &str, language: &Language) -> bool {
-    let whole = |t: &str| squeezed(t, language).replace("\"\"", "");
-    whole(a) == whole(b)
+/// Whether the formatter is told to leave what is at `at` in `text`.
+pub(super) fn left_alone(text: &str, at: usize) -> bool {
+    let before = text.get(..at).unwrap_or(text);
+    before.rfind(OFF).is_some_and(|off| before.rfind(ON).is_none_or(|on| on < off))
+}
+
+/// `source`, with the formatter told to leave it.
+pub(super) fn guarded(source: &str) -> String {
+    format!("{OFF}\n{}\n{ON}", source.trim_end())
+}
+
+/// Give functions the layout they had before (`was`), and have the formatter keep it: the compiler
+/// made something else of them in the new one. Those whose definition was found.
+pub fn leave(folder: &Path, was: &super::tidy::Snapshot, entries: &[u64]) -> Result<Vec<u64>, ToolError> {
+    let Some(rec) = super::hybrid::load_record(folder)? else { return Ok(Vec::new()) };
+    let mut done = Vec::new();
+    for f in rec.functions.iter().filter(|f| f.from == "c" && entries.contains(&f.entry)) {
+        let path = super::tidy::source_of(folder, f);
+        let Some(old) = was.text_of(&path) else { continue };
+        let now = std::fs::read_to_string(&path).map_err(|e| ToolError::io(path.display(), e))?;
+        let own = |t: &str| super::tidy::definition(t, &f.symbol);
+        let (Some(a), Some(b)) = (own(&old), own(&now)) else { continue };
+        // A second time, what is around the function matters too, and a draft's file is all its own.
+        let text = if left_alone(&now, b.start) {
+            if !super::first_pass::is_draft(folder, &path) || now.starts_with(OFF) {
+                continue;
+            }
+            format!("{OFF}\n{old}")
+        } else {
+            format!("{}{}{}", &now[..b.start], guarded(&old[a.start..a.end]), &now[b.end..])
+        };
+        write(&path, text.as_bytes())?;
+        done.push(f.entry);
+    }
+    Ok(done)
 }
 
 /// Lay out the split's source at `folder`, writing the style the first time.
@@ -220,16 +258,12 @@ pub fn format(folder: &Path, cancel: &Cancel) -> Result<Formatted, ToolError> {
         if now == *was {
             continue;
         }
-        let whole = with_whole_stubs(&now);
-        if failed.is_some() || !same_code(was, &whole, language) {
+        if failed.is_some() || !same_code(was, &now, language) {
             write(p, was.as_bytes())?;
             done.left.push(p.strip_prefix(folder).unwrap_or(p).display().to_string());
             continue;
         }
-        if whole != now {
-            write(p, whole.as_bytes())?;
-        }
-        done.changed += usize::from(whole != *was);
+        done.changed += 1;
     }
     failed.map_or(Ok(done), Err)
 }
@@ -258,12 +292,11 @@ mod tests {
         let cpp = lookup::language("C++").unwrap();
         let same = |a: &str, b: &str| same_code(a, b, cpp);
         assert!(same("int f(int* a)\n{\n    return *a;\n}\n#define X 1\nint g;", "int f(int *a) { return *a; }\n#define X 1\nint g;"));
-        assert!(same("f(\"one two\");", "f(\"one \"\n  \"two\");"), "text broken over lines is the same text");
+        assert!(!same("f(\"one two\");", "f(\"one \"\n  \"two\");"), "a compiler can tell text broken in two");
         assert!(same("/* one long line */\nint x; // why", "/* one long\n * line */\nint x;"), "comments are no code");
         assert!(same("f(\"/* no */\");", "f(\"/* no */\");") && !same("f(\"/* a */\");", "f(\"/* b */\");"));
         assert!(!same("a - -b", "a--b"));
         assert!(!same("f(\"a b\")", "f(\"ab\")"));
         assert!(!same("#define X 1\nint g;", "#define X 1 int g;"));
-        assert_eq!(with_whole_stubs("INCLUDE_ASM(\"asm/\"\n            \"1.s\");\nint x;\n"), "INCLUDE_ASM(\"asm/1.s\");\nint x;\n");
     }
 }

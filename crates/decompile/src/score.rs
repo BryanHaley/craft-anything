@@ -169,6 +169,11 @@ pub fn compiled_tokens(c: &Compiled) -> Vec<Token> {
 
 /// The address a name made by the decompiler carries.
 pub fn address_in(name: &str) -> Option<u32> {
+    // `sub_00401000__14Class_00402000Fi`, `_ZN14Class_0040200012sub_00401000Ei`: C++ names say what
+    // a function takes too.
+    if let Some(k) = name.find("sub_").filter(|k| name.starts_with("_Z") || name.get(k + 12..k + 14) == Some("__")) {
+        return u32::from_str_radix(name.get(k + 4..k + 12)?, 16).ok();
+    }
     let mut n = name;
     if let Some(r) = n.strip_prefix('?') {
         n = r.trim_start_matches(['?', '0', '1']).split('@').next()?;

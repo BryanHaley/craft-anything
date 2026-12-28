@@ -247,6 +247,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         whole: Whole::Plain,
         table: None,
         base: None,
+        inherited: 0,
         left: Vec::new(),
         notes: BTreeMap::new(),
     };

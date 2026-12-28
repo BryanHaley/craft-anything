@@ -144,6 +144,25 @@ pub struct FunctionScore {
     pub approximate: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_difference: Option<Difference>,
+    /// A print of the rebuild's instructions and of what they refer to: the same for two rebuilds
+    /// whose function does the same with the same things, wherever a linker put it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub print: String,
+    /// Where the same instruction on both sides reads or points to another thing: the instruction
+    /// itself doesn't show it, as addresses are masked. Only where the rebuild keeps the original's data in
+    /// its place ([`score_programs_moved`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elsewhere: Vec<Elsewhere>,
+}
+
+/// An instruction that is the same on both sides and refers to different data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Elsewhere {
+    pub index: usize,
+    #[serde(with = "craft_anything_formats::hex_addr")]
+    pub original: u64,
+    #[serde(with = "craft_anything_formats::hex_addr")]
+    pub rebuild: u64,
 }
 
 /// A pair asked for by the caller: the original's function by address (`0x401000`,
@@ -188,6 +207,9 @@ pub struct Callees {
     /// reaches outside its paired functions, which the linked side knows only as a place, so a
     /// name compares as that place would (`far`, or `addr` in a memory operand).
     pub mixed: bool,
+    /// The rebuild was linked with the original's data where the original has it, so what an
+    /// instruction refers to can be compared by its address.
+    pub data_stays: bool,
 }
 
 /// Which side's functions `tokens` reads.
@@ -934,10 +956,63 @@ fn side(f: &Function, insns: usize) -> Side {
     Side { entry: f.entry, name: f.name.clone(), insns }
 }
 
+/// How much of what an address holds tells it from another.
+const HELD: usize = 32;
+
+/// What is at an address: a string whole, else its first bytes. A constant the compiler keeps is
+/// the same one wherever it is.
+fn held(img: &Image, a: u64) -> Option<Vec<u8>> {
+    let mut b = img.read(a, HELD).or_else(|| img.read(a, 8)).or_else(|| img.read(a, 4))?.to_vec();
+    match b.iter().position(|c| *c == 0) {
+        Some(n) if n >= 4 && b[..n].iter().all(|c| c.is_ascii_graphic() || c.is_ascii_whitespace()) => b.truncate(n + 1),
+        Some(_) => b.truncate(8),
+        None => {}
+    }
+    Some(b)
+}
+
+/// The data each instruction refers to, by the instruction's place in the function.
+fn data_referred(img: &Image, prog: &Program, f: &Function, places: &[u64], callees: &HashMap<u64, usize>) -> BTreeMap<usize, Vec<u64>> {
+    let at: HashMap<u64, usize> = places.iter().enumerate().map(|(k, a)| (*a, k)).collect();
+    let mut out: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    for i in prog.instructions(img, f, true) {
+        let Some(k) = at.get(&i.addr) else { continue };
+        let refs = i.refs.iter().copied().filter(|a| img.is_mapped(*a) && !img.is_exec(*a) && !at.contains_key(a) && !callees.contains_key(a) && !f.contains(*a));
+        let refs: Vec<u64> = refs.filter(|a| flow_target(&i.flow) != Some(*a)).collect();
+        if !refs.is_empty() {
+            out.insert(*k, refs);
+        }
+    }
+    out
+}
+
 /// Score one pair, calls named by `callees`.
 pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Program, &Function), by: PairedBy, callees: &Callees) -> FunctionScore {
-    let a = tokens(original.0, original.1, original.2, callees, Which::Original);
+    let (a, places_a) = placed_tokens(original.0, original.1, original.2, callees, Which::Original);
     let (b, places) = placed_tokens(rebuild.0, rebuild.1, rebuild.2, callees, Which::Rebuild);
+    let (mut elsewhere, mut print) = (Vec::new(), String::new());
+    if callees.data_stays {
+        let theirs = data_referred(original.0, original.1, original.2, &places_a, &callees.original);
+        let ours = data_referred(rebuild.0, rebuild.1, rebuild.2, &places, &callees.rebuild);
+        // What isn't at the same place in both is the rebuild's own copy, told by what it holds.
+        let same = |x: u64, y: u64| x == y || held(original.0, x).is_some_and(|h| Some(h) == held(rebuild.0, y));
+        for (k, _) in a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x == y) {
+            if let (Some(p), Some(q)) = (theirs.get(&k), ours.get(&k))
+                && p.len() == q.len()
+                && let Some((p, q)) = p.iter().zip(q).find(|(p, q)| !same(**p, **q))
+            {
+                elsewhere.push(Elsewhere { index: k, original: *p, rebuild: *q });
+            }
+        }
+        let mut whole = b.join("\n");
+        for (k, list) in &ours {
+            for y in list {
+                let at = if original.0.is_mapped(*y) { format!("{y:x}") } else { format!("{:?}", held(rebuild.0, *y)) };
+                whole.push_str(&format!("\n{k}:{at}"));
+            }
+        }
+        print = craft_anything_evidence::sha256_hex(whole.as_bytes()).chars().take(16).collect();
+    }
     let b = jumps_as_in(&a, &b);
     let mut first = first_difference(&a, &b, Some(rebuild.1.mode));
     if let Some(d) = &mut first {
@@ -954,6 +1029,8 @@ pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Pr
         percent: percent(matched as u64, out_of as u64),
         approximate: !exact || a.len() >= MAX_INSNS || b.len() >= MAX_INSNS,
         first_difference: first,
+        print,
+        elsewhere,
     }
 }
 
@@ -1173,6 +1250,7 @@ pub fn score_programs_moved(
         }
     }
     out.callees.moved(moved);
+    out.callees.data_stays = !moved.is_empty();
     for (side, prog) in [(&out.callees.original, original.1), (&out.callees.rebuild, rebuild.1)] {
         for (entry, id) in side {
             if let Some(f) = prog.functions.get(entry) {
@@ -1202,6 +1280,8 @@ pub fn score_programs_moved(
                     percent: percent(0, n as u64),
                     approximate: false,
                     first_difference: None,
+                    print: String::new(),
+                    elsewhere: Vec::new(),
                 }
             }
         };

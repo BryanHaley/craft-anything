@@ -9,11 +9,13 @@ use super::small_model::{self as smm, Round, SmallModel, Split};
 use super::*;
 use crate::agent::ModelSlot;
 use crate::model::{Effort, Msg, Stop, TurnRequest, Usage};
+use craft_anything_engine::tools::reasm_tools::documents;
 use craft_anything_engine::tools::reasm_tools::format::{self, FORMAT_TOOL};
 use craft_anything_engine::tools::reasm_tools::function_tests::{self, TEST_TOOL};
 use craft_anything_engine::tools::reasm_tools::lookup;
-use craft_anything_engine::tools::reasm_tools::stages::{self as st, Draft, Stage, Stages, key};
+use craft_anything_engine::tools::reasm_tools::stages::{self as st, Changed, Draft, Made, Stage, Stages, key};
 use craft_anything_engine::tools::reasm_tools::tidy::{self, Snapshot};
+use craft_anything_engine::tools::reasm_tools::whole_files::FILES_TOOL;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering as Order};
 
@@ -36,6 +38,10 @@ const ASM_BYTES: usize = 16 * 1024;
 const SOURCE_BYTES: usize = 32 * 1024;
 
 const REPAIR: &str = "You work on one function of a program that is being rebuilt from its machine code. You get the original function's disassembly and the source written for it so far. The original is always right: where the two differ, the source is wrong. Change only what makes it behave otherwise than the original; keep the function's name and what it is given and gives back, as the rest of the program calls it.";
+/// Sessions a function gets to be made readable, and how many functions each model takes a round.
+const READABLE_SESSIONS: u32 = 2;
+const READABLE_EACH: usize = 8;
+const READABLE: &str = "You make the source of a program that was rebuilt from its machine code read as its author would have written it. The compiler must still make exactly the same instructions of it: you change how it is said, never what it does or in what order. Craft Anything compiles each answer and drops one that comes out otherwise.";
 const NAMING: &str = "You give names to the parts of a program that was rebuilt from its machine code, whose names were made up from addresses. You name things for what they do or hold, as the program's author would have, and leave alone what you can't tell.";
 
 /// What a talk with a model is sent through and told.
@@ -360,7 +366,7 @@ impl Worker {
             }
             Stage::Tidy => {
                 for s in &at {
-                    lines.push(self.tidy_step(ws, small, s)?);
+                    lines.push(self.tidy_step(ws, small, &splits, s)?);
                 }
             }
             Stage::Match => {}
@@ -374,7 +380,7 @@ impl Worker {
     /// ([`format`]); why it can't be is said once a run.
     pub(super) fn commit(&mut self, ws: &Workspace, why: &str) {
         for s in smm::splits(ws).iter().filter(|s| format::kept(&s.folder)) {
-            if let Err(e) = self.call(FORMAT_TOOL, json!({"folder": s.folder.display().to_string()}))
+            if let Err(e) = self.laid_out(&s.folder)
                 && self.seen.insert(format!("said:no-format:{}", s.folder.display()))
             {
                 self.tell(format!("{}'s source couldn't be laid out before this commit: {}", s.module, e.message));
@@ -779,8 +785,9 @@ impl Worker {
         Ok(format!("{}: {tested} functions that don't match pass their unit tests{rest}", split.module))
     }
 
-    /// Step 5, a part a round: shared declarations, then names, then files.
-    fn tidy_step(&mut self, ws: &Workspace, small: &mut SmallModel, split: &Split) -> Result<String, ToolError> {
+    /// Step 5, a part a round: shared declarations, then names, then each function's own code, then
+    /// files; and the check on what came of it.
+    fn tidy_step(&mut self, ws: &Workspace, small: &mut SmallModel, splits: &[Split], split: &Split) -> Result<String, ToolError> {
         let mut s = step_of(&split.folder);
         let folder = split.folder.clone();
         let movable = st::drafts(&folder).iter().map(|d| d.source.clone()).chain([PathBuf::from("a.cpp")]).all(|p| lookup::language_of(&p.to_string_lossy(), true).is_some_and(|l| l.taken_apart));
@@ -801,56 +808,272 @@ impl Worker {
             st::keep(&folder, &s)?;
             return Ok(line);
         }
-        let line = if movable { self.group(ws, small, split, &s)? } else { format!("{}: its language's source can't be moved between files here yet, so each function keeps its own file", split.module) };
+        if !s.readable {
+            let line = self.readable(ws, small, split, &mut s)?;
+            st::keep(&folder, &s)?;
+            return Ok(line);
+        }
+        if !s.grouped {
+            let line = if movable {
+                let line = self.group(ws, small, split, &s)?;
+                line + &self.whole_files(&folder)?
+            } else {
+                format!("{}: its language's source can't be moved between files here yet, so each function keeps its own file", split.module)
+            };
+            s.grouped = true;
+            st::keep(&folder, &s)?;
+            return Ok(line);
+        }
+        // A function's code is the same or passes its tests after each part, but tests miss things.
+        let built = self.hybrid(&folder)?;
+        if built["built"] != true {
+            return Err(ToolError::new(ErrorCode::ProgramFailed, format!("{} no longer builds: {}", split.module, not_built(&built, 0).unwrap_or_default())));
+        }
+        if let Some((false, said)) = self.check_whole(ws, splits)? {
+            s.next(Stage::Check);
+            s.passed_with = 0;
+            st::keep(&folder, &s)?;
+            return Ok(format!("{}: the check fails on the tidied source, so what breaks it is looked for first: {}", split.module, smm::cut(said.trim(), 300)));
+        }
         s.next(Stage::Match);
         st::keep(&folder, &s)?;
-        Ok(line)
+        let wrote = documents::write_all(&folder, &BTreeMap::new())?;
+        Ok(format!("{}: the tidied source passes the check{}", split.module, if wrote.is_empty() { String::new() } else { format!("; {} say what is where", wrote.join(", ")) }))
+    }
+
+    /// A round of making functions read as a person would write them. The code the compiler makes of
+    /// each must stay the same to the instruction: one that comes out otherwise is put back.
+    fn readable(&mut self, ws: &Workspace, small: &mut SmallModel, split: &Split, s: &mut Stages) -> Result<String, ToolError> {
+        let folder = split.folder.clone();
+        let had = |s: &Stages, e: u64| s.sessions.get(&key(e)).copied().unwrap_or(0);
+        // The naming's sessions are not these: they start over once it's done.
+        let left: Vec<st::Rough> = st::rough(&folder).into_iter().filter(|r| had(s, r.entry) < READABLE_SESSIONS).collect();
+        if left.is_empty() {
+            s.readable = true;
+            s.sessions.clear();
+            return Ok(format!("{}: every function has been gone over to read as a person would write it; {} still have a decompiler's jumps or casts, as the compiler made other code of them without", split.module, st::rough(&folder).len()));
+        }
+        let jobs: Vec<&st::Rough> = left.iter().take((1 + small.workers.len()) * READABLE_EACH).collect();
+        let shared = craft_anything_engine::tools::reasm_tools::shared::text(&folder);
+        let note = smm::small_model_note(ws).map(|n| format!("\n\nThe person's note: {n}")).unwrap_or_default();
+        let stop = Stop::for_tool(self.stop.clone());
+        let (say, spent) = self.told_to(small);
+        let (done, error) = on_all(small, &jobs, &|_, slot, level, job: &&st::Rough| {
+            let mut given = None;
+            talk(slot, level, READABLE, readable_text(job, &shared) + &note, 2, &Line { stop: &stop, say: &say, spent: &spent }, &mut |text| {
+                Ok(match rewritten(text, job) {
+                    Ok(code) => {
+                        given = Some(code);
+                        None
+                    }
+                    Err(why) => Some(why),
+                })
+            })?;
+            Ok(given)
+        });
+        let was = Snapshot::take(&folder)?;
+        let before = self.scores(&folder)?;
+        let mut put: BTreeMap<u64, (&st::Rough, String)> = BTreeMap::new();
+        for (i, code) in done {
+            *s.sessions.entry(key(jobs[i].entry)).or_default() += 1;
+            if let Some(c) = code.filter(|c| *c != jobs[i].text) {
+                put.insert(jobs[i].entry, (jobs[i], c));
+            }
+        }
+        let mut same = Vec::new();
+        for _ in 0..AGAIN {
+            self.stop.check()?;
+            was.put_back()?;
+            if put.is_empty() {
+                break;
+            }
+            for (r, code) in put.values() {
+                let text = std::fs::read_to_string(&r.source).map_err(|e| ToolError::io(r.source.display(), e))?;
+                let Some(own) = tidy::definition(&text, &r.symbol) else { continue };
+                craft_anything_platform::fs::write_atomic(&r.source, format!("{}{}{}", &text[..own.start], code.trim(), &text[own.end..]).as_bytes())?;
+            }
+            let unlike: BTreeSet<u64> = self.unlike(&folder, &before)?.into_iter().collect();
+            if unlike.is_empty() {
+                same = put.keys().copied().collect();
+                break;
+            }
+            // Another function's source changed nothing here, so without one of these at fault it is all of them.
+            let n = put.len();
+            put.retain(|e, _| !unlike.contains(e));
+            if put.len() == n {
+                put.clear();
+            }
+        }
+        if same.is_empty() {
+            was.put_back()?;
+            self.hybrid(&folder)?;
+        }
+        st::keep(&folder, s)?;
+        if let Some(e) = error {
+            return Err(e);
+        }
+        Ok(format!(
+            "{}: {} functions read better and compile to the same instructions ({} answers didn't, and were put back); {} left to look at",
+            split.module,
+            same.len(),
+            jobs.len() - same.len(),
+            left.len() - jobs.len()
+        ))
+    }
+
+    /// Compile the grouped files whole, as anyone who builds the source will, and give a file of its
+    /// own to each function that is other code beside the others.
+    fn whole_files(&mut self, folder: &Path) -> Result<String, ToolError> {
+        let ask = || self.call(FILES_TOOL, json!({"folder": folder.display().to_string()})).map(result_of);
+        let mut alone = 0;
+        for _ in 0..AGAIN {
+            self.stop.check()?;
+            let v = ask()?;
+            let changed: BTreeMap<u64, String> = v["changed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| Some((u64::from_str_radix(c["entry"].as_str()?.trim_start_matches("0x"), 16).ok()?, c["file"].as_str()?.to_string())))
+                .collect();
+            let failed = v["failed"].as_array().map_or(0, Vec::len);
+            let not = if failed == 0 { String::new() } else { format!("; {failed} files don't compile whole yet, only function by function") };
+            if changed.is_empty() {
+                let own = if alone == 0 { String::new() } else { format!(", with {alone} functions in files of their own because they are other code beside the rest") };
+                return Ok(format!("; compiled whole, the files give the same code{own}{not}"));
+            }
+            let before = self.scores(folder)?;
+            let was = Snapshot::take(folder)?;
+            let names: BTreeMap<u64, String> = st::listed(folder).into_iter().map(|f| (f.0, f.1)).collect();
+            let files: BTreeMap<String, Vec<u64>> = changed
+                .iter()
+                .filter_map(|(e, from)| {
+                    let extension = Path::new(from).extension()?.to_string_lossy().into_owned();
+                    let name: String = names.get(e)?.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+                    Some((format!("src/{name}.{extension}"), vec![*e]))
+                })
+                .collect();
+            let moved = tidy::group(folder, &files, &BTreeMap::new())?.moved.len();
+            if moved == 0 || !self.worse(folder, &before)?.is_empty() {
+                was.put_back()?;
+                self.hybrid(folder)?;
+                return Ok(format!("; {} functions are other code when their file is compiled whole, and couldn't be moved out{not}", changed.len()));
+            }
+            alone += moved;
+        }
+        Ok(format!("; {alone} functions have files of their own because they are other code beside the rest, and there are more"))
     }
 
     /// The source laid out once its names are real, and from then on before each commit.
     fn lay_out(&mut self, folder: &Path) -> Result<String, ToolError> {
-        let before = self.scores(folder)?;
-        let was = Snapshot::take(folder)?;
-        let done = match self.call(FORMAT_TOOL, json!({"folder": folder.display().to_string()})) {
-            Ok(o) => result_of(o),
-            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-            Err(e) => return Ok(format!(". The source couldn't be laid out: {}", e.message)),
-        };
-        let worse = self.worse(folder, &before)?;
-        if !worse.is_empty() {
-            was.put_back()?;
-            let _ = std::fs::remove_file(folder.join(format::STYLE));
-            self.hybrid(folder)?;
-            return Ok(format!(". Laying out the source made {} functions come out worse, so it is as it was", worse.len()));
-        }
-        Ok(format!(". {} files are laid out in LLVM's style, and will be before each commit", done["changed"].as_u64().unwrap_or(0)))
-    }
-
-    /// The scores a build now gives, and which fell from `before`.
-    fn worse(&self, folder: &Path, before: &BTreeMap<String, u64>) -> Result<Vec<u64>, ToolError> {
-        let v = self.hybrid(folder)?;
-        if v["built"] != true {
-            // Those that keep it from building, when it says which; else it could be any.
-            let named = |list: &str| v[list].as_array().into_iter().flatten().filter_map(|f| f.as_str().or_else(|| f["entry"].as_str())).map(str::to_string).collect::<Vec<_>>();
-            let at_fault: Vec<u64> = ["unlinked", "set_aside", "cant_be_c"]
-                .iter()
-                .flat_map(|l| named(l))
-                .filter(|e| before.contains_key(e))
-                .filter_map(|e| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
-                .collect();
-            if !at_fault.is_empty() {
-                return Ok(at_fault);
+        Ok(match self.laid_out(folder) {
+            Ok((changed, 0)) => format!(". {changed} files are laid out in LLVM's style, and will be before each commit"),
+            Ok((changed, kept)) => {
+                format!(". {changed} files are laid out in LLVM's style, and will be before each commit; {kept} functions keep the layout they had, as the compiler makes other code of them in a new one")
             }
-            return Ok(before.keys().filter_map(|k| u64::from_str_radix(k.trim_start_matches("0x"), 16).ok()).collect());
-        }
-        let now: BTreeMap<String, u64> =
-            v["functions"].as_array().into_iter().flatten().filter_map(|f| Some((f["entry"].as_str()?.to_string(), f["matched"].as_u64()?))).collect();
-        Ok(st::fell(before, &now))
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(e) => format!(". The source couldn't be laid out: {}", e.message),
+        })
     }
 
-    fn scores(&self, folder: &Path) -> Result<BTreeMap<String, u64>, ToolError> {
+    /// Lay out the source, build it, and give back their layout to the functions whose code it
+    /// changed. How many files changed, and functions given back theirs. As it was on an error.
+    pub(super) fn laid_out(&self, folder: &Path) -> Result<(u64, usize), ToolError> {
+        let first = !format::kept(folder);
+        let was = Snapshot::take(folder)?;
+        let done = result_of(self.call(FORMAT_TOOL, json!({"folder": folder.display().to_string()}))?);
+        let files = done["changed"].as_u64().unwrap_or(0);
+        if files == 0 {
+            return Ok((0, 0));
+        }
+        let new = Snapshot::take(folder)?;
+        let undo = || -> Result<(), ToolError> {
+            was.put_back()?;
+            if first {
+                let _ = std::fs::remove_file(folder.join(format::STYLE));
+            }
+            Ok(())
+        };
+        let gate = || -> Result<usize, ToolError> {
+            // What there was to compare with is the source before.
+            was.put_back()?;
+            let before = self.scores(folder)?;
+            if before.is_empty() {
+                new.put_back()?;
+                return Ok(0);
+            }
+            new.put_back()?;
+            let mut left: BTreeSet<u64> = BTreeSet::new();
+            for _ in 0..AGAIN {
+                self.stop.check()?;
+                let worse = self.unlike(folder, &before)?;
+                if worse.is_empty() {
+                    return Ok(left.len());
+                }
+                let back = format::leave(folder, &was, &worse)?;
+                if back.is_empty() {
+                    break;
+                }
+                left.extend(back);
+            }
+            Err(ToolError::new(ErrorCode::ProgramFailed, "it made other code of some functions however it was done, so it is as it was"))
+        };
+        match gate() {
+            Ok(n) => Ok((files, n)),
+            Err(e) => {
+                undo()?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Every function a build now makes other code of than `before`, or doesn't make.
+    fn unlike(&self, folder: &Path, before: &BTreeMap<String, Made>) -> Result<Vec<u64>, ToolError> {
+        Ok(match self.compared(folder, before)? {
+            Ok(c) => c.fell.into_iter().chain(c.other).collect(),
+            Err(at_fault) => at_fault,
+        })
+    }
+
+    /// Those a build now makes worse than `before`: their score fell, or they are other code that
+    /// doesn't pass its unit tests.
+    fn worse(&self, folder: &Path, before: &BTreeMap<String, Made>) -> Result<Vec<u64>, ToolError> {
+        let c = match self.compared(folder, before)? {
+            Ok(c) => c,
+            Err(at_fault) => return Ok(at_fault),
+        };
+        let mut out = c.fell;
+        for e in c.other {
+            self.stop.check()?;
+            // One without tests is as good as one that fails them: nothing says it still does the same.
+            match self.call(TEST_TOOL, json!({"folder": folder.display().to_string(), "entry": key(e)})).map(result_of) {
+                Ok(r) if r["passed"] == true => {}
+                Err(x) if x.code == ErrorCode::Cancelled => return Err(x),
+                _ => out.push(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// How a build now differs from `before`, or the functions that keep it from building (all of
+    /// them when it doesn't say which).
+    fn compared(&self, folder: &Path, before: &BTreeMap<String, Made>) -> Result<Result<Changed, Vec<u64>>, ToolError> {
+        let number = |e: &str| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok();
         let v = self.hybrid(folder)?;
-        Ok(v["functions"].as_array().into_iter().flatten().filter_map(|f| Some((f["entry"].as_str()?.to_string(), f["matched"].as_u64()?))).collect())
+        if v["built"] == true {
+            return Ok(Ok(st::changed(before, &st::made(&v))));
+        }
+        let at_fault: Vec<u64> = ["unlinked", "set_aside", "cant_be_c"]
+            .iter()
+            .flat_map(|l| v[l].as_array().into_iter().flatten())
+            .filter_map(|f| f.as_str().or_else(|| f["entry"].as_str()))
+            .filter(|e| before.contains_key(*e))
+            .filter_map(number)
+            .collect();
+        Ok(Err(if at_fault.is_empty() { before.keys().filter_map(|k| number(k)).collect() } else { at_fault }))
+    }
+
+    fn scores(&self, folder: &Path) -> Result<BTreeMap<String, Made>, ToolError> {
+        Ok(st::made(&self.hybrid(folder)?))
     }
 
     fn share(&mut self, split: &Split, s: &mut Stages) -> Result<String, ToolError> {
@@ -883,6 +1106,7 @@ impl Worker {
         let left: Vec<st::Unnamed> = st::unnamed(&folder).into_iter().filter(|u| s.sessions.get(&key(u.entry)).copied().unwrap_or(0) < 2).collect();
         if left.is_empty() {
             s.named = true;
+            s.sessions.clear();
             let more = st::unnamed(&folder);
             let rest: BTreeSet<&String> = more.iter().flat_map(|u| &u.left).collect();
             return Ok(format!("{}: every function has been named; {} made-up names are left that nobody could tell a meaning for", split.module, rest.len()));
@@ -947,7 +1171,7 @@ impl Worker {
     /// Put `given` in at once and build: names change nothing the compiler makes, so one build does
     /// for them all. When a function does come out worse, each half is tried by itself, down to the
     /// answer at fault, which goes in without its members' names or not at all.
-    fn put_names(&self, folder: &Path, before: &BTreeMap<String, u64>, given: &[tidy::Names], came: &mut Named) -> Result<(), ToolError> {
+    fn put_names(&self, folder: &Path, before: &BTreeMap<String, Made>, given: &[tidy::Names], came: &mut Named) -> Result<(), ToolError> {
         if given.is_empty() {
             return Ok(());
         }
@@ -988,12 +1212,15 @@ impl Worker {
         let (say, spent) = self.told_to(small);
         let note = smm::small_model_note(ws).map(|n| format!("\n\nThe person's note: {n}")).unwrap_or_default();
         let level = small.level;
+        let mut about: BTreeMap<String, String> = BTreeMap::new();
         for part in list.chunks(GROUPING) {
             let first = grouping_text(&split.module, part, &files) + &note;
             let mut given: BTreeMap<String, Vec<u64>> = BTreeMap::new();
             talk(&mut small.slot, level, NAMING, first, 2, &Line { stop: &stop, say: &say, spent: &spent }, &mut |text| {
                 let Some(v) = json_in(text) else { return Ok(Some("That isn't one JSON object in a ```json block. Answer with only that.".into())) };
                 given = files_in(&v, &known);
+                let said = v["about"].as_object().into_iter().flatten().filter_map(|(f, a)| Some((f.clone(), a.as_str()?.trim().to_string())));
+                about.extend(said.filter(|(f, a)| given.contains_key(f) && !a.is_empty()));
                 Ok(given.is_empty().then(|| "It names no file under src/ with functions of the list. Answer as {\"src/Name.cpp\": [\"0x401000\"]}.".to_string()))
             })?;
             let placed: BTreeSet<u64> = files.values().chain(given.values()).flatten().copied().collect();
@@ -1015,10 +1242,11 @@ impl Worker {
         let was = Snapshot::take(&folder)?;
         for _ in 0..AGAIN {
             self.stop.check()?;
-            let done = tidy::group(&folder, &files)?;
+            let done = tidy::group(&folder, &files, &about)?;
             let worse: BTreeSet<u64> = self.worse(&folder, &before)?.into_iter().collect();
             if worse.is_empty() {
                 let rest = before.len().saturating_sub(done.moved.len());
+                documents::write_all(&folder, &about)?;
                 return Ok(format!("{}: {} functions are in {} files by what they do, with {} headers; {rest} keep a file of their own", split.module, done.moved.len(), files.len(), done.headers));
             }
             was.put_back()?;
@@ -1053,6 +1281,33 @@ fn naming_text(module: &str, job: &[&st::Unnamed], shared: &str) -> String {
     )
 }
 
+/// What a request to make a function readable shows: it, and the declarations it uses.
+fn readable_text(r: &st::Rough, shared: &str) -> String {
+    let (language, fence) = fence_of(&r.source);
+    let words = lookup::language_of(&r.source.to_string_lossy(), true).map(|l| tidy::words_of(&r.text, l)).unwrap_or_default();
+    let types: String = craft_anything_engine::tools::reasm_tools::small_model::items(shared)
+        .iter()
+        .filter(|i| i.key.rsplit([' ', ':']).next().is_some_and(|n| words.contains(n)))
+        .map(|i| format!("{}\n", &shared[i.start..i.end]))
+        .collect();
+    format!(
+        "What the program declares that this function uses:\n```{fence}\n{}\n```\n\nThe function, in {language}:\n```{fence}\n{}\n```\n\nMake it read as a person would write it:\n- reach memory through the types' members and indexes, not through an address worked out from a number, wherever the declarations have the member;\n- write loops, conditions and early returns in place of jumps to labels;\n- leave out casts and variables that do nothing, and give a number that means something its meaning (a character as 'a', a mask in hexadecimal);\n- put a short comment above it if its name doesn't say all it does, and inside only where the code can't show why.\nKeep its name, its parameters, what it returns, and the order things happen in; use only what is declared. If it reads well already, give it back as it is. Answer with the whole function, and nothing else, in one ```{fence} block.",
+        smm::cut(&types, NAMING_BYTES),
+        smm::cut(&r.text, SOURCE_BYTES)
+    )
+}
+
+/// The function in an answer, with the comment above it.
+fn rewritten(text: &str, r: &st::Rough) -> Result<String, String> {
+    let code = smm::code_block(text).ok_or("There was no source in that answer. Give the whole function in one fenced block.")?;
+    let Some(own) = tidy::definition(&code, &r.symbol) else { return Err(format!("That doesn't define {}. Keep its name, and give the whole function.", r.symbol)) };
+    let others = craft_anything_engine::tools::reasm_tools::small_model::items(&code).len();
+    if others > 1 {
+        return Err("Give only the function: what else it uses is declared already.".into());
+    }
+    Ok(format!("{}{}", &code[..own.start], &code[own.start..own.end]).trim().to_string())
+}
+
 /// The names in an answer; whatever isn't as asked is left out.
 fn names_in(v: &Value) -> tidy::Names {
     let pairs = |v: &Value| -> BTreeMap<String, String> { v.as_object().into_iter().flatten().filter_map(|(k, n)| Some((k.clone(), n.as_str()?.trim().to_string()))).collect() };
@@ -1079,7 +1334,7 @@ fn grouping_text(module: &str, part: &[(u64, String, Vec<String>, String)], so_f
         .collect();
     let files = if so_far.is_empty() { String::new() } else { format!("\nFiles named so far, to go on using: {}\n", so_far.keys().cloned().collect::<Vec<_>>().join(", ")) };
     format!(
-        "Put the functions of {module} into source files by what they do, as its author would have. They are in the order the original has them, where functions of one file are next to each other; a name in brackets is the file the original's own text says a function is near.\n{files}\n{list}\nAnswer with one ```json block that has every address once: {{\"src/Fire.cpp\": [\"0x401000\", \"0x401040\"]}}. Name each file for its subject, straight under src/, with the extension of the program's language. Files of 5 to 40 functions read best."
+        "Put the functions of {module} into source files by what they do, as its author would have. They are in the order the original has them, where functions of one file are next to each other; a name in brackets is the file the original's own text says a function is near.\n{files}\n{list}\nAnswer with one ```json block that has every address once: {{\"src/Fire.cpp\": [\"0x401000\", \"0x401040\"]}}. Name each file for its subject, straight under src/, with the extension of the program's language. Files of 5 to 40 functions read best. In the same object, \"about\" says in a few words what each file is about: {{\"about\": {{\"src/Fire.cpp\": \"How fire spreads and burns out\"}}}}."
     )
 }
 

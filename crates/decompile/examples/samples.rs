@@ -47,7 +47,7 @@ fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[
     let Some(l) = lifter(mode(original)) else { return failed("no processor definition") };
     let language = maker.language(original.processor, flags);
     // Only this front end reads what C++ adds.
-    let plus = cpp && maker.convention() == Some("x86-visual");
+    let plus = cpp && maker.convention() == Some("x86-visual") || std::env::var_os("SAMPLES_CPP").is_some();
     // To see what each is worth: `HABITS=-tails,+rereads`.
     let mut language = language;
     language.plus = plus;
@@ -191,7 +191,7 @@ impl Tries<'_> {
                         Ok(b) => match laid::read(&b).ok().and_then(|l| l.into_iter().next()) {
                             None => d.why = "its object can't be read".into(),
                             Some(m) => {
-                                let at = m.functions.iter().find(|f| craft_anything_decompile::score::address_in(&f.name) == Some(w.entry)).map(|f| f.at);
+                                let at = any.made_of(w.entry, &m);
                                 d.near = at.and_then(|a| any.compare(w.entry, &m, a, l));
                                 if let (Some(a), true) = (at, std::env::var_os("SAMPLES_SHOW").is_some()) {
                                     text.push_str(&beside(&any.laid, w.entry, &m, a, l));

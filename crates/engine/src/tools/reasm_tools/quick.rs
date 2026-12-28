@@ -75,7 +75,7 @@ pub struct Quick {
     cancel: Cancel,
 }
 
-fn within<'a>(prog: &'a Program, img: &Image, name: &str) -> Option<&'a craft_anything_disasm::Function> {
+pub(super) fn within<'a>(prog: &'a Program, img: &Image, name: &str) -> Option<&'a craft_anything_disasm::Function> {
     let at = img.bin.symbols.iter().find(|s| s.defined && s.name == name).map(|s| s.addr);
     at.and_then(|a| prog.functions.get(&a)).or_else(|| insn_match::resolve(prog, name))
 }

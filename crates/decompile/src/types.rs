@@ -4,6 +4,7 @@
 //! read back) point to the same kind of thing. What's read and written through all of them are that
 //! thing's fields, and the member functions called on them are its members.
 
+use crate::classes::Classes;
 use crate::language::Language;
 use crate::program::Program;
 use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
@@ -257,12 +258,15 @@ pub struct Layout {
     pub plain: Option<Ty>,
     /// See [`Ty::bytes`].
     short: bool,
+    /// The class it is ([`crate::classes`]), whose parent's layout has what comes before.
+    pub class: Option<usize>,
+    base: Option<usize>,
 }
 
 impl Layout {
     /// What's at an address nothing looks at.
     fn bytes() -> Self {
-        Self { name: String::new(), fields: BTreeMap::from([(0, Field { ty: Ty::Int(1, true), to: None })]), plain: Some(Ty::Int(1, true)), short: false }
+        Self { name: String::new(), fields: BTreeMap::from([(0, Field { ty: Ty::Int(1, true), to: None })]), plain: Some(Ty::Int(1, true)), ..Self::default() }
     }
 
     /// How a pointer to it is declared.
@@ -276,8 +280,13 @@ impl Layout {
 
     /// Its fields as members of a structure, `most` bytes of them when given.
     pub fn members(&self, layouts: &dyn Fn(usize) -> String, most: Option<i32>, l: &Language) -> String {
+        self.members_from(0, layouts, most, l)
+    }
+
+    /// The same for those from a place on: what comes before is a parent's.
+    pub fn members_from(&self, from: i32, layouts: &dyn Fn(usize) -> String, most: Option<i32>, l: &Language) -> String {
         let mut out = String::new();
-        let mut at = 0;
+        let mut at = from;
         let gap = |from: i32, to: i32| {
             // No arrays of characters: one on the stack gets a check of the return address.
             let mut out = String::new();
@@ -294,7 +303,7 @@ impl Layout {
             }
             out
         };
-        for (k, f) in &self.fields {
+        for (k, f) in self.fields.range(from..) {
             let end = k + f.ty.bytes(self.short) as i32;
             if most.is_some_and(|m| end > m) {
                 break;
@@ -329,7 +338,7 @@ impl Layout {
             Some((0, f)) if fields.len() == 1 && !keep => Some(f.ty),
             _ => None,
         };
-        Self { name, fields, plain, short }
+        Self { name, fields, plain, short, ..Self::default() }
     }
 }
 
@@ -354,6 +363,11 @@ pub struct Types {
     short: bool,
     /// Members of a class, and the layout that is it.
     members: HashMap<u32, usize>,
+    /// The program's classes, where they had to be worked out, and the layout each is.
+    pub classes: Option<Classes>,
+    of_class: Vec<usize>,
+    /// How many arguments each function takes, without the object.
+    pub takes: BTreeMap<u32, usize>,
 }
 
 impl Types {
@@ -631,6 +645,81 @@ impl Types {
         out
     }
 
+    /// With the program's classes, each a layout of its own members: what points to an object of one
+    /// goes by which class it is, not by all that anything reads through pointers like it.
+    pub fn with_classes(mut self, c: Classes, sources: &[Source]) -> Self {
+        let first_of = self.layouts.len();
+        self.of_class = (0..c.list.len()).map(|k| first_of + k).collect();
+        let mut uses = crate::classes::uses_of(&c, sources);
+        // What a member points to was worked out with the rest, where that isn't an object.
+        let mut before: BTreeMap<usize, usize> = BTreeMap::new();
+        for (f, (class, _)) in &c.of {
+            if let Some(l) = self.args.get(&(*f, 0)) {
+                before.entry(*class).or_insert(*l);
+            }
+        }
+        for (k, class) in c.list.iter().enumerate() {
+            let from = class.parent.and_then(|p| c.list[p].size).unwrap_or(if class.table.is_some() { self.word as i32 } else { 0 });
+            let mut own = uses.remove(&k).unwrap_or_default();
+            own.retain(|(at, t), _| *at >= from && class.size.is_none_or(|s| at + t.size() as i32 <= s));
+            let mut l = Layout::of(c.name(k), &own, true, self.short);
+            for (at, f) in &mut l.fields {
+                if f.ty.size() != self.word || f.ty.is_float() {
+                    continue;
+                }
+                let known = || self.layouts.get(*before.get(&k)?)?.fields.get(at)?.to;
+                f.to = c.of_field(k, *at).map(|o| first_of + o).or_else(known);
+            }
+            l.class = Some(k);
+            l.base = class.parent.map(|p| first_of + p);
+            l.plain = None;
+            self.layouts.push(l);
+        }
+        for s in sources {
+            for v in 0..s.vars.len() {
+                if let Some(k) = c.of_var(s.entry, v) {
+                    self.plain.insert((s.entry, v), first_of + k);
+                }
+            }
+            for (k, (_, v)) in s.params.iter().enumerate() {
+                if let Some(o) = v.and_then(|v| c.of_var(s.entry, v)) {
+                    self.args.insert((s.entry, k as u32 + first(s)), first_of + o);
+                }
+            }
+            if let Some(o) = c.given(s.entry) {
+                self.gives.insert(s.entry, first_of + o);
+            }
+            self.takes.insert(s.entry, s.params.len());
+        }
+        for (f, (class, is)) in &c.of {
+            self.args.insert((*f, 0), first_of + class);
+            self.members.insert(*f, first_of + class);
+            // How those in a table are declared is the same in every class.
+            if matches!(is, crate::classes::Is::Virtual(_)) {
+                self.args.retain(|(at, k), _| at != f || *k == 0);
+                self.gives.remove(f);
+            }
+        }
+        self.classes = Some(c);
+        self
+    }
+
+    /// The layout a class is.
+    pub fn layout_of(&self, class: usize) -> Option<usize> {
+        self.of_class.get(class).copied()
+    }
+
+    /// A member of a structure, or of what it's built on.
+    pub fn field<'a>(&'a self, l: usize, more: &'a [Layout], at: i32) -> Option<&'a Field> {
+        let mut l = self.layout(l, more)?;
+        loop {
+            if let Some(f) = l.fields.get(&at) {
+                return Some(f);
+            }
+            l = self.layout(l.base?, more)?;
+        }
+    }
+
     /// What a function gives a pointer to.
     pub fn given(&self, at: u32) -> Option<usize> {
         self.gives.get(&at).copied()
@@ -715,7 +804,7 @@ impl Types {
                     return vars.get(&v).copied();
                 }
                 let (l, k) = self.within(a, s, vars, more)?;
-                self.layout(l, more)?.fields.get(&k)?.to
+                self.field(l, more, k)?.to
             }
             _ => None,
         }

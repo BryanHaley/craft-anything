@@ -1535,7 +1535,7 @@ const FIRST_OBJECTS: &str = "build-first-pass";
 /// Functions set aside with all the compiler said; the rest have its first error (FDNY's 2,500 came
 /// to 11 MB).
 const WHOLE_REASONS: usize = 40;
-const KEPT_VERSION: u32 = 4;
+const KEPT_VERSION: u32 = 5;
 
 /// Whether a function's source is as the first pass wrote it ([`super::first_pass`]).
 fn first_pass(folder: &Path, f: &Function) -> bool {
@@ -1619,13 +1619,11 @@ fn kept_object(folder: &Path, m: &Manifest, rec: &Record, statics: &BTreeMap<u64
     let words = words_of(&text);
     let others: BTreeSet<&str> =
         rec.functions.iter().filter(|g| g.entry != f.entry && g.from == "c" && words.contains(g.symbol.as_str())).map(|g| g.symbol.as_str()).collect();
-    // How it's laid out makes no difference, unless it asks what line it is on.
-    let language = super::lookup::language_of(&f.source, split_is_cpp(folder));
-    let lines = words.contains("__LINE__") || words.contains("assert");
-    let code = |t: &str| language.filter(|_| !lines).map_or_else(|| t.to_string(), |l| super::format::squeezed(t, l));
+    // As it's laid out, too: a compiler can make other code of the same words on other lines
+    // (`__LINE__` and `assert` are only the plainest way), and nobody would see it here.
     // A copy of the split (a small model's tries are built in one) has the same objects.
     let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).map(|s| super::small_model::in_copy(s, folder, Path::new("split"))).collect();
-    let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, f.copies, code(&text), code(&uses)]);
+    let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, f.copies, text, uses]);
     Some(Kept(format!("{FIRST_OBJECTS}/{:x}_{}", f.entry, craft_anything_evidence::sha256_hex(made_of.to_string().as_bytes()))))
 }
 
@@ -2938,6 +2936,7 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
     for f in from_c {
         let p = pairs.iter().find(|p| p.0.entry == f.entry);
         let fs = p.and_then(|p| s.functions.iter().find(|x| x.original.entry == even(p.1)));
+        let elsewhere = fs.map(|x| x.elsewhere.as_slice()).unwrap_or_default();
         let first = fs.and_then(|x| x.first_difference.as_ref()).and_then(|d| {
             let mut v = serde_json::to_value(d).ok()?;
             if !d.later.is_empty() {
@@ -2960,6 +2959,11 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
             "instructions_assembly": fs.map(|x| x.original.insns),
             "instructions_c": fs.and_then(|x| x.rebuild.as_ref().map(|r| r.insns)),
             "first_difference": first,
+            // The same for two builds whose code for it, and what that refers to, is the same.
+            "print": fs.map(|x| &x.print),
+            // Instructions that match and refer to other data than the original's do.
+            "elsewhere": elsewhere.iter().take(4).collect::<Vec<_>>(),
+            "elsewhere_count": elsewhere.len(),
             "calling_convention": convention,
         }));
     }

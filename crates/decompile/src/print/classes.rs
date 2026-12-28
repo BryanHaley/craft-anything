@@ -1,0 +1,269 @@
+//! Classes as they're declared, for a program whose classes were worked out ([`crate::classes`]):
+//! each built on its parent, with the methods its table has, and only its own members.
+
+use super::{Printer, function_name};
+use crate::classes::{Classes, Is};
+use crate::tree::{Bin, Call, Expr, INT, Source, Ty, Who, Whole, each_expr};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+impl<'a> Printer<'a> {
+    pub(super) fn known_classes(&self) -> Option<&'a Classes> {
+        self.t.classes.as_ref()
+    }
+
+    /// What a function is to its class.
+    pub(super) fn is_of(&self, at: u32) -> Option<(usize, Is)> {
+        self.known_classes()?.of.get(&at).copied()
+    }
+
+    /// A method's name in its class.
+    pub(super) fn method_name(&self, at: u32) -> String {
+        match self.is_of(at) {
+            Some((c, Is::Virtual(k))) => self.known_classes().and_then(|x| x.method(c, k)).map_or_else(|| function_name(at), |m| m.0),
+            Some((c, Is::Constructor)) => self.known_classes().map_or_else(String::new, |x| x.name(c)),
+            Some((c, Is::Destructor)) => format!("~{}", self.known_classes().map_or_else(String::new, |x| x.name(c))),
+            _ => function_name(at),
+        }
+    }
+
+    /// Whether what one structure is, another is too.
+    pub(super) fn derives(&self, l: usize, from: usize) -> bool {
+        let class = |l: usize| self.layout(l).and_then(|x| x.class);
+        l != from && class(l).zip(class(from)).is_some_and(|(a, b)| self.known_classes().is_some_and(|c| c.is_a(a, b)))
+    }
+
+    /// The class an expression has the address of.
+    fn class_at(&self, e: &Expr) -> Option<usize> {
+        self.points(e).and_then(|l| self.layout(l)?.class)
+    }
+
+    /// A call that a class says how to write.
+    pub(super) fn class_call(&self, c: &Call) -> Option<String> {
+        let known = self.known_classes()?;
+        let object = |class: usize, e: &Expr| self.ptr(e, self.t.layout_of(class).unwrap_or(0), 20);
+        let given = |from: usize| c.args.iter().skip(from).map(|a| self.as_type(a, INT)).collect::<Vec<_>>().join(", ");
+        match &c.who {
+            Who::New { at, .. } => {
+                let (class, _) = self.is_of(*at)?;
+                self.full(self.t.layout_of(class)?);
+                let args: Vec<String> = c.args.iter().enumerate().map(|(k, a)| self.given_to(*at, k + 1, a)).collect();
+                Some(format!("(int)new {}({})", known.name(class), args.join(", ")))
+            }
+            Who::At { at, member: true, .. } => {
+                let (class, is) = self.is_of(*at)?;
+                let this = object(class, c.args.first()?);
+                let name = known.name(class);
+                self.full(self.t.layout_of(class)?);
+                Some(match is {
+                    Is::Virtual(_) => format!("{this}->{name}::{}({})", self.method_name(*at), given(1)),
+                    Is::Destructor => format!("{this}->{name}::~{name}()"),
+                    Is::Constructor => {
+                        let args: Vec<String> = c.args.iter().enumerate().skip(1).map(|(k, a)| self.given_to(*at, k, a)).collect();
+                        format!("{this}->{name}::{name}({})", args.join(", "))
+                    }
+                    Is::Method => return None,
+                })
+            }
+            Who::Virtual(k) => {
+                if let Some(o) = known.deletes(c) {
+                    let class = self.class_at(o)?;
+                    let slot = *k as usize / 4;
+                    known.list[class].slots.get(slot)?;
+                    return Some(format!("delete {}", object(class, o)));
+                }
+                let class = self.class_at(c.args.first()?)?;
+                let (name, shape) = known.method(class, *k as usize / 4)?;
+                (shape.takes + 1 == c.args.len() && (shape.gives || c.gives == Ty::Void)).then(|| format!("{}->{name}({})", object(class, &c.args[0]), given(1)))
+            }
+            _ => None,
+        }
+    }
+
+    /// An argument as a function takes it.
+    fn given_to(&self, at: u32, k: usize, a: &Expr) -> String {
+        self.arg(at, k, INT).map_or_else(|| self.as_type(a, INT), |l| self.ptr(a, l, 0))
+    }
+
+    /// The parameters of a constructor, as its own source and its callers both declare them.
+    fn constructor_takes(&self, at: u32) -> String {
+        let n = self.t.takes.get(&at).copied().unwrap_or(0);
+        let one = |k: usize| self.arg(at, k, INT).map_or_else(|| "int".to_string(), |l| self.star(l));
+        (1..=n).map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Every class this file uses, those they're built on first, with the constructors it uses.
+    pub(super) fn class_texts(&self, used: &BTreeMap<String, String>) -> String {
+        let Some(known) = self.known_classes() else { return String::new() };
+        let class_named = |n: &str| (0..known.list.len()).find(|c| known.name(*c) == *n);
+        let mut need: BTreeSet<usize> = used.keys().chain(self.members.keys()).filter_map(|n| class_named(n)).collect();
+        need.extend(self.is_of(self.s.entry).map(|o| o.0));
+        let all: BTreeSet<usize> = need.iter().flat_map(|c| known.chain(*c)).collect();
+        let mut order: Vec<usize> = all.into_iter().collect();
+        order.sort_by_key(|c| (known.chain(*c).len(), *c));
+        // Constructors called here, and those whose class's own does.
+        let mut made: BTreeSet<u32> = BTreeSet::new();
+        let mut note = |c: &Call| {
+            if let Who::At { at, .. } | Who::New { at, .. } = c.who
+                && matches!(self.is_of(at), Some((_, Is::Constructor)))
+            {
+                made.insert(at);
+            }
+        };
+        self.s.base.iter().for_each(&mut note);
+        each_expr(&self.s.body, &mut |e| {
+            if let Expr::Call(c) = e {
+                note(c);
+            }
+        });
+        let own = matches!(self.s.whole, Whole::Constructor(_)).then_some(self.s.entry);
+        made.extend(own);
+        let mut out = String::new();
+        for c in order {
+            let (class, name) = (&known.list[c], known.name(c));
+            let Some(l) = self.t.layout_of(c).and_then(|l| self.layout(l)) else { continue };
+            let parent = class.parent.map(|p| known.name(p));
+            let mut body = String::new();
+            for k in 0..class.slots.len() {
+                let theirs = class.parent.and_then(|p| known.list[p].slots.get(k));
+                // One that's as it is in the parent says nothing new.
+                if theirs.is_some_and(|t| *t == class.slots[k]) {
+                    continue;
+                }
+                let end = class.slots[k].is_some_and(|f| matches!(known.of.get(&f), Some((_, Is::Destructor))))
+                    || known.list.iter().any(|x| x.slots.get(k).copied().flatten().is_some_and(|f| matches!(known.of.get(&f), Some((d, Is::Destructor)) if known.is_a(*d, c))));
+                let _ = match known.method(c, k) {
+                    _ if end => write!(body, "virtual ~{name}(); "),
+                    Some((n, s)) => {
+                        write!(body, "virtual {} {n}({}){}; ", if s.gives { "int" } else { "void" }, vec!["int"; s.takes].join(", "), if class.slots[k].is_none() { " = 0" } else { "" })
+                    }
+                    None if theirs.is_some() => Ok(()),
+                    None => write!(body, "virtual void slot_{:x}(); ", 4 * k),
+                };
+            }
+            if class.table.is_none() && class.destructor.is_some() {
+                let _ = write!(body, "~{name}(); ");
+            }
+            for f in made.iter().filter(|f| self.is_of(**f).is_some_and(|o| o.0 == c)) {
+                let _ = write!(body, "{name}({}); ", self.constructor_takes(*f));
+            }
+            // One that has another built on it here, whose constructor isn't called: the compiler
+            // would look for one that takes nothing.
+            body.push_str(self.members.get(&name).map_or("", |m| m));
+            let from = class.parent.and_then(|p| known.list[p].size).unwrap_or(if class.table.is_some() { 4 } else { 0 });
+            let unseen = self.unseen.as_ref().filter(|_| own == self.is_of(self.s.entry).filter(|o| o.0 == c).and(own) && own.is_some());
+            let split = unseen.as_ref().map_or(from, |u| u.1.max(from));
+            let named = |x: usize| self.star(x);
+            if let Some((text, _)) = unseen {
+                let on = parent.as_ref().map_or(String::new(), |p| format!(" : {p}"));
+                let table = if class.parent.is_none() && class.table.is_some() { body.split_inclusive("; ").filter(|d| d.starts_with("virtual")).collect::<String>().replace(&name, &format!("{name}_base")) } else { String::new() };
+                let _ = writeln!(out, "struct {name}_base{on} {{ {table}{}\n{text}}};", l.members_from(from, &named, Some(split), self.l));
+                let _ = writeln!(out, "struct {name} : {name}_base {{ {body}{}}};", l.members_from(split, &named, class.size, self.l));
+                continue;
+            }
+            let on = parent.map_or(String::new(), |p| format!(" : {p}"));
+            let _ = writeln!(out, "struct {name}{on} {{ {body}{}}};", l.members_from(from, &named, class.size, self.l));
+        }
+        out
+    }
+
+    /// Where a constructor sets members before the object has its own table, a class between it and
+    /// its parent did, whose constructor was put inline: that class's constructor, and where its
+    /// members end.
+    fn unseen_base(&mut self, class: usize) -> Option<(String, i32)> {
+        let s = self.s;
+        if s.inherited == 0 || self.is_of(s.entry) != Some((class, Is::Constructor)) {
+            return None;
+        }
+        let (theirs, _) = s.body.split_at(s.inherited.min(s.body.len()));
+        let mut end = 0;
+        let mut reach = |t: Ty, a: &Expr| {
+            if let (Expr::This, k) = split(a) {
+                end = end.max(k + t.size() as i32);
+            }
+        };
+        crate::tree::each_stmt(theirs, &mut |x| {
+            if let crate::tree::Stmt::Store(t, a, ..) = x {
+                reach(*t, a);
+            }
+        });
+        let name = self.known_classes()?.name(class);
+        let params = self.parameters();
+        let out = std::mem::take(&mut self.out);
+        self.variables(&crate::scope::assigned(theirs));
+        self.body(theirs, 1);
+        let text = std::mem::replace(&mut self.out, out);
+        let on = s.base.as_ref().map_or(String::new(), |b| format!(" : {}", self.base_call(b)));
+        Some((format!("{name}_base({params}){on}\n{{\n{text}}}\n"), (end + 3) / 4 * 4))
+    }
+
+    fn base_call(&self, b: &Call) -> String {
+        let Who::At { at, .. } = b.who else { return String::new() };
+        let args: Vec<String> = b.args.iter().enumerate().skip(1).map(|(k, a)| self.given_to(at, k, a)).collect();
+        format!("{}({})", self.is_of(at).and_then(|o| Some(self.known_classes()?.name(o.0))).unwrap_or_default(), args.join(", "))
+    }
+
+    /// The function's own parameters, with their names.
+    fn parameters(&self) -> String {
+        let one = |(k, (t, _)): (usize, &(Ty, Option<crate::tree::Var>))| {
+            format!("{} a{}", self.arg(self.s.entry, k + 1, *t).map_or_else(|| self.l.name(*t).to_string(), |l| self.star(l)), k + 1)
+        };
+        self.s.params.iter().enumerate().map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Write a constructor or destructor, or a method that's in its class's table; `false` when it's
+    /// none of these.
+    pub(super) fn class_function(&mut self) -> bool {
+        let s: &'a Source = self.s;
+        let Some((class, is)) = self.is_of(s.entry).filter(|_| s.member) else { return false };
+        let Some(name) = self.known_classes().map(|c| c.name(class)) else { return false };
+        match is {
+            Is::Constructor => {
+                self.unseen = self.unseen_base(class);
+                let params = self.parameters();
+                let on = match &s.base {
+                    _ if s.inherited > 0 => {
+                        let passed: Vec<String> = (1..=s.params.len()).map(|k| format!("a{k}")).collect();
+                        format!(" : {name}_base({})", passed.join(", "))
+                    }
+                    Some(b) => format!(" : {}", self.base_call(b)),
+                    None => String::new(),
+                };
+                let _ = writeln!(self.out, "\n{name}::{name}({params}){on}\n{{");
+            }
+            Is::Destructor => {
+                let _ = writeln!(self.out, "\n{name}::~{name}()\n{{");
+            }
+            Is::Virtual(k) => {
+                let Some((method, shape)) = self.known_classes().and_then(|c| c.method(class, k)) else { return false };
+                let takes = (0..shape.takes)
+                    .map(|k| {
+                        // One no class but another's looks at has no name here.
+                        if s.params.get(k).is_some_and(|p| p.1.is_some()) { format!("int a{}", k + 1) } else { "int".to_string() }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(self.out, "\n{} {name}::{method}({takes})\n{{", if shape.gives { "int" } else { "void" });
+            }
+            Is::Method => return false,
+        }
+        self.locals();
+        let from = if is == Is::Constructor { s.inherited.min(s.body.len()) } else { 0 };
+        self.body(&s.body[from..], 1);
+        self.out.push_str("}\n");
+        true
+    }
+}
+
+fn split(e: &Expr) -> (&Expr, i32) {
+    match e {
+        Expr::Bin(Bin::Add, a, b) => match &**b {
+            Expr::Num(k, _) => {
+                let (x, j) = split(a);
+                (x, j + *k as i32)
+            }
+            _ => (e, 0),
+        },
+        _ => (e, 0),
+    }
+}

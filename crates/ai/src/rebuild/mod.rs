@@ -1758,7 +1758,7 @@ impl Worker {
         // However the turn ended, keep what it left in the project's history.
         let history = self.engine.session().settings.build.history;
         for s in small_model::splits(ws).iter().filter(|s| craft_anything_engine::tools::reasm_tools::format::kept(&s.folder)) {
-            if let Err(e) = self.call(craft_anything_engine::tools::reasm_tools::format::FORMAT_TOOL, json!({"folder": s.folder.display().to_string()})) {
+            if let Err(e) = self.laid_out(&s.folder) {
                 log::warn!("{}'s source couldn't be laid out before its commit: {}", s.module, e.message);
             }
         }
