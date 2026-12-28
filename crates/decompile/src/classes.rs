@@ -1529,6 +1529,39 @@ mod tests {
     }
 
     #[test]
+    fn a_constructor_that_makes_what_there_is_memory_for_is_one_too() {
+        let none = |o| Expr::bin(o, Expr::Var(0), Expr::num(0));
+        let made = Stmt::Store(INT, field(Expr::Var(0), 8), Expr::num(1), 0);
+        let last = Stmt::Return(Some(Expr::Var(0)));
+        let ask = Stmt::Set(0, call(0x1800, vec![Expr::num(12)]));
+        let mut s = source(0x1500, 1, 0, vec![Stmt::If(none(Bin::Eq), vec![ask], vec![]), Stmt::If(none(Bin::Ne), vec![made.clone()], vec![]), last.clone()]);
+        assert_eq!(asks_for_memory(&s.body, 0), None);
+        one_way(&mut s);
+        assert_eq!(asks_for_memory(&s.body, 0), Some((1, 12, 0x1800)));
+        assert_eq!(s.body[1..], [made, last]);
+    }
+
+    /// C++ deletes an object of a class without a known destructor without a word, and doesn't call it.
+    #[test]
+    fn only_a_class_whose_destructor_is_known_is_deleted_as_one() {
+        let (p, outside) = program(Entries::FromStart);
+        let text = |all: &mut Vec<Source>| {
+            let mut c = find(&p, &outside, all).expect("it has classes");
+            c.apply(&mut all.iter_mut().collect::<Vec<_>>(), false);
+            let types = crate::types::Types::of(&p, all).with_classes(c, all);
+            let s = all.iter().find(|s| s.entry == 0x1600).unwrap();
+            crate::print::print_in(&p, &types, s, &crate::language::Language { plus: true, ..crate::language::PLAIN })
+        };
+        let known = text(&mut sources(Entries::FromStart));
+        assert!(known.contains("virtual ~Class_00002100()") && !known.contains("delete (E"), "{known}");
+        // The parent's still says where one is; the child's was never read.
+        let mut all = sources(Entries::FromStart);
+        all.retain(|s| s.entry != 0x1300);
+        let unknown = text(&mut all);
+        assert!(unknown.contains("delete (E0 *)") && unknown.contains("struct E0 { virtual ~E0(); }"), "{unknown}");
+    }
+
+    #[test]
     fn a_table_of_functions_in_a_structure_can_be_c() {
         let (p, _) = program(Entries::Whole);
         let mut all = sources(Entries::Whole);
