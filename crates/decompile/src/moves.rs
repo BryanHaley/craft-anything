@@ -54,6 +54,9 @@ pub enum Kind {
     Edge,
     /// `c ? a : b` and `!c ? b : a`.
     Flip,
+    /// The address of a part of an object, taken as what the part is built on: null for null, which
+    /// a part never is.
+    Based,
     /// A condition's variable holds the opposite.
     Negate,
     /// A variable that's only used changed is changed first.
@@ -93,9 +96,9 @@ pub enum Kind {
 }
 
 use Kind::{
-    Apart, Both, Choose, Commute, Count, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, Join, LeaveEarly, Merge, Mirror,
-    Negate, OneReturn, OutOfElse, Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Room, Sign, Sooner, Split, Steps, Swap, Turn, TwoReturns, Widen,
-    Within,
+    Apart, Based, Both, Choose, Commute, Count, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, Join, LeaveEarly, Merge,
+    Mirror, Negate, OneReturn, OutOfElse, Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Room, Sign, Sooner, Split, Steps, Swap, Turn, TwoReturns,
+    Widen, Within,
 };
 
 /// Moves on a statement.
@@ -104,7 +107,7 @@ const STATEMENT: &[Kind] = &[
     Reuse, Reload, Split, Steps, Join, Sooner, Within, Count, Room, Apart,
 ];
 /// Moves on an expression.
-const EXPRESSION: &[Kind] = &[Commute, Regroup, Edge, Flip];
+const EXPRESSION: &[Kind] = &[Commute, Regroup, Edge, Flip, Based];
 /// Moves on a variable.
 const VARIABLE: &[Kind] = &[Sign, Widen, Declare, Merge, Negate, Mirror];
 
@@ -176,7 +179,7 @@ pub fn apply(s: &Source, m: Move) -> Done {
     let mut c = s.clone();
     let way = m.way as usize;
     let done = match m.kind {
-        Commute | Regroup | Edge | Flip => expression(&mut c, m.kind, m.at, way),
+        Commute | Regroup | Edge | Flip | Based => expression(&mut c, m.kind, m.at, way),
         Mirror if way == 0 => crate::mirror::place(&mut c, m.at as usize),
         Mirror => None,
         Sign | Widen | Declare | Merge | Negate => variable(&mut c, m.kind, m.at as usize, way),
@@ -666,7 +669,18 @@ fn choose(b: &mut Vec<Stmt>, i: usize, way: usize) -> Option<bool> {
             let (Some(Stmt::Store(t, p, v, n)), Some(Stmt::Store(_, _, w, _))) = (x.pop(), y.pop()) else { return None };
             b.insert(i, Stmt::Store(t, p, pick(c, v, w), n));
         }
-        (0..=4, Stmt::If(..) | Stmt::Set(..) | Stmt::Return(_)) => return Some(false),
+        // What's given back is whether a function put in place said no: its answer is an `int`, looked
+        // at as a `char`.
+        (5, Stmt::If(_, x, y))
+            if y.is_empty()
+                && matches!((&x[..], b.get(i + 1)), ([Stmt::Return(Some(Expr::Num(p, _)))], Some(Stmt::Return(Some(Expr::Num(q, _))))) if (*p == 0 && *q == 1) || (*p == 1 && *q == 0)) =>
+        {
+            let (Stmt::If(c, mut x, _), Stmt::Return(Some(q))) = (b.remove(i), b.remove(i)) else { return None };
+            let Some(Stmt::Return(Some(p))) = x.pop() else { return None };
+            let said = Expr::Cast(Ty::Int(1, true), Box::new(pick(c, q, p)));
+            b.insert(i, Stmt::Return(Some(pick(Expr::bin(Bin::Eq, said, Expr::num(0)), Expr::num(1), Expr::num(0)))));
+        }
+        (0..=5, Stmt::If(..) | Stmt::Set(..) | Stmt::Return(_)) => return Some(false),
         _ => return None,
     }
     Some(true)
@@ -1058,6 +1072,14 @@ fn operate(e: &mut Expr, k: Kind, way: usize, vars: &[Slot]) -> Option<bool> {
         }
         std::mem::swap(a, b);
         **c = std::mem::replace(&mut **c, Expr::num(0)).opposite();
+        return Some(true);
+    }
+    if k == Based {
+        if way > 0 || !matches!(e, Expr::Bin(Bin::Add, x, n) if matches!(**x, Expr::At(..)) && matches!(**n, Expr::Num(1.., _))) || calls(e) > 0 {
+            return None;
+        }
+        let there = Expr::Cast(Ty::Bool, Box::new(e.clone()));
+        *e = Expr::Choose(Box::new(there), Box::new(e.clone()), Box::new(Expr::num(0)));
         return Some(true);
     }
     let float = e.parts().iter().any(|p| p.ty(vars).is_float());

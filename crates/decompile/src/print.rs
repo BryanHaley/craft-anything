@@ -2040,6 +2040,12 @@ impl<'a> Printer<'a> {
                 let own = if s.starts_with('*') { 11 } else { 20 };
                 wrap(s, own)
             }
+            // An address in an object is never null, which the compiler knows of pointers only.
+            Expr::Choose(c, a, b) if matches!(&**c, Expr::Cast(Ty::Bool, x) if *x == *a && matches!(&**a, Expr::Bin(Bin::Add, _, n) if matches!(**n, Expr::Num(..)))) =>
+            {
+                let Expr::Bin(_, x, n) = &**a else { return String::new() };
+                wrap(format!("(char*){} + {} ? {} : {}", self.tight(x), self.e(n, 9), self.e(a, 1), self.e(b, 0)), 0)
+            }
             Expr::Choose(c, a, b) => wrap(format!("{} ? {} : {}", self.e(c, 1), self.e(a, 1), self.e(b, 0)), 0),
             Expr::Step(v, by) => {
                 if let (true, Expr::At(t, a)) = (self.l.short, &**v) {

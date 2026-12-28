@@ -224,13 +224,29 @@ const CHOICES: Choices =
 const LEAKS: &str = "memory given back when a constructor fails";
 
 /// Write each `new` as one, where a state gives its memory back.
-fn news(out: &mut tree::Source, guard: &Guard, entered: &BTreeSet<i32>, left: &mut Vec<(usize, &'static str)>) {
+fn news(out: &mut tree::Source, guard: &Guard, entered: &BTreeSet<i32>, left: &mut Vec<(usize, &'static str)>, visual: bool) {
     let frees: Vec<usize> =
         guard.states.iter().enumerate().filter(|(k, s)| matches!(s.1, Some(Act::Free(_))) && entered.contains(&(*k as i32))).map(|k| k.0).collect();
     if frees.is_empty() {
         return;
     }
-    let tested = |e: &tree::Expr| match e {
+    if visual {
+        let mut body = std::mem::take(&mut out.body);
+        if out.gives.is_some() && scope::nothing_back(&mut body, out) {
+            out.gives = None;
+            scope::no_result(&mut body);
+        }
+        scope::one_way(&mut body);
+        out.body = body;
+    }
+    if scope::allocations(&mut out.body, &tested) >= frees.len() {
+        left.retain(|l| l.1 != LEAKS);
+    }
+}
+
+/// The variable tested, whatever type it's tested as.
+fn tested(e: &tree::Expr) -> Option<tree::Var> {
+    match e {
         tree::Expr::Var(v) => Some(*v),
         tree::Expr::Cast(_, x) => {
             if let tree::Expr::Var(v) = &**x {
@@ -240,9 +256,6 @@ fn news(out: &mut tree::Source, guard: &Guard, entered: &BTreeSet<i32>, left: &m
             }
         }
         _ => None,
-    };
-    if scope::allocations(&mut out.body, &tested) >= frees.len() {
-        left.retain(|l| l.1 != LEAKS);
     }
 }
 
@@ -406,6 +419,25 @@ fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destruc
         out = before;
         passed::group(&mut out, false);
     }
+    // Now that what's passed by value to a constructor is one thing.
+    if deep && out.left.iter().any(|l| l.1 == LEAKS) {
+        let mut body = std::mem::take(&mut out.body);
+        if out.gives.is_some() && scope::nothing_back(&mut body, &out) {
+            out.gives = None;
+            scope::no_result(&mut body);
+        }
+        scope::one_way(&mut body);
+        out.body = body;
+    }
+    if deep && out.left.iter().any(|l| l.1 == LEAKS) && scope::allocations(&mut out.body, &tested) > 0 {
+        let more = out.left.iter().filter(|l| l.1 == LEAKS).count();
+        if more == 1 {
+            out.left.retain(|l| l.1 != LEAKS);
+        }
+    }
+    for v in std::mem::take(&mut out.mirrored) {
+        mirror::place(&mut out, v);
+    }
     if choices.table {
         scope::table(&mut out, |t| !types::slots(&s.program, t).is_empty());
         if deep && !out.idle {
@@ -492,7 +524,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
             continue;
         }
         let mut out = written(s, &x, choices, Some(&guard));
-        news(&mut out, &guard, &entered, &mut left);
+        news(&mut out, &guard, &entered, &mut left, s.program.visual && !s.program.object);
         out.things.retain(|k, _| !skip.contains(k));
         many::parts(&mut out, &guard, &destructors.makers, &skip, |t| choices.table && !types::slots(&s.program, t).is_empty());
         // One that's called for every object there is here wasn't where this function could see it.
@@ -540,7 +572,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
     guard::resolve(&mut x, &guard, &destructors.linked, &(0..guard.states.len()).collect(), &mut BTreeSet::new());
     let mut out = written(s, &x, choices, Some(&guard));
     if objects {
-        news(&mut out, &guard, &entered, &mut left);
+        news(&mut out, &guard, &entered, &mut left, s.program.visual && !s.program.object);
     }
     out.things.clear();
     out.left = left;

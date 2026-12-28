@@ -19,6 +19,9 @@ pub fn scopes(s: &mut Source, visual: bool) -> Result<(), Bad> {
     let n = body.len();
     early(&mut body[..n - usize::from(last.is_some())], &last.unwrap_or(Stmt::Return(None)));
     each_body_mut(&mut body, &mut fall);
+    if visual {
+        each_body_mut(&mut body, &mut arguments_after);
+    }
     let gotos = gotos(&body);
     // Arguments that keep the value they came with.
     let set = assigned(&body);
@@ -102,7 +105,18 @@ pub fn scopes(s: &mut Source, visual: bool) -> Result<(), Bad> {
         let locals: BTreeMap<usize, Var> = s.things.iter().filter_map(|(k, t)| if let Where::Local(v) = t.at { Some((*k, v)) } else { None }).collect();
         each_body_mut(&mut body, &mut |b| sooner(b, &locals));
         each_body_mut(&mut body, &mut |b| temporaries(b, s));
+        // What it gives back is made in place, by a constructor that has another `this`.
+        if !s.object {
+            through(&mut body, &locals);
+        }
         given_back(&mut body, &locals.values().copied().collect());
+        if s.gives.is_some() && nothing_back(&mut body, s) {
+            s.gives = None;
+            no_result(&mut body);
+        }
+        let mut found = Vec::new();
+        each_body_mut(&mut body, &mut |b| in_register(b, &locals, &mut s.vars, &mut found));
+        s.mirrored = found;
     }
     each_body_mut(&mut body, &mut |b| temporaries(b, s));
     if s.object
@@ -140,6 +154,289 @@ fn sooner(b: &mut Vec<Stmt>, locals: &BTreeMap<usize, Var>) {
     }
 }
 
+/// Where an argument passed by value begins, right after what made an object that's noted later,
+/// it begins after the note. The compiler saves where the argument is, which nothing reads.
+fn arguments_after(b: &mut Vec<Stmt>) {
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if matches!(b[i], Stmt::Mark(r, true) if r >= ROOM) {
+            if matches!(b[i + 1], Stmt::Mark(k, true) if k < ROOM) {
+                b.swap(i, i + 1);
+            } else if matches!(&b[i + 1], Stmt::Store(INT, Expr::Local(x, _), Expr::Local(y, 0), _) if x != y) {
+                b.remove(i + 1);
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Whether what the function gives back is what a destructor gives back somewhere: nothing.
+pub fn nothing_back(body: &mut Vec<Stmt>, s: &Source) -> bool {
+    let destroys = |e: &Expr| {
+        let mut e = e;
+        while let Expr::Cast(_, x) = e {
+            e = x;
+        }
+        matches!(e, Expr::Call(c) if matches!((&c.who, &c.args[..]), (Who::At { at, member: true, .. }, [Expr::Local(o, 0)])
+            if s.things.values().any(|t| t.by == *at && t.at == Where::Local(*o))))
+    };
+    let mut found = BTreeSet::new();
+    each_stmt(body, &mut |x| {
+        if let Stmt::Set(v, e) = x
+            && destroys(e)
+        {
+            found.insert(*v);
+        }
+    });
+    let mut given = BTreeSet::new();
+    each_stmt(body, &mut |x| {
+        if let Stmt::Return(Some(e)) = x {
+            e.each(&mut |e| {
+                if let Expr::Var(v) = e {
+                    given.insert(*v);
+                }
+            });
+        }
+    });
+    // Or a byte in a word nothing has set the rest of.
+    let (mut all, mut loose) = (0, 0);
+    each_stmt(body, &mut |x| {
+        if let Stmt::Return(Some(e)) = x {
+            all += 1;
+            loose += usize::from(matches!(e, Expr::Bin(Bin::Or, hi, _) if matches!(&**hi, Expr::Bin(Bin::Shl, x, _) if **x == Expr::num(0))));
+        }
+    });
+    // Or part of a number that's kept whole.
+    let mut whole = BTreeSet::new();
+    each_stmt(body, &mut |x| {
+        if let Stmt::Store(INT, _, Expr::Var(v), _) = x {
+            whole.insert(*v);
+        }
+    });
+    let mut part = false;
+    each_stmt(body, &mut |x| part |= matches!(x, Stmt::Return(Some(Expr::Cast(Ty::Int(1, _), v))) if matches!(&**v, Expr::Var(v) if whole.contains(v))));
+    let mut direct = false;
+    each_stmt(body, &mut |x| direct |= matches!(x, Stmt::Return(Some(e)) if destroys(e)));
+    if (found.is_empty() || !found.is_subset(&given)) && (all == 0 || loose < all) && !direct && !part {
+        return false;
+    }
+    each_body_mut(body, &mut |b| {
+        let mut i = 0;
+        while i < b.len() {
+            if matches!(&b[i], Stmt::Return(Some(e)) if destroys(e))
+                && let Stmt::Return(Some(e)) = std::mem::replace(&mut b[i], Stmt::Return(None))
+            {
+                b.insert(i, Stmt::Do(e));
+                i += 1;
+            }
+            i += 1;
+        }
+        for x in b {
+            if matches!(x, Stmt::Set(v, e) if found.contains(v) && destroys(e))
+                && let Stmt::Set(_, e) = std::mem::replace(x, Stmt::Break)
+            {
+                *x = Stmt::Do(e);
+            }
+        }
+    });
+    true
+}
+
+/// What a variable and a place in memory hold while an object is made: the same number, the same
+/// value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Held(Option<usize>, Option<usize>);
+
+struct Holds<'a> {
+    v: Var,
+    place: &'a Expr,
+    object: Var,
+    /// Every value seen that's always the same.
+    known: Vec<Expr>,
+    /// How many others.
+    others: usize,
+}
+
+impl Holds<'_> {
+    fn new_value(&mut self) -> Option<usize> {
+        self.others += 1;
+        Some(1000 + self.others)
+    }
+
+    fn value(&mut self, e: &Expr, now: Held) -> Option<usize> {
+        match e {
+            Expr::Var(v) if *v == self.v => now.0,
+            Expr::At(INT, p) if **p == *self.place => now.1,
+            Expr::Num(..) | Expr::Global(_) => Some(self.known.iter().position(|k| k == e).unwrap_or_else(|| {
+                self.known.push(e.clone());
+                self.known.len() - 1
+            })),
+            _ => self.new_value(),
+        }
+    }
+
+    fn list(&mut self, b: &[Stmt], mut now: Held) -> Option<Held> {
+        for s in b {
+            let one = std::slice::from_ref(s);
+            let calls = count(one, |e| matches!(e, Expr::Call(_) | Expr::Made(..))) > 0;
+            match s {
+                Stmt::Set(v, e) if *v == self.v => {
+                    now.0 = self.value(e, now);
+                    if calls && touches(s, self.object) {
+                        now.1 = None;
+                    }
+                }
+                Stmt::Store(INT, at, e, _) if at == self.place && !calls => now.1 = self.value(e, now),
+                Stmt::If(c, x, y) if count(&[Stmt::Do(c.clone())], |e| matches!(e, Expr::Call(_) | Expr::Made(..))) == 0 => {
+                    let (x, y) = (self.list(x, now)?, self.list(y, now)?);
+                    now = match (x, y) {
+                        (x, y) if x == y => x,
+                        (Held(Some(a), Some(b)), Held(Some(c), Some(d))) if a == b && c == d => {
+                            let n = self.new_value();
+                            Held(n, n)
+                        }
+                        (x, y) => Held(x.0.filter(|a| y.0 == Some(*a)), x.1.filter(|a| y.1 == Some(*a))),
+                    };
+                }
+                Stmt::Set(..) | Stmt::Store(..) | Stmt::Do(_) => {
+                    if calls && touches(s, self.object) || matches!(s, Stmt::Store(_, at, ..) if touches(&Stmt::Do(at.clone()), self.object)) {
+                        now.1 = None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(now)
+    }
+}
+
+/// The compiler keeps in a register what it put in an object while making it, and goes on with
+/// that. What comes after the object is there looks in the object.
+fn in_register(b: &mut Vec<Stmt>, locals: &BTreeMap<usize, Var>, vars: &mut Vec<Slot>, found: &mut Vec<Var>) {
+    let mut i = 0;
+    while i < b.len() {
+        let Stmt::Mark(k, true) = b[i] else {
+            i += 1;
+            continue;
+        };
+        i += 1;
+        let Some(o) = locals.get(&k).copied() else { continue };
+        let at = i - 1;
+        // What makes the object, as far as it's all here.
+        let start = b[..at].iter().rposition(|s| matches!(s, Stmt::Mark(..) | Stmt::Label(_) | Stmt::Scope(..)) || leaves(s)).map_or(0, |n| n + 1);
+        let Some(first) = b[start..at].iter().position(|s| touches(s, o)).map(|n| n + start) else { continue };
+        let mut stored: BTreeSet<(Var, i32)> = BTreeSet::new();
+        each_stmt(&b[first..at], &mut |s| {
+            if let Stmt::Store(INT, Expr::Local(x, c), Expr::Var(v), _) = s
+                && *x == o
+            {
+                stored.insert((*v, *c));
+            }
+        });
+        for (v, c) in stored {
+            let Some(from) = b[start..at].iter().rposition(|s| matches!(s, Stmt::Set(w, _) if *w == v)).map(|n| n + start) else { continue };
+            let after = count(&b[at..], |e| *e == Expr::Var(v)) > 0;
+            if !after || vars.get(v).is_none_or(|s| s.role != Role::Local) {
+                continue;
+            }
+            let place = Expr::Local(o, c);
+            let mut holds = Holds { v, place: &place, object: o, known: Vec::new(), others: 0 };
+            let same = holds.list(&b[first.min(from)..at], Held(None, None));
+            if !matches!(same, Some(Held(Some(x), Some(y))) if x == y) {
+                continue;
+            }
+            let new = vars.len();
+            vars.push(vars[v].clone());
+            let mut make: Vec<Stmt> = b[from..at].to_vec();
+            crate::tree::each_body_mut(&mut make, &mut |l| {
+                for s in l {
+                    if let Stmt::Set(w, _) = s
+                        && *w == v
+                    {
+                        *w = new;
+                    }
+                }
+            });
+            each_expr_mut(&mut make, &mut |e| {
+                if *e == Expr::Var(v) {
+                    *e = Expr::Var(new);
+                }
+            });
+            // What it had last isn't needed any more.
+            if let Some(n) = make.iter().rposition(|s| uses(std::slice::from_ref(s), new)) {
+                for l in make[n].bodies_mut() {
+                    while matches!(l.last(), Some(Stmt::Set(w, Expr::Num(..) | Expr::Global(_))) if *w == new) {
+                        l.pop();
+                    }
+                }
+            }
+            b.splice(from..at, make);
+            b.insert(at + 1, Stmt::Set(v, Expr::At(INT, Box::new(place))));
+            found.push(v);
+        }
+    }
+}
+
+/// What's done with a new object through what the call that made it gave back, and never by its
+/// own name, is done by a function of the object's, put in place.
+fn through(body: &mut Vec<Stmt>, locals: &BTreeMap<usize, Var>) {
+    let mut steps = 0;
+    let mut used: BTreeMap<Var, usize> = BTreeMap::new();
+    each_stmt(body, &mut |s| {
+        if let Stmt::Then(k, _) = s {
+            steps = steps.max(k + 1);
+        }
+        if let Stmt::Set(v, _) = s {
+            *used.entry(*v).or_default() += 1;
+        }
+    });
+    each_expr(body, &mut |e| {
+        if let Expr::Var(v) | Expr::Local(v, _) = e {
+            *used.entry(*v).or_default() += 1;
+        }
+    });
+    each_body_mut(body, &mut |b| {
+        let mut i = 0;
+        while i < b.len() {
+            i += 1;
+            let at = i - 1;
+            let Stmt::Set(v, Expr::Call(c)) = &b[at] else { continue };
+            let (v, c) = (*v, c.clone());
+            let Some((k, o)) = locals.iter().find(|(_, o)| matches!(c.who, Who::At { .. }) && makes(&c, **o)).map(|(k, o)| (*k, *o)) else { continue };
+            let Some(up) = b[at..].iter().position(|s| *s == Stmt::Mark(k, true)).map(|n| n + at) else { continue };
+            let Some(down) = b[up..].iter().position(|s| *s == Stmt::Mark(k, false)).map(|n| n + up) else { continue };
+            if !b[at + 1..up].iter().all(|s| matches!(s, Stmt::Set(..))) || c.args.iter().any(|a| uses(&[Stmt::Do(a.clone())], v)) {
+                continue;
+            }
+            let mut inner: Vec<Stmt> = b[at + 1..down].iter().filter(|s| **s != Stmt::Mark(k, true)).cloned().collect();
+            if inner.iter().any(|s| touches(s, o) || leaves(s)) || count(&inner, |e| matches!(e, Expr::Made(..))) > 0 {
+                continue;
+            }
+            // Twice or more: what's used once is part of that expression.
+            let times = count(&inner, |e| *e == Expr::Var(v));
+            let all = |v: Var, list: &[Stmt]| {
+                let mut n = count(list, |e| matches!(e, Expr::Var(w) | Expr::Local(w, _) if *w == v));
+                each_stmt(list, &mut |s| n += usize::from(matches!(s, Stmt::Set(w, _) if *w == v)));
+                n
+            };
+            if times < 2 || used.get(&v) != Some(&(times + 1)) || assigned(&inner).iter().any(|w| used.get(w) != Some(&all(*w, &inner))) {
+                continue;
+            }
+            inside(&mut inner, |e| (*e == Expr::Var(v)).then_some(Expr::This));
+            let mut c = c;
+            if c.args.first() != Some(&Expr::Local(o, 0)) || !matches!(c.who, Who::At { member: true, .. }) {
+                c.args.remove(room(&c).unwrap_or(0));
+            } else if let Some(a) = c.args.first_mut() {
+                *a = NEW;
+            }
+            let call = Call { who: Who::Then(steps), args: vec![Expr::Made(k, c)], gives: INT, varargs: false, returns: true, addr: 0 };
+            b.splice(at..=down, [Stmt::Then(steps, inner), Stmt::Do(Expr::Call(Box::new(call)))]);
+            steps += 1;
+        }
+    });
+}
+
 /// What a call gives back that makes an object is where the object is.
 fn given_back(body: &mut Vec<Stmt>, locals: &BTreeSet<Var>) {
     let mut sets: BTreeMap<Var, usize> = BTreeMap::new();
@@ -149,7 +446,9 @@ fn given_back(body: &mut Vec<Stmt>, locals: &BTreeSet<Var>) {
             let Stmt::Set(v, e) = s else { continue };
             *sets.entry(*v).or_default() += 1;
             let Expr::Call(c) = e else { continue };
-            let Some(o) = locals.iter().find(|o| makes(c, **o)) else { continue };
+            let Some(o) = locals.iter().find(|o| makes(c, **o) || (matches!(c.who, Who::Virtual(_)) && c.args.get(1) == Some(&Expr::Local(**o, 0)))) else {
+                continue;
+            };
             // Noted as there right after, but for what's only worked out.
             let noted = b[i + 1..].iter().find(|s| !matches!(s, Stmt::Set(..))).is_some_and(|s| matches!(s, Stmt::Mark(_, true)));
             if noted && !b[..i].iter().any(|s| touches(s, *o)) {
@@ -428,9 +727,19 @@ fn allocation(b: &mut Vec<Stmt>, i: usize, tested: &dyn Fn(&Expr) -> Option<Var>
     };
     let (make, none) = if some { (yes, no) } else { (no, yes) };
     let (last, before) = make.split_last()?;
+    let zero = |s: &Stmt, v: Var| matches!(s, Stmt::Set(w, Expr::Num(0, _)) if *w == v);
+    let none_back = |s: Option<&Stmt>| matches!(s, Some(Stmt::Return(Some(Expr::Num(0, _)))));
     let (into, call) = match last {
-        Stmt::Set(v, e) => (Some(*v), e),
-        Stmt::Do(e) => (None, e),
+        Stmt::Set(v, e) => (Into::Var(*v), e),
+        // The object is where the memory was.
+        Stmt::Do(e) if matches!(none.as_slice(), [s] if zero(s, p)) => (Into::Var(p), e),
+        Stmt::Do(e) => (Into::Nothing, e),
+        Stmt::Return(Some(e)) if none.is_empty() && none_back(b.get(i + 1)) || matches!(none.as_slice(), [s] if none_back(Some(s))) => {
+            (Into::Back(none.is_empty()), e)
+        }
+        Stmt::Store(t, at, e, n) if matches!(none.as_slice(), [Stmt::Store(u, to, Expr::Num(0, _), _)] if t == u && at == to) => {
+            (Into::Place(*t, at.clone(), *n), e)
+        }
         _ => return None,
     };
     let call = match call {
@@ -444,7 +753,12 @@ fn allocation(b: &mut Vec<Stmt>, i: usize, tested: &dyn Fn(&Expr) -> Option<Var>
     }
     // What's worked out for the constructor becomes its arguments.
     let mut args: Vec<Stmt> = call.args.iter().skip(1).map(|a| Stmt::Do(a.clone())).collect();
+    let mut passed = Vec::new();
     for s in before.iter().rev() {
+        if matches!(s, Stmt::Pass(..)) && !uses(std::slice::from_ref(s), p) {
+            passed.insert(0, s.clone());
+            continue;
+        }
         let Stmt::Set(v, e) = s else { return None };
         if count(&args, |x| *x == Expr::Var(*v)) != 1 || uses(&b[i + 1..], *v) {
             return None;
@@ -455,20 +769,36 @@ fn allocation(b: &mut Vec<Stmt>, i: usize, tested: &dyn Fn(&Expr) -> Option<Var>
             }
         });
     }
-    if uses(&args, p) || into != Some(p) && uses(&b[i + 1..], p) {
+    if uses(&args, p) || !matches!(into, Into::Var(v) if v == p) && uses(&b[i + 1..], p) {
         return None;
     }
+    // The compiler saves where the memory is for the clean-up, or has it where the object goes.
+    let mut gone = Vec::new();
+    let mut k = i;
+    while k > 0 {
+        let saves = match &b[k - 1] {
+            Stmt::Store(INT, Expr::Local(..), Expr::Var(v), _) => *v == p,
+            Stmt::Set(w, Expr::Var(v)) => *v == p && matches!(into, Into::Var(x) if x == *w) && *w != p,
+            _ => false,
+        };
+        if !saves {
+            break;
+        }
+        k -= 1;
+        gone.push(k);
+    }
     // The memory, and nothing in place of the object when there's none.
-    let k = b[..i].iter().rposition(|s| uses(std::slice::from_ref(s), p))?;
+    let k = b[..k].iter().rposition(|s| uses(std::slice::from_ref(s), p))?;
     let Stmt::Set(_, Expr::Call(from)) = &b[k] else { return None };
     let (Who::At { at: by, member: false, .. }, [Expr::Num(size, _)]) = (&from.who, from.args.as_slice()) else { return None };
-    let zero = |s: &Stmt, v: Var| matches!(s, Stmt::Set(w, Expr::Num(0, _)) if *w == v);
-    let mut gone = vec![k];
-    match (into, none.as_slice()) {
-        (None, []) => {}
-        (Some(v), [s]) if zero(s, v) => {}
-        (Some(v), []) if v == p => {}
-        (Some(v), []) => {
+    gone.push(k);
+    match (&into, none.as_slice()) {
+        (Into::Nothing, []) | (Into::Place(..), _) => {}
+        (Into::Back(after), _) => gone.extend(after.then_some(i + 1)),
+        (Into::Var(v), [s]) if zero(s, *v) => {}
+        (Into::Var(v), []) if *v == p => {}
+        (Into::Var(v), []) => {
+            let v = *v;
             let z = b[..i].iter().rposition(|s| uses(std::slice::from_ref(s), v))?;
             if !zero(&b[z], v) {
                 return None;
@@ -480,12 +810,139 @@ fn allocation(b: &mut Vec<Stmt>, i: usize, tested: &dyn Fn(&Expr) -> Option<Var>
     let args: Vec<Expr> = args.into_iter().filter_map(|s| if let Stmt::Do(e) = s { Some(e) } else { None }).collect();
     let who = Who::New { at, size: u32::try_from(*size).ok()?, from: *by };
     let made = Expr::Call(Box::new(Call { who, args, gives: INT, varargs: false, returns: true, addr: from.addr }));
-    b[i] = into.map_or_else(|| Stmt::Do(made.clone()), |v| Stmt::Set(v, made.clone()));
+    b[i] = match into {
+        Into::Nothing => Stmt::Do(made),
+        Into::Var(v) => Stmt::Set(v, made),
+        Into::Back(_) => Stmt::Return(Some(made)),
+        Into::Place(t, at, n) => Stmt::Store(t, at, made, n),
+    };
+    let before = gone.iter().filter(|k| **k < i).count();
     gone.sort_unstable();
     for k in gone.into_iter().rev() {
         b.remove(k);
     }
+    b.splice(i - before..i - before, passed);
     Some(())
+}
+
+/// Where a `new` object goes.
+enum Into {
+    Nothing,
+    Var(Var),
+    /// Given back; whether the nothing in its place is after the test.
+    Back(bool),
+    Place(Ty, Expr, u32),
+}
+
+/// What's done with a new object the compiler may do apart for there being none, with nothing in
+/// its place; and ways that end with nothing may share that. Each is put back.
+pub fn one_way(body: &mut Vec<Stmt>) {
+    each_body_mut(body, &mut |b| {
+        for s in b {
+            own_nothing(s);
+        }
+    });
+    let mut gone = BTreeSet::new();
+    let left = gotos(body);
+    each_stmt(body, &mut |s| {
+        if let Stmt::Label(l) = s
+            && !left.contains_key(l)
+        {
+            gone.insert(*l);
+        }
+    });
+    each_body_mut(body, &mut |b| b.retain(|s| !matches!(s, Stmt::Label(l) if gone.contains(l))));
+    twice_done(body, true);
+}
+
+/// Ends of a statement's ways that go to where another ends with nothing for a variable.
+fn own_nothing(s: &mut Stmt) {
+    fn ends<'a>(s: &'a mut Stmt, out: &mut Vec<&'a mut Vec<Stmt>>) {
+        let Stmt::If(_, x, y) = s else { return };
+        for b in [x, y] {
+            if matches!(b.last(), Some(Stmt::If(..))) {
+                if let Some(s) = b.last_mut() {
+                    ends(s, out);
+                }
+            } else {
+                out.push(b);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    ends(s, &mut all);
+    let shared: Vec<(u32, Stmt)> = all
+        .iter()
+        .filter_map(|b| match &b[..] {
+            [.., Stmt::Label(l), s @ Stmt::Set(_, Expr::Num(0, _))] => Some((*l, s.clone())),
+            _ => None,
+        })
+        .collect();
+    for b in all {
+        if let Some(Stmt::Goto(l)) = b.last()
+            && let Some((_, s)) = shared.iter().find(|x| x.0 == *l)
+        {
+            b.pop();
+            b.push(s.clone());
+        }
+    }
+}
+
+/// `last`: whether the function ends where the list does.
+fn twice_done(b: &mut Vec<Stmt>, last: bool) {
+    // Nothing looks at what's set last of all.
+    while last && matches!(b.last(), Some(Stmt::Set(_, Expr::Num(..) | Expr::Var(_)))) {
+        b.pop();
+    }
+    for i in (0..b.len()).rev() {
+        let ends = last && b[i + 1..].iter().all(|s| matches!(s, Stmt::Return(None)));
+        if let Stmt::If(Expr::Bin(Bin::Ne, p, z), yes, no) = &b[i]
+            && matches!(**z, Expr::Num(0, _))
+            && no.is_empty()
+            && let Expr::Var(p) = if let Expr::Cast(_, x) = &**p { &**x } else { &**p }
+            && let Some(at) = yes.iter().position(
+                |s| matches!(s, Stmt::Set(_, Expr::Call(c)) if matches!(c.who, Who::At { member: true, .. }) && c.args.first() == Some(&Expr::Var(*p))),
+            )
+            && let Stmt::Set(w, _) = &yes[at]
+        {
+            let w = *w;
+            let mut after = yes[at + 1..].to_vec();
+            if last && matches!(after.last(), Some(Stmt::Return(None))) {
+                after.pop();
+            }
+            let mut there = b[i + 1..].to_vec();
+            if last && matches!(there.last(), Some(Stmt::Return(None))) {
+                there.pop();
+            }
+            let mut none = after.clone();
+            each_expr_mut(&mut none, &mut |e| {
+                if *e == Expr::Var(w) {
+                    *e = Expr::num(0);
+                }
+            });
+            let same = |a: &Stmt, b: &Stmt| match (a, b) {
+                (Stmt::Store(t, x, y, _), Stmt::Store(u, p, q, _)) => t == u && x == p && y == q,
+                (a, b) => a == b,
+            };
+            if !after.is_empty() && none.len() == there.len() && none.iter().zip(&there).all(|(a, b)| same(a, b)) {
+                b.truncate(i + 1);
+                if let Stmt::If(_, yes, no) = &mut b[i] {
+                    yes.truncate(at + 1);
+                    no.push(Stmt::Set(w, Expr::num(0)));
+                }
+                b.extend(after);
+                return twice_done(b, last);
+            }
+        }
+        if let Stmt::If(_, x, y) = &mut b[i] {
+            twice_done(x, ends);
+            twice_done(y, ends);
+        } else {
+            for x in b[i].bodies_mut() {
+                twice_done(x, false);
+            }
+        }
+    }
 }
 
 /// The work done on an object only where its place isn't nothing, as `new` with a place does: that
@@ -521,7 +978,7 @@ pub fn placement(body: &mut Vec<Stmt>, k: usize) -> Option<(Var, u32)> {
     found
 }
 
-fn no_result(body: &mut Vec<Stmt>) {
+pub fn no_result(body: &mut Vec<Stmt>) {
     each_body_mut(body, &mut |b| {
         for s in b {
             if matches!(s, Stmt::Return(Some(_))) {
@@ -912,6 +1369,17 @@ fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>, fixed: 
         let kept: Vec<Stmt> =
             make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e, fixed) && (uses(&inner, *v) || uses(&list[from..], *v)))).cloned().collect();
         for s in kept {
+            // A place in the object is there no sooner than the object.
+            if let Stmt::Set(v, _) = &s
+                && touches(&s, object)
+                && !uses(&list[from..], *v)
+            {
+                if count(&make, |e| *e == Expr::Var(*v)) == 0 {
+                    make.retain(|x| *x != s);
+                }
+                inner.insert(0, s);
+                continue;
+            }
             list.insert(from, s);
             from += 1;
         }

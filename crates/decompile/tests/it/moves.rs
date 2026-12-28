@@ -171,3 +171,33 @@ fn statements_go_in_a_function_with_all_they_need() {
         assert!(x.body.contains(&s.body[0]), "{x:?}");
     }
 }
+
+/// `return !(char)(c ? 1 : 0)`: what a function put in place says, turned round.
+#[test]
+fn an_answer_turned_round_is_the_same_answer() {
+    let s = function(0, vec![Stmt::If(var(0), vec![Stmt::Return(Some(Expr::num(1)))], Vec::new()), Stmt::Return(Some(Expr::num(0)))]);
+    let made = all(&s, Kind::Choose);
+    let turned = made.iter().find_map(|x| match &x.body[..] {
+        [Stmt::Return(Some(Expr::Choose(c, yes, no)))] if matches!(**c, Expr::Bin(Bin::Eq, ..)) => Some((c.clone(), yes.clone(), no.clone())),
+        _ => None,
+    });
+    let (c, yes, no) = turned.expect("it's turned round");
+    // Where `c` holds, the inner one is 0, which makes the outer one 1.
+    assert!(
+        matches!(&*c, Expr::Bin(_, said, _) if matches!(&**said, Expr::Cast(_, x) if matches!(&**x, Expr::Choose(_, p, q) if **p == Expr::num(0) && **q == Expr::num(1))))
+    );
+    assert!(*yes == Expr::num(1) && *no == Expr::num(0));
+    let other = function(0, vec![Stmt::If(var(0), vec![Stmt::Return(Some(Expr::num(2)))], Vec::new()), Stmt::Return(Some(Expr::num(0)))]);
+    assert!(!format!("{:?}", all(&other, Kind::Choose)).contains("Cast"), "2 is not an answer");
+}
+
+/// A part of an object taken as its base is null for null; the object itself, at 0, is not a part.
+#[test]
+fn a_part_can_be_taken_as_its_base() {
+    let part = |n: i64| Expr::bin(Bin::Add, load(0), Expr::num(n));
+    let body = |e: Expr| function(0, vec![Stmt::Store(INT, var(0), e, 0), Stmt::Return(None)]);
+    let made = all(&body(part(8)), Kind::Based);
+    let stored = |s: &Source| s.body.iter().find_map(|s| if let Stmt::Store(_, _, e, _) = s { Some(e.clone()) } else { None });
+    assert!(made.iter().filter_map(stored).any(|e| matches!(e, Expr::Choose(_, a, b) if *a == part(8) && *b == Expr::num(0))), "{made:?}");
+    assert!(all(&body(part(-8)), Kind::Based).is_empty());
+}

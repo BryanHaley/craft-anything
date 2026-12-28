@@ -242,6 +242,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         kept,
         apart: BTreeMap::new(),
         inner: BTreeMap::new(),
+        mirrored: Vec::new(),
         vars: r.vars,
         gives,
         member: proto.convention == Convention::This,
@@ -2691,16 +2692,18 @@ impl<'a> Raise<'a> {
             Kind::Text(t) => {
                 let string = |e: Expr| match e {
                     // However short it is.
-                    Expr::Global(a) if matches!(t, Text::Put | Text::Join) && self.p.image.section(a).is_some_and(|s| !s.writable) => {
+                    Expr::Global(a) if n.ins.len() > 3 || matches!(t, Text::Put | Text::Join) && self.p.image.section(a).is_some_and(|s| !s.writable) => {
                         self.p.image.cstr(a).map_or(Expr::Global(a), |s| Expr::Text(s.into_bytes(), a))
                     }
                     e => e,
                 };
-                let args = (0..n.ins.len()).map(|k| string(self.arg(n, k))).collect();
+                let known = *t == Text::Compare && n.ins.len() > 3;
+                let args = (0..if known { 2 } else { n.ins.len() }).map(|k| string(self.arg(n, k))).collect();
                 let (name, gives) = match t {
                     Text::Fill => ("memset", Ty::Void),
                     Text::Copy => ("memcpy", Ty::Void),
                     Text::Length => ("strlen", if n.size == 8 { Ty::Int(8, false) } else { INT }),
+                    Text::Compare if known => ("strcmp", INT),
                     Text::Compare => ("memcmp", INT),
                     Text::Order => ("strcmp", INT),
                     Text::Put => ("strcpy", Ty::Void),

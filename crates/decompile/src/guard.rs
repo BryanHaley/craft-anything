@@ -547,6 +547,9 @@ impl Matcher<'_> {
 /// not to be understood are returned.
 pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &BTreeSet<usize>, kept: &mut BTreeSet<usize>) -> BTreeMap<usize, &'static str> {
     let mut bad = BTreeMap::new();
+    if s.visual && !s.object {
+        own_calls(s, g);
+    }
     match mend(s, g, skip, destructors) {
         Ok(into) => marks(s, g, skip, &into),
         Err(k) => return BTreeMap::from([(k, "its end is not found")]),
@@ -591,6 +594,31 @@ pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &
     bad
 }
 
+/// Ways that end with a destructor each may share the call, which gets another object from each.
+/// Give each way a call of its own.
+fn own_calls(s: &mut Ssa, g: &Guard) {
+    let by: BTreeSet<u32> = g.states.iter().filter_map(|x| if let Some(Act::Destroy(Place::Stack(_), by)) = x.1 { Some(by) } else { None }).collect();
+    for b in 0..s.blocks.len() {
+        let differs = s.blocks[b].effects.iter().any(|e| {
+            let n = s.node(*e);
+            let Kind::Call(c) = &n.kind else { return false };
+            let Target::Direct(at) = c.target else { return false };
+            let Some(on) = n.ins.get(1).map(|i| s.node(s.resolve(*i))).filter(|n| by.contains(&at) && n.kind == Kind::Phi && n.block as usize == b) else {
+                return false;
+            };
+            on.ins.iter().all(|i| matches!(s.node(s.resolve(*i)).kind, Kind::Stack(_)))
+        });
+        while differs && s.blocks[b].preds.len() > 1 {
+            let before = s.clone();
+            let from = s.blocks[b].preds[0];
+            if !own_end(s, from, b, true) {
+                *s = before;
+                break;
+            }
+        }
+    }
+}
+
 /// The compiler has ways that end alike share that end. Look for a destructor with ends of their
 /// own for the ways it goes.
 fn unshared(s: &mut Ssa, b: usize, mark: Id, d: (Place, u32), destructors: &BTreeMap<u32, Ssa>, left: &mut u32) -> Option<bool> {
@@ -599,7 +627,7 @@ fn unshared(s: &mut Ssa, b: usize, mark: Id, d: (Place, u32), destructors: &BTre
     for (p, to) in ways {
         *left = left.checked_sub(1)?;
         let mut trial = s.clone();
-        if !own_end(&mut trial, p, to) {
+        if !own_end(&mut trial, p, to, false) {
             continue;
         }
         if let Ok(kept) = destroyed(&mut trial, b, from, d.0, d.1, destructors) {
@@ -626,11 +654,13 @@ fn shared(s: &Ssa, b: usize, from: usize, d: (Place, u32), destructors: &BTreeMa
     all
 }
 
-/// Give one way into a block the block's code for itself.
-fn own_end(s: &mut Ssa, from: usize, to: usize) -> bool {
+/// Give one way into a block the block's code for itself; `states` when what's noted there may be
+/// noted twice.
+fn own_end(s: &mut Ssa, from: usize, to: usize, states: bool) -> bool {
     let old = s.blocks[to].clone();
     let ways = s.blocks[from].succs.iter().filter(|t| **t == to).count();
-    let few = old.effects.len() <= 6 && !old.effects.iter().any(|e| matches!(s.node(*e).kind, Kind::State(_) | Kind::Mark(..)));
+    let few = old.effects.len() <= 6
+        && !old.effects.iter().any(|e| matches!(s.node(*e).kind, Kind::Mark(..)) || !states && matches!(s.node(*e).kind, Kind::State(_)));
     let Some(at) = old.preds.iter().position(|p| *p == from).filter(|_| ways == 1 && old.preds.len() > 1 && from != to && few) else { return false };
     if old.succs.contains(&to) || matches!(old.end, End::Switch { .. }) {
         return false;

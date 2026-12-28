@@ -444,6 +444,8 @@ pub struct Source {
     pub apart: BTreeMap<u32, usize>,
     /// What a part's constructor has first that's a part of that part, by the part's state.
     pub inner: BTreeMap<usize, Inner>,
+    /// Variables with what's in an object, which are only that if nothing else needs them.
+    pub mirrored: Vec<Var>,
     /// States whose objects are left as plain code, and why.
     pub left: Vec<(usize, &'static str)>,
     /// Labels something jumps to.

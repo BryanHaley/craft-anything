@@ -35,7 +35,8 @@ pub enum Text {
     Copy,
     /// `repne scasb` and the arithmetic after it.
     Length,
-    /// `repe cmps`: left, right, how many bytes; whether they're the same.
+    /// `repe cmps`: left, right, how many bytes, and those again for a string that's known; whether
+    /// they're the same.
     Compare,
     /// `strcmp`: left and right; its result.
     Order,
@@ -2143,7 +2144,12 @@ impl Build<'_> {
             }
             Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd => {
                 let from = self.get(esi, 0, 4, addr);
-                let same = self.effect(Kind::Text(Text::Compare), vec![from, to, bytes], 1, addr);
+                // Only a string that's known is compared in bytes with the zero after it.
+                let string = |id: Id| self.weave.s.constant(id).and_then(|a| self.p.image.cstr(a as u32)).filter(|t| !t.is_empty()).map(|t| t.len() as u64 + 1);
+                let known = self.p.visual && unit == 1 && self.weave.s.constant(count).is_some_and(|n| [from, to].iter().any(|s| string(*s) == Some(n)));
+                let mut from_to = vec![from, to, bytes];
+                from_to.extend(known.then_some(count));
+                let same = self.effect(Kind::Text(Text::Compare), from_to, 1, addr);
                 let zf = self.flag(0x206);
                 self.keep(zf, same);
                 if self.p.object {
