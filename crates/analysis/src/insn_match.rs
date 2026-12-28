@@ -210,6 +210,8 @@ pub struct Callees {
     /// The rebuild was linked with the original's data where the original has it, so what an
     /// instruction refers to can be compared by its address.
     pub data_stays: bool,
+    /// Where the original has each pair's function, the first of them where it has several.
+    pub places: HashMap<usize, u64>,
 }
 
 /// Which side's functions `tokens` reads.
@@ -228,6 +230,14 @@ impl Callees {
         let id = self.original.len();
         self.original.insert(original, id);
         self.rebuild.insert(rebuild, id);
+    }
+
+    /// A token with the function it names said by its address in the original.
+    fn placed(&self, token: &str) -> String {
+        let Some((head, rest)) = token.split_once("fn#") else { return token.to_string() };
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let at = rest[..digits].parse().ok().and_then(|id| self.places.get(&id));
+        at.map_or_else(|| token.to_string(), |a| format!("{head}fn@{a:x}{}", &rest[digits..]))
     }
 
     /// Give a moved function one id on both sides, where it was and where it is. Where it went is
@@ -971,6 +981,11 @@ fn held(img: &Image, a: u64) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// Whether what is at an address is itself the address of code, as a table of cases is.
+fn leads_to_code(img: &Image, a: u64) -> bool {
+    img.read(a, 4).and_then(|b| b.try_into().ok()).is_some_and(|b| img.is_exec(u64::from(u32::from_le_bytes(b))))
+}
+
 /// The data each instruction refers to, by the instruction's place in the function.
 fn data_referred(img: &Image, prog: &Program, f: &Function, places: &[u64], callees: &HashMap<u64, usize>) -> BTreeMap<usize, Vec<u64>> {
     let at: HashMap<u64, usize> = places.iter().enumerate().map(|(k, a)| (*a, k)).collect();
@@ -1005,10 +1020,20 @@ pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Pr
                 elsewhere.push(Elsewhere { index: k, original: *p, rebuild: *q });
             }
         }
-        let mut whole = b.join("\n");
+        // A pair's number is only good within one comparison; where the original has it stays.
+        let mut whole = b.iter().map(|t| callees.placed(t)).collect::<Vec<_>>().join("\n");
         for (k, list) in &ours {
             for y in list {
-                let at = if original.0.is_mapped(*y) { format!("{y:x}") } else { format!("{:?}", held(rebuild.0, *y)) };
+                // What is there in both is the original's own; else the rebuild put something there.
+                let at = if held(original.0, *y) == held(rebuild.0, *y) {
+                    format!("{y:x}")
+                } else if leads_to_code(rebuild.0, *y) {
+                    // A switch's: where its cases are moves with every function before this one, and
+                    // the code they lead to is compared itself.
+                    "cases".into()
+                } else {
+                    format!("{:?}", held(rebuild.0, *y))
+                };
                 whole.push_str(&format!("\n{k}:{at}"));
             }
         }
@@ -1252,6 +1277,13 @@ pub fn score_programs_moved(
     }
     out.callees.moved(moved);
     out.callees.data_stays = !moved.is_empty();
+    if out.callees.data_stays {
+        let mut places: HashMap<usize, u64> = HashMap::new();
+        for (at, id) in &out.callees.original {
+            places.entry(*id).and_modify(|a| *a = (*a).min(*at)).or_insert(*at);
+        }
+        out.callees.places = places;
+    }
     for (side, prog) in [(&out.callees.original, original.1), (&out.callees.rebuild, rebuild.1)] {
         for (entry, id) in side {
             if let Some(f) = prog.functions.get(entry) {
@@ -1525,6 +1557,15 @@ mod tests {
         assert!(same.elsewhere.is_empty() && other.elsewhere.len() == 1, "{other:?}");
         assert_ne!(same.print, other.print);
         assert!(of(8, 16).elsewhere.is_empty(), "another copy of the same text is the same text");
+        // How many functions were paired before says nothing of what is called.
+        let mut c = Callees::default();
+        c.add(0x5000, 0x6000);
+        c.places = [(0, 0x5000)].into();
+        let mut d = Callees::default();
+        d.add(0x4000, 0x4000);
+        d.add(0x5000, 0x6000);
+        d.places = [(0, 0x4000), (1, 0x5000)].into();
+        assert_eq!(c.placed("call fn#0"), d.placed("call fn#1"));
     }
 
     #[test]

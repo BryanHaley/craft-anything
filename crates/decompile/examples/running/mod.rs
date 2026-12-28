@@ -6,7 +6,6 @@ use craft_anything_decompile::any::Any;
 use craft_anything_decompile::front::Taken;
 use craft_anything_decompile::helpers::{before_rules, helper};
 use craft_anything_decompile::laid::Laid;
-use craft_anything_decompile::score::address_in;
 use craft_anything_decompile::shape::Gives;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -472,7 +471,7 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         .iter()
         .filter(|f| f.at != at)
         .filter_map(|f| {
-            let of = address_in(&f.name).filter(|a| any.laid.functions.iter().any(|g| g.at == *a))?;
+            let of = any.address_of(&f.name, None).filter(|a| any.laid.functions.iter().any(|g| g.at == *a))?;
             Some((u64::from(f.at.wrapping_add(room.beside)), u64::from(of)))
         })
         .collect();

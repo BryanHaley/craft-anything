@@ -821,10 +821,15 @@ impl Any {
         let mut data = made.image.data.clone();
         for (a, x) in &made.fixes {
             let s = made.image.section(*a)?;
-            let named = x.name.as_deref().and_then(address_in).map(|n| n.wrapping_add(x.add as u32));
+            let named = x.name.as_deref().and_then(|n| self.address_of(n, None)).map(|n| n.wrapping_add(x.add as u32));
             let same = |b: &&String| x.name.as_ref().is_some_and(|n| b.trim_start_matches('_') == n.trim_start_matches('_'));
             let outside = || self.laid.missing.iter().find(|m| same(&m.1)).map(|m| m.0.wrapping_add(x.add as u32));
-            let to = named.or_else(outside).unwrap_or_else(|| x.to().wrapping_add(after));
+            // The compiler's own copy of a class's table is the original's too.
+            let table = || {
+                let s = made.image.section(x.to()).filter(|s| s.name.contains("VTABLE"))?;
+                self.address_of(&s.name, None).map(|t| t.wrapping_add(x.to() - s.va))
+            };
+            let to = named.or_else(table).or_else(outside).unwrap_or_else(|| x.to().wrapping_add(after));
             if x.slot || made.missing.contains_key(&x.symbol) && to == x.to().wrapping_add(after) {
                 return None;
             }
