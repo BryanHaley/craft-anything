@@ -240,6 +240,8 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         one_home: std::mem::take(&mut r.one_home),
         scoped: std::collections::BTreeSet::new(),
         kept,
+        apart: BTreeMap::new(),
+        inner: BTreeMap::new(),
         vars: r.vars,
         gives,
         member: proto.convention == Convention::This,

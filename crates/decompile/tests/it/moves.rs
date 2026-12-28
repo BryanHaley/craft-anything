@@ -137,3 +137,37 @@ fn a_structure_a_call_gives_can_have_a_variable() {
     assert!(matches!(x.vars.last(), Some(Slot { role: Role::Object(12), .. })), "{x:?}");
     assert_eq!((c.args.len(), &c.args[1]), (3, &Expr::Local(x.vars.len() - 1, 0)));
 }
+
+/// `n = p->n; while (n) { n--; p->n = n; }` has no need of the variable, unless something else may
+/// change what's there before it's looked at.
+#[test]
+fn a_variable_that_has_what_memory_has_can_go() {
+    let place = || Expr::bin(Bin::Add, var(0), Expr::num(4));
+    let whole = |more: Vec<Stmt>| {
+        let mut turn = vec![set(1, Expr::bin(Bin::Sub, var(1), Expr::num(1))), Stmt::Store(INT, place(), var(1), 0)];
+        turn.extend(more);
+        let body = vec![set(1, Expr::At(INT, Box::new(place()))), Stmt::Loop(Loop::While, var(1), turn), Stmt::Return(Some(Expr::num(0)))];
+        function(1, body)
+    };
+    let made = all(&whole(Vec::new()), Kind::Mirror);
+    let mut any = false;
+    for x in &made {
+        craft_anything_decompile::tree::each_stmt(&x.body, &mut |s| any |= matches!(s, Stmt::Set(1, _)));
+    }
+    assert!(!made.is_empty() && !any, "{made:?}");
+    let who = Who::At { at: 0x0040_1000, member: false, fast: false, stdcall: false };
+    let call = Call { who, args: Vec::new(), gives: INT, varargs: false, returns: true, addr: 0 };
+    assert!(all(&whole(vec![Stmt::Do(Expr::Call(Box::new(call)))]), Kind::Mirror).is_empty());
+}
+
+/// What a variable is used for after them can't stay behind in a function of their own.
+#[test]
+fn statements_go_in_a_function_with_all_they_need() {
+    let store = |e: Expr| Stmt::Store(INT, var(0), e, 0);
+    let s = function(1, vec![set(1, load(0)), store(var(1)), store(Expr::num(2)), Stmt::Return(Some(var(1)))]);
+    let made = all(&s, Kind::Apart);
+    assert!(made.iter().any(|x| x.body.iter().any(|s| matches!(s, Stmt::Then(_, m) if m.len() == 2))), "{made:?}");
+    for x in made {
+        assert!(x.body.contains(&s.body[0]), "{x:?}");
+    }
+}

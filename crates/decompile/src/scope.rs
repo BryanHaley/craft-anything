@@ -72,7 +72,14 @@ pub fn scopes(s: &mut Source, visual: bool) -> Result<(), Bad> {
             if wrong || !s.member {
                 return Err((first, "a constructor that returns something else"));
             }
-            let made = made(&mut body, &parts, &fixed)?;
+            if visual && !s.idle {
+                base_made(&mut body, &parts);
+            }
+            let mut made = made(&mut body, &parts, &fixed)?;
+            if visual {
+                made.iter_mut().for_each(|m| unused(&mut m.1));
+                unused(&mut body);
+            }
             if let Some(k) = crate::many::alone(s, &made) {
                 return Err((k, "its constructor is mixed with other work"));
             }
@@ -282,6 +289,19 @@ pub fn table(s: &mut Source, is: impl Fn(u32) -> bool) {
     if let Some(k) = below {
         return table_over(s, k, is);
     }
+    // Its first part is made after it has its table.
+    if s.idle
+        && let Whole::Constructor(made) = &mut s.whole
+        && let Some((k, list)) = made.first_mut()
+        && let Some(Where::Member(off)) = s.things.get(k).map(|t| t.at)
+        && let Some(Stmt::Store(_, to, Expr::Global(t), _)) = list.first()
+        && *to == add(Expr::This, -i64::from(off))
+        && is(*t)
+    {
+        s.table = Some(*t);
+        list.remove(0);
+        return;
+    }
     // The compiler moves what's worked out from other places in front of it.
     let next = |from: usize| s.body.iter().skip(from).position(|x| !(matches!(x, Stmt::Set(..)) && clear(x))).map(|k| from + k);
     let Some(mut at) = next(0) else { return };
@@ -343,7 +363,9 @@ pub fn table(s: &mut Source, is: impl Fn(u32) -> bool) {
 /// The same where part `k`, at the start of the object, is of the class it's built on.
 fn table_over(s: &mut Source, k: usize, is: impl Fn(u32) -> bool) {
     let given = |list: &[Stmt], off: i64| {
-        let at = list.iter().position(|x| !matches!(x, Stmt::Set(..)))?;
+        // The compiler does other plain work sooner where it can.
+        let table = |x: &Stmt| matches!(x, Stmt::Store(_, to, Expr::Global(t), _) if *to == add(Expr::This, -off) && is(*t));
+        let at = list.iter().position(|x| table(x) || !matches!(x, Stmt::Set(..) | Stmt::Store(..)))?;
         let mut clear = true;
         each_expr(&list[..at], &mut |x| clear &= !matches!(x, Expr::Call(..) | Expr::Made(..)));
         match &list[at] {
@@ -1288,21 +1310,84 @@ fn made(body: &mut Vec<Stmt>, parts: &[(usize, i32)], fixed: &BTreeSet<Var>) -> 
         if set.iter().any(|v| uses(body, *v)) || make.iter().any(leaves) || out.iter().any(|(j, _)| *j == k) {
             return Err((k, "its constructor is mixed with other work"));
         }
-        // `this` in the part's constructor is the part.
-        each_expr_mut(&mut make, &mut |e| match e {
-            Expr::This => *e = add(Expr::This, -i64::from(off)),
-            Expr::Bin(Bin::Add | Bin::Sub, a, _) if matches!(&**a, Expr::Bin(Bin::Sub, x, _) if **x == Expr::This) => {
-                let Expr::Bin(o, a, b) = e.clone() else { return };
-                if let Expr::Num(c, _) = *b {
-                    *e = add(*a, if o == Bin::Add { c } else { -c });
-                }
-            }
-            _ => {}
-        });
+        in_part(&mut make, off);
         out.push((k, make));
     }
     match parts.iter().find(|p| !out.iter().any(|o| o.0 == p.0)) {
         Some(p) => Err((p.0, "not every part is made")),
         None => Ok(out),
+    }
+}
+
+/// Leave out an address in the object that's worked out where nothing uses it: each of the
+/// constructors got all of them.
+fn unused(list: &mut Vec<Stmt>) {
+    let mut i = 0;
+    while i < list.len() {
+        let part = |e: &Expr| *e == Expr::This || matches!(e, Expr::Bin(Bin::Add | Bin::Sub, x, n) if **x == Expr::This && matches!(**n, Expr::Num(..)));
+        if matches!(&list[i], Stmt::Set(v, e) if part(e) && !uses(&list[i + 1..], *v) && !uses(&list[..i], *v)) {
+            list.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Leave what comes after a whole part to what's made next.
+pub fn whole_parts(s: &mut Source) {
+    let parts: Vec<(usize, i32)> = s.things.iter().filter_map(|(k, t)| if let Where::Member(o) = t.at { Some((*k, o)) } else { None }).collect();
+    if let Whole::Constructor(made) = &mut s.whole {
+        derived(made, &parts, &mut s.body);
+    }
+}
+
+/// Have `this` in a part's constructor be the part.
+fn in_part(make: &mut Vec<Stmt>, off: i32) {
+    each_expr_mut(make, &mut |e| match e {
+        Expr::This => *e = add(Expr::This, -i64::from(off)),
+        Expr::Bin(Bin::Add | Bin::Sub, a, _) if matches!(&**a, Expr::Bin(Bin::Sub, x, _) if **x == Expr::This) => {
+            let Expr::Bin(o, a, b) = e.clone() else { return };
+            if let Expr::Num(c, _) = *b {
+                *e = add(*a, if o == Bin::Add { c } else { -c });
+            }
+        }
+        _ => {}
+    });
+}
+
+/// Where a call makes what the object is built on, all after it is the object's own work, though
+/// the compiler did some of it before it noted that the base was there.
+fn base_made(body: &mut Vec<Stmt>, parts: &[(usize, i32)]) {
+    let Some(mark) = body.iter().position(|s| matches!(s, Stmt::Mark(_, true))) else { return };
+    let Some(at) = body.iter().position(|s| !matches!(s, Stmt::Set(..))).filter(|i| *i < mark) else { return };
+    let calls = match &body[at] {
+        Stmt::Do(Expr::Call(c)) => matches!(c.who, Who::At { member: true, .. }) && c.args.first() == Some(&Expr::This),
+        _ => false,
+    };
+    if calls && matches!(body[mark], Stmt::Mark(k, _) if parts.contains(&(k, 0))) {
+        let s = body.remove(mark);
+        body.insert(at + 1, s);
+    }
+}
+
+/// What comes after a part that's whole is for what's made next.
+fn derived(made: &mut [(usize, Vec<Stmt>)], parts: &[(usize, i32)], body: &mut Vec<Stmt>) {
+    let offset = |k: usize| parts.iter().find(|p| p.0 == k).map_or(0, |p| p.1);
+    for i in 0..made.len() {
+        let (k, make) = &mut made[i];
+        let off = offset(*k);
+        let Some(end) = crate::unnoted::whole(make) else { continue };
+        let before = assigned(&make[..end]);
+        if before.iter().any(|v| uses(&make[end..], *v)) {
+            continue;
+        }
+        let mut rest = make.split_off(end);
+        in_part(&mut rest, -off);
+        if let Some((k, next)) = made.get_mut(i + 1) {
+            in_part(&mut rest, offset(*k));
+            next.splice(0..0, rest);
+        } else {
+            body.splice(0..0, rest);
+        }
     }
 }

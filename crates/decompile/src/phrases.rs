@@ -15,6 +15,7 @@ pub fn all(source: &mut Source, code: &[Instruction]) {
     given_twice(source);
     crate::counted::all(source);
     walked(source);
+    merged(source, code);
     each_expr_mut(&mut source.body, &mut one_of_two);
 }
 
@@ -433,5 +434,25 @@ fn once(list: &mut Vec<Stmt>, k: usize) {
     let Stmt::Set(_, e) = list.remove(k) else { return };
     if let Stmt::Store(_, _, x, _) = &mut list[k] {
         *x = e;
+    }
+}
+
+/// The linker keeps one of the functions with the same code. A compiler that gives one address to
+/// several places puts it in a register for them, so where it didn't they weren't the same.
+fn merged(source: &mut Source, code: &[iced_x86::Instruction]) {
+    let mut all: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    each_stmt(&source.body, &mut |s| {
+        if let Stmt::Store(_, _, e, at) = s {
+            let e = if let Expr::Cast(_, e) = e { e } else { e };
+            if let Expr::Func(f) = e {
+                all.entry(*f).or_default().push(*at);
+            }
+        }
+    });
+    for list in all.into_values().filter(|l| l.len() > 1) {
+        let own = |at: &u32| code.iter().any(|i| i.ip32() == *at && i.op_count() == 2 && i.op1_kind() == iced_x86::OpKind::Immediate32);
+        let (alone, shared): (Vec<u32>, Vec<u32>) = list.into_iter().partition(own);
+        let skip = usize::from(shared.is_empty());
+        source.apart.extend(alone.into_iter().skip(skip).enumerate().map(|(k, at)| (at, k + 1)));
     }
 }

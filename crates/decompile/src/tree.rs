@@ -308,6 +308,16 @@ pub enum Stmt {
     Then(usize, Vec<Stmt>),
 }
 
+/// A part of a part, made by a constructor of its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inner {
+    pub off: i64,
+    pub size: i64,
+    pub make: Vec<Stmt>,
+    /// The part gets a table of virtual functions before that.
+    pub table: bool,
+}
+
 /// Where an object with a destructor is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Where {
@@ -429,6 +439,11 @@ pub struct Source {
     /// Statements at its start that a constructor put inline did, before the object had its own
     /// table ([`crate::classes`]).
     pub inherited: usize,
+    /// Stores, by address, of a function that isn't the one others here store, though the linker
+    /// put them in one place as their code is the same: a number for each.
+    pub apart: BTreeMap<u32, usize>,
+    /// What a part's constructor has first that's a part of that part, by the part's state.
+    pub inner: BTreeMap<usize, Inner>,
     /// States whose objects are left as plain code, and why.
     pub left: Vec<(usize, &'static str)>,
     /// Labels something jumps to.

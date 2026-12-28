@@ -1492,3 +1492,98 @@ fn an_address_that_goes_up_first_is_the_sources() {
     // for (i = 0; i < n; v++, i++) if (v->y * p->n.y + v->x * p->n.x < p->d) return 1;
     assert!(!s.contains(" * 12") && s.contains(" + 12"), "{s}");
 }
+
+/// The compiler leaves out the states of a constructor's parts when nothing it calls throws.
+#[test]
+fn parts_are_known_without_their_states() {
+    let mut c = compiled(
+        "56576a248bf1e8150100008bf8893e33c0b909000000f3ab8b0683c404c700010000008b0e5f8bc6c7410c010000005ec39090909090909090909090\
+         9090909056576a188bf1e8d50000008bf8893e33c0b906000000f3ab8b0683c404c700010000008b0e5f8bc6c7410c010000005ec390909090909090\
+         909090909090909064a1000000006aff6808114000506489250000000056576a248bf1e8800000008bf8893e33c0b909000000f3ab8b06c700010000\
+         008b0ec7410c010000006a18e85b0000008bf8897e0483c40833c0b906000000f3ab8b56048b4c2408c702010000008b4604c7400c010000005f8bc6\
+         64890d000000005e83c40cc3909090908b4dece928000000b808904000e92e00000090909090909090909090909090908b44240403c0c39090909090\
+         90909090c70100000000c3909090909090909090b801000000c3",
+        &[0x401000, 0x401040, 0x401080, 0x401120, 0x401130, 0x401140],
+    );
+    c.guards.insert(0x401108, ExceptionTable { unwind: vec![(-1, 0x401100)], ..ExceptionTable::default() });
+    let s = c.source(0x401080);
+    // template<class T> struct P { P() { p = get(sizeof(T)); memset(p, 0, sizeof(T)); p->n = 1; p->c = 1; } ~P(); }; struct H { P<X> x; P<Y> y; };
+    let (parts, body) = s.split_once("struct C_00401080").unwrap_or_default();
+    assert!(parts.contains("T0() {") && parts.contains("sub_00401120(36)") && body.contains("sub_00401120(24)"), "{s}");
+    assert!(!body.contains("sub_00401120(36)") && body.contains("if (0) throw 0;"), "{s}");
+}
+
+/// What fills the middle of a part before the rest of it is a part of that part.
+#[test]
+fn a_part_of_a_part_has_its_own_constructor() {
+    let mut c = compiled(
+        "8bc133c9c7401410000000c74010e0104000890889480489480889480cc390908bc133c9c70000904000c7402010000000c7401ce010400089480c89\
+         4810894814894818894808894804894824c390906aff68c810400064a10000000050648925000000005133c0568bf1c7462010000000c7461ce01040\
+         0089460c894610894614894618897424048946088946048946245689442414c70604904000894628e84b0000008b4c240c83c4048bc65e64890d0000\
+         000083c410c39090909090908b4df0e938000000b810904000e93e0000009090909090909090909090909090b801000000c390909090909090909090\
+         b801000000c390909090909090909090c70100000000c3909090909090909090b801000000c3",
+        &[0x401000, 0x401020, 0x401050, 0x4010e0, 0x4010f0, 0x401100, 0x401110],
+    );
+    c.guards.insert(0x4010c8, ExceptionTable { unwind: vec![(-1, 0x4010c0)], ..ExceptionTable::default() });
+    let s = c.source(0x401050);
+    // struct Base { int m, g; List l; int z; Base() { m = 0; g = 0; z = 0; } ~Base(); }; List() { grow = 16; f = none; d = 0; ... }
+    let (inner, outer) = s.split_once("~N0();").unwrap_or_default();
+    assert!(inner.contains("struct N0 {") && inner.contains(" = 16;") && !outer.contains(" = 16;") && outer.contains("N0 n;"), "{s}");
+}
+
+/// After the call that makes what an object is built on, the rest is the object's own work.
+#[test]
+fn a_base_made_by_a_call_is_only_that() {
+    let mut c = compiled(
+        "6aff688810400064a1000000005064892500000000518b442414568bf15089742408e89900000033c9c7060c904000380d00904000894c24107517c6\
+         050090400001c7050490400002000000890d089040008b44241c5056894608894e0ce86d0000008b4c241083c4088bc65e64890d0000000083c410c2\
+         08009090909090908b4df0e958000000b81c904000e95e0000009090909090909090909090909090568bf1e858000000f644240801740956e85b0000\
+         0083c4048bc65ec2040090908b4424048901c2040090909090909090b801000000c390909090909090909090c70100000000c3909090909090909090\
+         b801000000c390909090909090909090b801000000c390909090909090909090b801000000c3",
+        &[0x401000, 0x4010a0, 0x4010c0, 0x4010d0, 0x4010e0, 0x4010f0, 0x401100, 0x401110],
+    );
+    c.guards.insert(0x401088, ExceptionTable { unwind: vec![(-1, 0x401080)], ..ExceptionTable::default() });
+    let s = c.source(0x401000);
+    // Der::Der(int a, int b) : Base(a) { if (!once) { once = 1; .. } x = b; y = 0; more(this, b); }
+    let (parts, body) = s.split_once("::C_00401000(").unwrap_or_default();
+    assert!(parts.contains("sub_004010c0(") && !parts.contains(" = a2;") && body.contains(" = a2;"), "{s}");
+    let base = parts.split_once("struct T0 {").unwrap_or_default().1;
+    assert!(!base.contains("DAT_") && body.contains("DAT_"), "the table is the class's: {s}");
+}
+
+/// What comes after all of a part is no longer that part's constructor.
+#[test]
+fn a_whole_part_ends_there() {
+    let mut c = compiled(
+        "8bc133c9c7401410000000c74010b0104000890889480489480889480cc390906aff68a310400064a100000000506489250000000051568bf1897424\
+         04e87e00000033c089442410c7461810000000c74614b010400089460489460889460c89461089461c8b4424185056c644241801894620e858000000\
+         8b4c241083c4088bc65e64890d0000000083c410c20400908b4df0e9480000008b4df083c104e94d000000b810904000e953000000909090b8010000\
+         00c390909090909090909090c70100000000c3909090909090909090b801000000c390909090909090909090c70100000000c3909090909090909090\
+         c70100000000c3909090909090909090b801000000c3",
+        &[0x401000, 0x401020, 0x4010b0, 0x4010c0, 0x4010d0, 0x4010e0, 0x4010f0, 0x401100],
+    );
+    c.guards.insert(0x4010a3, ExceptionTable { unwind: vec![(-1, 0x401090), (0, 0x401098)], ..ExceptionTable::default() });
+    let s = c.source(0x401020);
+    // D4::D4(int b) : w(0), v(b) { go(this, b); }, with a List that's made before that; w is done before the List is noted
+    let (parts, body) = s.split_once("::C_00401020(").unwrap_or_default();
+    assert!(parts.contains(" = 16;") && !parts.contains("28)") && !parts.contains("field_1c ="), "{s}");
+    assert!(body.contains("field_1c = 0;"), "{s}");
+}
+
+/// The linker keeps one of the functions with the same code. Where the compiler gave each place the
+/// address itself, those were different ones.
+#[test]
+fn functions_the_linker_put_together_are_told_apart() {
+    let mut c = Code::default();
+    let same = plain(&mut c);
+    let apart = c.function();
+    // mov [ecx], same; mov [ecx+4], same; ret
+    c.put(&[0xc7, 0x01]).put(&same.to_le_bytes()).put(&[0xc7, 0x41, 0x04]).put(&same.to_le_bytes()).put(&[0xc3]);
+    let once = c.function();
+    // mov eax, same; mov [ecx], eax; mov [ecx+4], eax; ret
+    c.put(&[0xb8]).put(&same.to_le_bytes()).put(&[0x89, 0x01, 0x89, 0x41, 0x04, 0xc3]);
+    let other = format!("of_sub_{same:08x}_1");
+    assert!(c.source(apart).contains(&format!("(int){other};")), "{}", c.source(apart));
+    assert_eq!(craft_anything_decompile::score::address_in(&other), Some(same));
+    assert!(!c.source(once).contains(&other), "{}", c.source(once));
+}

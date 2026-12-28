@@ -69,6 +69,11 @@ pub fn function_name(a: u32) -> String {
     format!("sub_{a:08x}")
 }
 
+/// The same for one of several functions that are in one place.
+fn apart_name(a: u32, k: usize) -> String {
+    format!("{}{}_{k}", crate::seen::OF, function_name(a))
+}
+
 /// The whole file.
 pub fn print(p: &Program, t: &Types, s: &Source) -> String {
     print_in(p, t, s, &VISUAL)
@@ -184,6 +189,7 @@ fn lists(s: &Source) -> Vec<&Vec<Stmt>> {
     if let Whole::Constructor(parts) = &s.whole {
         out.extend(parts.iter().map(|p| &p.1));
     }
+    out.extend(s.inner.values().map(|i| &i.make));
     out
 }
 
@@ -484,14 +490,14 @@ impl<'a> Printer<'a> {
             match &c.who {
                 Who::At { member: true, .. } => {
                     let class = self.class(*k);
-                    let member = format!("{gives} {name}({}); ", self.takes(*k, &types, 1, c.varargs));
+                    let member = format!("{}{gives} {name}({}); ", self.quiet(), self.takes(*k, &types, 1, c.varargs));
                     self.members.entry(class).or_default().push_str(&member);
                 }
                 Who::At { fast, stdcall, .. } => {
                     let (never, after) = if c.returns { ("", "") } else { self.l.never };
                     let takes = self.takes(*k, &types, 0, c.varargs);
                     let takes = if takes.is_empty() && !self.l.plus { "void".to_string() } else { takes };
-                    let _ = writeln!(o, "{}{}{never}{gives} {}{name}({takes}){after};", self.linkage(*k), self.owned(*k), how(*fast, *stdcall));
+                    let _ = writeln!(o, "{}{}{never}{}{gives} {}{name}({takes}){after};", self.linkage(*k), self.owned(*k), self.quiet(), how(*fast, *stdcall));
                 }
                 Who::Import { fast, stdcall, .. } => {
                     let _ = writeln!(
@@ -523,6 +529,19 @@ impl<'a> Printer<'a> {
         for f in code.iter().filter(|f| !plain(**f) && **f != self.s.entry && !self.p.known.contains_key(f)) {
             let ours = if self.p.near.contains(f) { self.l.ours } else { "" };
             let _ = writeln!(o, "{}{}void {}({}){ours};", self.linkage(*f), self.owned(*f), function_name(*f), if self.l.plus { "..." } else { "" });
+        }
+        let mut others = BTreeSet::new();
+        for l in lists(self.s) {
+            each_stmt(l, &mut |s| {
+                if let Stmt::Store(_, _, Expr::Func(f), n) = s
+                    && let Some(k) = self.s.apart.get(n)
+                {
+                    others.insert((*f, *k));
+                }
+            });
+        }
+        for (f, k) in others {
+            let _ = writeln!(o, "void {}(...);", apart_name(f, k));
         }
         for (n, (k, types, gives)) in self.tables.iter().enumerate() {
             let _ = write!(o, "struct V{n} {{ ");
@@ -1016,6 +1035,22 @@ impl<'a> Printer<'a> {
                 if bytes > 4 {
                     let _ = writeln!(self.out, "    int w[{}];", bytes / 4 - 1);
                 }
+            } else if let Some(i) = s.inner.get(k) {
+                let _ = writeln!(self.out, "struct N{k} {{\n    int w[{}];\n    __forceinline N{k}() {{", i.size.div_euclid(4));
+                self.maker(&i.make, false);
+                let _ = writeln!(self.out, "    }}\n    ~N{k}();\n}};\nstruct T{k} {{");
+                if i.table {
+                    self.out.push_str("    virtual void slot_0();\n");
+                }
+                let room = i.off / 4 - i64::from(i.table);
+                if room > 0 {
+                    let _ = writeln!(self.out, "    int w[{room}];");
+                }
+                let _ = writeln!(self.out, "    N{k} n;");
+                let rest = (i64::from(bytes) - i.off - i.size) / 4;
+                if rest > 0 {
+                    let _ = writeln!(self.out, "    int z[{rest}];");
+                }
             } else {
                 let _ = writeln!(self.out, "struct T{k} {{\n    int w[{}];", bytes.div_ceil(4).max(1));
             }
@@ -1397,6 +1432,11 @@ impl<'a> Printer<'a> {
         );
     }
 
+    /// The compiler knew that nothing such a function calls throws.
+    fn quiet(&self) -> &'static str {
+        if self.s.idle && !self.s.things.is_empty() { "__declspec(nothrow) " } else { "" }
+    }
+
     /// Something thrown where that never gets: the compiler makes ready for it, and then has no
     /// code for it. It goes in the object made, where there is one.
     fn idle(&mut self, inside: bool) {
@@ -1539,6 +1579,10 @@ impl<'a> Printer<'a> {
             // The compiler leaves it out if it can.
             Stmt::Store(_, a, Expr::Global(g), n) if self.s.twice.contains(n) => {
                 let t = format!("{{ extern char vt_{g:08x}[]; *(int volatile *){} = (int)vt_{g:08x}; }}", self.tight(a));
+                self.line(depth, &t);
+            }
+            Stmt::Store(t, a, Expr::Func(f), n) if self.s.apart.contains_key(n) => {
+                let t = format!("{} = (int){};", self.at(*t, a), apart_name(*f, self.s.apart[n]));
                 self.line(depth, &t);
             }
             Stmt::Store(t, a, e, _) => {

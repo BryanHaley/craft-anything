@@ -4,7 +4,7 @@
 //! compiler's choices depend on how something is written: which branch comes first, what's kept
 //! in a variable, the order of statements. The search tries these until the instructions agree.
 
-use crate::tree::{Bin, Expr, INT, Loop, PLAIN, Role, Slot, Source, Stmt, Ty, Var, Who, Whole};
+use crate::tree::{Bin, Call, Expr, INT, Loop, PLAIN, Role, Slot, Source, Stmt, Ty, Var, Who, Whole};
 use std::collections::BTreeSet;
 
 /// What a move does.
@@ -81,6 +81,11 @@ pub enum Kind {
     /// A loop that counts down, with addresses that go up in steps, counts up from none and works
     /// the addresses out from that.
     Count,
+    /// Some statements were a function the compiler put in place: it moves nothing past where one
+    /// ends.
+    Apart,
+    /// What's in memory is read there, not from a variable that has the same.
+    Mirror,
     /// A structure a call gives goes in a variable of its own.
     Room,
     /// `if (c) v = a;` where only the next statement looks at `v`: that has `c ? a : v` itself.
@@ -88,19 +93,20 @@ pub enum Kind {
 }
 
 use Kind::{
-    Both, Choose, Commute, Count, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, Join, LeaveEarly, Merge, Negate, OneReturn,
-    OutOfElse, Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Room, Sign, Sooner, Split, Steps, Swap, Turn, TwoReturns, Widen, Within,
+    Apart, Both, Choose, Commute, Count, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, Join, LeaveEarly, Merge, Mirror,
+    Negate, OneReturn, OutOfElse, Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Room, Sign, Sooner, Split, Steps, Swap, Turn, TwoReturns, Widen,
+    Within,
 };
 
 /// Moves on a statement.
 const STATEMENT: &[Kind] = &[
     Invert, IntoElse, OutOfElse, InvertTail, LeaveEarly, OneReturn, TwoReturns, Both, Choose, First, Swap, Inline, Repeat, Pull, PullOut, Rebase, Turn, Fields,
-    Reuse, Reload, Split, Steps, Join, Sooner, Within, Count, Room,
+    Reuse, Reload, Split, Steps, Join, Sooner, Within, Count, Room, Apart,
 ];
 /// Moves on an expression.
 const EXPRESSION: &[Kind] = &[Commute, Regroup, Edge, Flip];
 /// Moves on a variable.
-const VARIABLE: &[Kind] = &[Sign, Widen, Declare, Merge, Negate];
+const VARIABLE: &[Kind] = &[Sign, Widen, Declare, Merge, Negate, Mirror];
 
 /// A move and where: a list of statements and a place in it, an expression, or a variable; and
 /// which of several ways.
@@ -171,6 +177,8 @@ pub fn apply(s: &Source, m: Move) -> Done {
     let way = m.way as usize;
     let done = match m.kind {
         Commute | Regroup | Edge | Flip => expression(&mut c, m.kind, m.at, way),
+        Mirror if way == 0 => crate::mirror::place(&mut c, m.at as usize),
+        Mirror => None,
         Sign | Widen | Declare | Merge | Negate => variable(&mut c, m.kind, m.at as usize, way),
         Gives => gives(&mut c, way),
         k => {
@@ -230,17 +238,22 @@ fn in_list<T>(b: &mut Vec<Stmt>, n: &mut u32, last: bool, f: &mut dyn FnMut(&mut
 struct Facts {
     uses: Vec<u32>,
     sets: Vec<u32>,
+    /// How many functions put in place there are.
+    steps: usize,
 }
 
 impl Facts {
     fn of(s: &Source) -> Self {
-        let mut f = Self { uses: vec![0; s.vars.len()], sets: vec![0; s.vars.len()] };
+        let mut f = Self { uses: vec![0; s.vars.len()], sets: vec![0; s.vars.len()], steps: 0 };
         let mut lists: Vec<&Vec<Stmt>> = vec![&s.body];
         if let Whole::Constructor(p) = &s.whole {
             lists.extend(p.iter().map(|x| &x.1));
         }
         for l in lists {
             crate::tree::each_stmt(l, &mut |s| {
+                if let Stmt::Then(k, _) = s {
+                    f.steps = f.steps.max(k + 1);
+                }
                 if let Stmt::Set(v, _) = s
                     && let Some(n) = f.sets.get_mut(*v)
                 {
@@ -492,6 +505,7 @@ fn statement(k: Kind, b: &mut Vec<Stmt>, i: usize, way: usize, last: bool, s: &m
         Sooner => sooner(b, i, way, s),
         Count => count(b, i, way, s, f),
         Room => room(b, i, way, s),
+        Apart => put_in(b, i, way, s, f),
         _ if way > 0 => None,
         First => first(b, i),
         Split => split(b, i, s),
@@ -1448,6 +1462,47 @@ fn count(b: &mut Vec<Stmt>, i: usize, way: usize, s: &mut Source, f: &Facts) -> 
         b.insert(i + 1, Stmt::Set(n, Expr::num(0)));
     }
     b.insert(i, Stmt::Set(k, Expr::num(0)));
+    Some(true)
+}
+
+/// The most statements one is made of.
+const LONGEST: usize = 16;
+
+fn put_in(b: &mut Vec<Stmt>, i: usize, way: usize, s: &Source, f: &Facts) -> Option<bool> {
+    fn fits(s: &Stmt) -> bool {
+        match s {
+            Stmt::Store(..) | Stmt::CopyAll(..) | Stmt::CopySteps(..) | Stmt::Do(_) | Stmt::Set(..) => true,
+            Stmt::If(_, a, b) => a.iter().chain(b).all(fits),
+            _ => false,
+        }
+    }
+    let end = i + way + 1;
+    if way >= LONGEST || end > b.len() || !b[i..end].iter().all(fits) {
+        return None;
+    }
+    if matches!(b[end - 1], Stmt::Set(..)) {
+        return Some(false);
+    }
+    let mut alone = true;
+    let mut own: BTreeSet<Var> = BTreeSet::new();
+    crate::tree::each_stmt(&b[i..end], &mut |x| {
+        if let Stmt::Set(v, _) = x {
+            own.insert(*v);
+        }
+    });
+    for v in own {
+        let mut there = 0;
+        crate::tree::each_expr(&b[i..end], &mut |e| there += u32::from(matches!(e, Expr::Var(w) | Expr::Local(w, _) if *w == v)));
+        alone &= there == f.uses(v) && matches!(s.vars[v].role, Role::Local);
+    }
+    crate::tree::each_expr(&b[i..end], &mut |e| alone &= !matches!(e, Expr::Call(c) if matches!(c.who, Who::Then(_))) && !matches!(e, Expr::Stepped(..)));
+    if !alone {
+        return Some(false);
+    }
+    let from = if s.member { Expr::This } else { Expr::num(0) };
+    let call = Call { who: Who::Then(f.steps), args: vec![from], gives: INT, varargs: false, returns: true, addr: 0 };
+    let make: Vec<Stmt> = b.splice(i..end, [Stmt::Do(Expr::Call(Box::new(call)))]).collect();
+    b.insert(i, Stmt::Then(f.steps, make));
     Some(true)
 }
 

@@ -42,6 +42,7 @@ pub mod maker;
 pub mod mangled;
 mod many;
 pub mod merge;
+mod mirror;
 pub mod moves;
 pub mod narrow;
 pub mod numbered;
@@ -81,6 +82,7 @@ pub mod tree;
 pub mod tries;
 pub mod types;
 pub mod undone;
+mod unnoted;
 pub mod untangle;
 pub mod visual;
 pub mod weave;
@@ -154,6 +156,21 @@ pub struct Destructors {
 }
 
 impl Destructors {
+    /// How much of its object one looks at.
+    fn size(&self, by: u32) -> i64 {
+        let mut far = 0;
+        if let Some(s) = self.source.get(&by) {
+            tree::each_expr(&s.body, &mut |e| {
+                if let tree::Expr::Bin(tree::Bin::Add, x, n) = e
+                    && let (tree::Expr::This, tree::Expr::Num(n, _)) = (&**x, &**n)
+                {
+                    far = far.max(*n);
+                }
+            });
+        }
+        far + 4
+    }
+
     pub fn of(s: &Studied) -> Self {
         let mut all = BTreeSet::new();
         // Those some function has without calling them were where it could see them.
@@ -232,7 +249,7 @@ fn news(out: &mut tree::Source, guard: &Guard, entered: &BTreeSet<i32>, left: &m
 /// A function that never says which objects it has, as nothing in it throws: the compiler only
 /// took out what did after it had made ready for that. The parts a constructor has are still
 /// known from its clean-ups.
-fn idle(out: &mut tree::Source, guard: &Guard, makers: &BTreeSet<u32>) {
+fn idle(out: &mut tree::Source, guard: &Guard, destructors: &Destructors) {
     out.idle = true;
     let mut parts: BTreeMap<i32, (usize, u32)> = BTreeMap::new();
     let mut held = BTreeSet::new();
@@ -243,13 +260,35 @@ fn idle(out: &mut tree::Source, guard: &Guard, makers: &BTreeSet<u32>) {
             return;
         }
     }
+    if held.len() == 1 && guard.arrays.is_empty() && !out.object && out.member {
+        let mut found: Vec<(usize, i64, i64)> = parts.iter().map(|(off, (k, by))| (*k, i64::from(*off), destructors.size(*by))).collect();
+        for i in 1..found.len() {
+            found[i - 1].2 = found[i - 1].2.min(found[i].1 - found[i - 1].1);
+        }
+        // A class it's built on goes up to its first part.
+        if let [a, b, ..] = &mut found[..] {
+            a.2 = if a.1 == 0 { b.1 } else { a.2 };
+        }
+        let mut x = out.clone();
+        x.things.extend(parts.iter().map(|(off, (k, by))| (*k, tree::Thing { at: tree::Where::Member(*off), by: *by, code: None, inline: false, many: None })));
+        let new = guard.states.len();
+        if let Some(more) = unnoted::note(&mut x, &found, new) {
+            for (k, off) in more.into_iter().enumerate() {
+                x.things.insert(new + k, tree::Thing { at: tree::Where::Member(off as i32), by: 0, code: None, inline: false, many: None });
+            }
+            if scope::scopes(&mut x, true).is_ok() {
+                *out = x;
+                return;
+            }
+        }
+    }
     if held.len() != 1 || out.object || !out.member || !scope::constructs(out) {
         return;
     }
     out.things.extend(parts.into_iter().map(|(off, (k, by))| (k, tree::Thing { at: tree::Where::Member(off), by, code: None, inline: false, many: None })));
     out.whole = tree::Whole::Constructor(Vec::new());
     let before = out.clone();
-    if !many::idle(out, guard, makers) {
+    if !many::idle(out, guard, &destructors.makers) {
         *out = before;
         out.things.clear();
         out.whole = tree::Whole::Plain;
@@ -369,6 +408,19 @@ fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destruc
     }
     if choices.table {
         scope::table(&mut out, |t| !types::slots(&s.program, t).is_empty());
+        if deep && !out.idle {
+            scope::whole_parts(&mut out);
+        }
+        let below = |t: &tree::Thing| t.at == tree::Where::Member(0);
+        if deep && let tree::Whole::Constructor(made) = &mut out.whole {
+            for (k, make) in made {
+                if out.things.get(k).is_some_and(|t| t.many.is_none() && !(out.table.is_some() && below(t)))
+                    && let Some(i) = unnoted::inner(make, |t| !types::slots(&s.program, t).is_empty())
+                {
+                    out.inner.insert(*k, i);
+                }
+            }
+        }
     }
     let vars = out.vars.clone();
     tree::each_expr_mut(&mut out.body, &mut |e| as_whole(e, &vars));
@@ -493,7 +545,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
     out.things.clear();
     out.left = left;
     if objects && s.program.visual && !s.program.object && !guard.states.is_empty() && entered.is_empty() {
-        idle(&mut out, &guard, &destructors.makers);
+        idle(&mut out, &guard, destructors);
     }
     if objects {
         placed(&mut out, &guard);
