@@ -4,7 +4,7 @@ use crate::classes::Is;
 use crate::language::{Language, Own, Places, VISUAL};
 use crate::program::Program;
 use crate::scope::{NEW, assigned};
-use crate::tree::{Bin, Call, Expr, INT, Loop, RETURNED, Role, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole, each_expr, each_stmt};
+use crate::tree::{Bin, Call, Expr, INT, Loop, PLAIN, RETURNED, Role, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole, each_expr, each_stmt};
 use crate::types::{Layout, Types, base};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -977,6 +977,11 @@ impl<'a> Printer<'a> {
             });
         }
         for (class, k) in named {
+            if (PLAIN..PLAIN << 1).contains(&k) {
+                // That it has a constructor is what has it come back in memory, however small it is.
+                let _ = writeln!(self.out, "struct {class} {{ int w[{}]; {class}(); }};", (k - PLAIN).div_ceil(4));
+                continue;
+            }
             let Some(t) = s.things.get(&k) else { continue };
             let own = self
                 .made
@@ -1060,6 +1065,9 @@ impl<'a> Printer<'a> {
     /// The class of an object a call makes: the constructor's own, or one for each destructor
     /// and size.
     fn class_of(&self, k: usize, c: &Call) -> String {
+        if (PLAIN..PLAIN << 1).contains(&k) {
+            return format!("K{}", k - PLAIN);
+        }
         let Some(t) = self.s.things.get(&k) else { return self.returned() };
         if let Who::At { at, member: true, .. } = &c.who
             && c.args.first() == Some(&NEW)
@@ -1649,6 +1657,16 @@ impl<'a> Printer<'a> {
                 let t = format!("return {value};");
                 self.line(depth, &t);
             }
+            Stmt::Together(b) => {
+                let from = self.out.len();
+                self.body(b, depth);
+                let lines = self.out.split_off(from);
+                let all: Option<Vec<&str>> = lines.lines().map(|l| l.trim().strip_suffix(';').filter(|l| !l.starts_with("return"))).collect();
+                match all {
+                    Some(all) => self.line(depth, &format!("{};", all.join(", "))),
+                    None => self.out.push_str(&lines),
+                }
+            }
             Stmt::Goto(l) => self.line(depth, &format!("goto L{l:x};")),
             Stmt::Here(v) => {
                 let t = format!("{} {};", self.var_type(*v), self.var(*v));
@@ -1838,7 +1856,8 @@ impl<'a> Printer<'a> {
             Expr::Var(v) => self.var(*v),
             Expr::Stepped(v, by) => self.stepped(*v, *by, rank),
             Expr::This => wrap(if self.inside { "(int)self" } else { "(int)this" }.to_string(), 11),
-            Expr::Made(_, c) => format!("{}.at()", self.calling(c, true)),
+            // A function in place that gives its address would have it made before what's around it.
+            Expr::Made(_, c) => wrap(format!("(int)&{}", self.calling(c, true)), 11),
             Expr::Outer if self.making => "me".to_string(),
             Expr::Outer => wrap("(int)this".to_string(), 11),
             Expr::Passed(v, n, by) => self.handed(*v, *n, *by),

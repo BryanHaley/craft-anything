@@ -104,7 +104,7 @@ impl Look {
                 self.list(x, l, ways)
             }
             Stmt::Give(x) => self.list(x, [false; 2], ways),
-            Stmt::Pass(_, x) | Stmt::Then(_, x) => self.list(x, after, ways),
+            Stmt::Pass(_, x) | Stmt::Then(_, x) | Stmt::Together(x) => self.list(x, after, ways),
         }
     }
 }

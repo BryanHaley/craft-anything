@@ -13,7 +13,63 @@ pub fn all(source: &mut Source, code: &[Instruction]) {
     parts_asked(source, code);
     again(source, code);
     given_twice(source);
+    crate::counted::all(source);
+    walked(source);
     each_expr_mut(&mut source.body, &mut one_of_two);
+}
+
+/// `n = a->next; if (!n->end) do { a = n; n = n->next; } while (!n->end);` was
+/// `while (!a->next->end) a = a->next;`: each turn reads through the one the last ended with.
+fn walked(source: &mut Source) {
+    let mut uses: HashMap<Var, u32> = HashMap::new();
+    each_expr(&source.body, &mut |e| {
+        if let Expr::Var(v) | Expr::Local(v, _) | Expr::Stepped(v, _) = e {
+            *uses.entry(*v).or_default() += 1;
+        }
+    });
+    let local = |v: Var| source.vars[v].role == Role::Local;
+    let put = |e: &Expr, v: Var, to: &Expr| {
+        let mut e = e.clone();
+        e.each_mut(&mut |x| {
+            if *x == Expr::Var(v) {
+                *x = to.clone();
+            }
+        });
+        e
+    };
+    let count = |e: &Expr, v: Var| {
+        let mut n = 0;
+        e.each(&mut |x| n += u32::from(*x == Expr::Var(v)));
+        n
+    };
+    each_body_mut(&mut source.body, &mut |body| {
+        for k in 1..body.len() {
+            let (Stmt::Set(n, next), Stmt::If(c, yes, no)) = (&body[k - 1], &body[k]) else { continue };
+            let ([Stmt::Loop(Loop::Do, d, turn)], true) = (&yes[..], no.is_empty()) else { continue };
+            // What's read next may be in a variable of its own before it's what the loop goes on with.
+            let (a, m, then) = match &turn[..] {
+                [Stmt::Set(a, x), Stmt::Set(m, then)] if *x == Expr::Var(*n) && m == n => (*a, *m, then),
+                [Stmt::Set(a, x), Stmt::Set(m, then), Stmt::Set(y, z)] | [Stmt::Set(m, then), Stmt::Set(a, x), Stmt::Set(y, z)]
+                    if *x == Expr::Var(*n) && y == n && *z == Expr::Var(*m) =>
+                {
+                    (*a, *m, then)
+                }
+                _ => continue,
+            };
+            let n = *n;
+            let from = Expr::Var(a);
+            let read = matches!(next, Expr::At(..)) && count(next, a) == 1 && count(next, n) == 0;
+            let own = count(c, n) + count(d, m) + count(then, n) + 1 + u32::from(m != n);
+            let all = uses.get(&n).copied().unwrap_or(0) + if m == n { 0 } else { uses.get(&m).copied().unwrap_or(0) };
+            let alike = put(then, n, &from) == *next && put(d, m, &Expr::Var(n)) == *c;
+            if read && alike && count(c, n) == 1 && a != n && local(n) && local(m) && all == own {
+                let next = next.clone();
+                let test = put(c, n, &next);
+                body.splice(k - 1..=k, [Stmt::Loop(Loop::While, test, vec![Stmt::Set(a, next)])]);
+                return;
+            }
+        }
+    });
 }
 
 /// `t = a - 1; x = t + (n - t % n)`, where `t` is for nothing else, was all one variable: adding to a

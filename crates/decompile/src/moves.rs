@@ -4,7 +4,7 @@
 //! compiler's choices depend on how something is written: which branch comes first, what's kept
 //! in a variable, the order of statements. The search tries these until the instructions agree.
 
-use crate::tree::{Bin, Expr, INT, Loop, Role, Slot, Source, Stmt, Ty, Var, Whole};
+use crate::tree::{Bin, Expr, INT, Loop, PLAIN, Role, Slot, Source, Stmt, Ty, Var, Who, Whole};
 use std::collections::BTreeSet;
 
 /// What a move does.
@@ -78,19 +78,24 @@ pub enum Kind {
     Join,
     /// What's given back is worked out some statements sooner.
     Sooner,
+    /// A loop that counts down, with addresses that go up in steps, counts up from none and works
+    /// the addresses out from that.
+    Count,
+    /// A structure a call gives goes in a variable of its own.
+    Room,
     /// `if (c) v = a;` where only the next statement looks at `v`: that has `c ? a : v` itself.
     Within,
 }
 
 use Kind::{
-    Both, Choose, Commute, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, Join, LeaveEarly, Merge, Negate, OneReturn,
-    OutOfElse, Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Sign, Sooner, Split, Steps, Swap, Turn, TwoReturns, Widen, Within,
+    Both, Choose, Commute, Count, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, Join, LeaveEarly, Merge, Negate, OneReturn,
+    OutOfElse, Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Room, Sign, Sooner, Split, Steps, Swap, Turn, TwoReturns, Widen, Within,
 };
 
 /// Moves on a statement.
 const STATEMENT: &[Kind] = &[
     Invert, IntoElse, OutOfElse, InvertTail, LeaveEarly, OneReturn, TwoReturns, Both, Choose, First, Swap, Inline, Repeat, Pull, PullOut, Rebase, Turn, Fields,
-    Reuse, Reload, Split, Steps, Join, Sooner, Within,
+    Reuse, Reload, Split, Steps, Join, Sooner, Within, Count, Room,
 ];
 /// Moves on an expression.
 const EXPRESSION: &[Kind] = &[Commute, Regroup, Edge, Flip];
@@ -485,6 +490,8 @@ fn statement(k: Kind, b: &mut Vec<Stmt>, i: usize, way: usize, last: bool, s: &m
         Steps => steps(b, i, way, s),
         Join => join(b, i, way, s, f),
         Sooner => sooner(b, i, way, s),
+        Count => count(b, i, way, s, f),
+        Room => room(b, i, way, s),
         _ if way > 0 => None,
         First => first(b, i),
         Split => split(b, i, s),
@@ -1366,6 +1373,103 @@ fn sooner(b: &mut Vec<Stmt>, i: usize, way: usize, s: &mut Source) -> Option<boo
     let v = new_var(s, ty);
     let Stmt::Return(Some(e)) = std::mem::replace(&mut b[i], Stmt::Return(Some(Expr::Var(v)))) else { return None };
     b.insert(i - 1 - way, Stmt::Set(v, e));
+    Some(true)
+}
+
+/// What a loop's body adds to a variable each time around, and where: it's set nowhere else there.
+fn grows(body: &[Stmt], v: Var) -> Option<(usize, i64)> {
+    let mut sets = 0;
+    crate::tree::each_stmt(body, &mut |s| sets += usize::from(matches!(s, Stmt::Set(w, _) if *w == v)));
+    let found = body.iter().enumerate().find_map(|(k, s)| {
+        let Stmt::Set(w, Expr::Bin(o @ (Bin::Add | Bin::Sub), x, by)) = s else { return None };
+        let x = if let Expr::Cast(_, x) = &**x { x } else { x };
+        let Expr::Num(n, _) = **by else { return None };
+        (*w == v && **x == Expr::Var(v)).then_some((k, if *o == Bin::Add { n } else { -n }))
+    })?;
+    (sets == 1).then_some(found)
+}
+
+fn count(b: &mut Vec<Stmt>, i: usize, way: usize, s: &mut Source, f: &Facts) -> Option<bool> {
+    // The test before the loop goes with it, for one that's tested first.
+    if let Stmt::If(Expr::Bin(o, x, y), inside, no) = &b[i] {
+        let over = match (o, &**x, &**y) {
+            (Bin::Gt, n, Expr::Num(0, _)) | (Bin::Lt, Expr::Num(0, _), n) => n.clone(),
+            _ => return None,
+        };
+        let k = inside.len().checked_sub(1)?;
+        if way > 1 || !no.is_empty() || !inside[..k].iter().all(|s| matches!(s, Stmt::Set(_, e) if pure(e))) || !pure(&over) {
+            return None;
+        }
+        let mut inside = inside.clone();
+        if count(&mut inside, k, way, s, f) != Some(true) {
+            return Some(false);
+        }
+        let Some(Stmt::Loop(_, c, body)) = inside.pop() else { return Some(false) };
+        inside.push(Stmt::Loop(Loop::While, c, body));
+        b.splice(i..=i, inside);
+        return Some(true);
+    }
+    let Stmt::Loop(Loop::Do, Expr::Bin(Bin::Ne, n, z), body) = &b[i] else { return None };
+    let n = if let Expr::Cast(_, n) = &**n { &**n } else { &**n };
+    let (Expr::Var(n), Expr::Num(0, _)) = (n, &**z) else { return None };
+    let n = *n;
+    let (last, by) = grows(body, n)?;
+    let used = |b: &[Stmt], v: Var| {
+        let mut n = 0;
+        crate::tree::each_expr(b, &mut |e| n += u32::from(matches!(e, Expr::Var(w) | Expr::Local(w, _) if *w == v)));
+        n
+    };
+    if by != -1 || way > 1 || goes_on(body) || used(body, n) != 1 || !is_local(s, n) {
+        return None;
+    }
+    let after = used(&b[i + 1..], n) > 0;
+    let k = new_var(s, INT);
+    let mut turn = body.clone();
+    turn.remove(last);
+    if way == 0 {
+        // Those that are read only before they go up, and nowhere after the loop.
+        let up: Vec<(Var, usize, i64)> = (0..f.uses.len())
+            .filter(|v| is_local(s, *v) && !s.vars[*v].ty.is_float())
+            .filter_map(|v| grows(&turn, v).map(|(at, by)| (v, at, by)))
+            .filter(|(v, at, _)| used(&turn[at + 1..], *v) == 0 && used(&b[..=i], *v) == f.uses(*v))
+            .collect();
+        if up.is_empty() {
+            return Some(false);
+        }
+        for (v, _, by) in &up {
+            turn.retain(|s| !matches!(s, Stmt::Set(w, _) if w == v));
+            let far = if *by == 1 { Expr::Var(k) } else { Expr::bin(Bin::Mul, Expr::Var(k), Expr::num(*by)) };
+            replace(&mut turn, &Expr::Var(*v), &Expr::bin(Bin::Add, Expr::Var(*v), far));
+        }
+    }
+    turn.push(Stmt::Set(k, Expr::bin(Bin::Add, Expr::Var(k), Expr::num(1))));
+    b[i] = Stmt::Loop(Loop::Do, Expr::bin(Bin::Lt, Expr::Var(k), Expr::Var(n)), turn);
+    if after {
+        b.insert(i + 1, Stmt::Set(n, Expr::num(0)));
+    }
+    b.insert(i, Stmt::Set(k, Expr::num(0)));
+    Some(true)
+}
+
+fn room(b: &mut [Stmt], i: usize, way: usize, s: &mut Source) -> Option<bool> {
+    let (mut n, mut size) = (0, None);
+    let v = s.vars.len();
+    for e in b[i].exprs_mut() {
+        e.each_mut(&mut |e| {
+            let Expr::Made(k, c) = e else { return };
+            if !(PLAIN..PLAIN << 1).contains(k) {
+                return;
+            }
+            n += 1;
+            if n == way + 1 {
+                size = Some(*k - PLAIN);
+                let mut c = c.clone();
+                c.args.insert(usize::from(matches!(c.who, Who::At { member: true, .. })), Expr::Local(v, 0));
+                *e = Expr::Call(c);
+            }
+        });
+    }
+    s.vars.push(Slot { role: Role::Object(size? as u32), ty: INT });
     Some(true)
 }
 

@@ -352,6 +352,8 @@ pub struct Types {
     pub bools: BTreeSet<u32>,
     /// The arguments functions use as fractions, by how many come before each: not the object.
     pub fractions: BTreeSet<(u32, usize)>,
+    /// Functions that give back a structure in room their caller made, and its size.
+    pub handed: BTreeMap<u32, u32>,
     globals: HashMap<u32, usize>,
     /// What each variable that holds an address points to.
     plain: HashMap<(u32, Var), usize>,

@@ -2,7 +2,7 @@
 
 use craft_anything_decompile::live::apart;
 use craft_anything_decompile::moves::{Done, Kind, Move, apply, places};
-use craft_anything_decompile::tree::{Bin, Expr, INT, Loop, Role, Slot, Source, Stmt};
+use craft_anything_decompile::tree::{Bin, Call, Expr, INT, Loop, PLAIN, Role, Slot, Source, Stmt, Who};
 
 fn var(v: usize) -> Expr {
     Expr::Var(v)
@@ -99,4 +99,41 @@ fn a_test_inside_another_comes_out_only_when_nothing_else_reads_it() {
     assert!(made.iter().any(|x| matches!(&x.body[0], Stmt::Set(1, Expr::Choose(..)))), "{made:?}");
     body.push(Stmt::Return(Some(var(1))));
     assert!(all(&function(1, body), Kind::Join).is_empty());
+}
+
+/// `if (n > 0) { p = a; k = n; do { *p = 0; p += 4; k--; } while (k); }` is a loop over `a[i]`, unless
+/// something looks at the address after it.
+#[test]
+fn a_loop_that_counts_down_counts_up_from_none() {
+    let add = |v: usize, n: i64| set(v, Expr::bin(Bin::Add, var(v), Expr::num(n)));
+    let less = set(2, Expr::bin(Bin::Sub, var(2), Expr::num(1)));
+    let turn = vec![Stmt::Store(INT, var(1), Expr::num(0), 0), add(1, 4), less];
+    let whole = |last: Expr| {
+        let inside = vec![set(1, Expr::num(4096)), set(2, var(0)), Stmt::Loop(Loop::Do, Expr::bin(Bin::Ne, var(2), Expr::num(0)), turn.clone())];
+        function(2, vec![Stmt::If(Expr::bin(Bin::Gt, var(0), Expr::num(0)), inside, Vec::new()), Stmt::Return(Some(last))])
+    };
+    let steady = |x: &Source| {
+        let mut any = false;
+        craft_anything_decompile::tree::each_stmt(&x.body, &mut |s| {
+            if let Stmt::Loop(_, Expr::Bin(Bin::Lt, ..), b) = s {
+                any |= !b.iter().any(|s| matches!(s, Stmt::Set(1, _)));
+            }
+        });
+        any
+    };
+    assert!(all(&whole(Expr::num(0)), Kind::Count).iter().any(steady));
+    assert!(!all(&whole(var(1)), Kind::Count).iter().any(steady), "it's looked at later");
+}
+
+/// The room for what a call gives is its first argument, after the object.
+#[test]
+fn a_structure_a_call_gives_can_have_a_variable() {
+    let who = Who::At { at: 0x0040_1000, member: true, fast: false, stdcall: false };
+    let call = Call { who, args: vec![var(0), Expr::num(3)], gives: INT, varargs: false, returns: true, addr: 0 };
+    let s = function(1, vec![set(1, Expr::Made(PLAIN + 12, Box::new(call))), Stmt::Return(Some(var(1)))]);
+    let made = all(&s, Kind::Room);
+    let [x] = &made[..] else { panic!("{made:?}") };
+    let Stmt::Set(1, Expr::Call(c)) = &x.body[0] else { panic!("{x:?}") };
+    assert!(matches!(x.vars.last(), Some(Slot { role: Role::Object(12), .. })), "{x:?}");
+    assert_eq!((c.args.len(), &c.args[1]), (3, &Expr::Local(x.vars.len() - 1, 0)));
 }

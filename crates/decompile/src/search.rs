@@ -18,6 +18,7 @@ use crate::split::Split;
 use crate::tree::Source;
 use crate::types::Types;
 use crate::{CHOICES, Destructors, in_parallel, print};
+use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -98,6 +99,8 @@ struct Job {
     size: usize,
     /// Callees that could go in front.
     callees: Vec<u32>,
+    /// Those, and what they call in turn: only small ones, and all.
+    deep: [Vec<u32>; 2],
 }
 
 struct Try {
@@ -117,16 +120,20 @@ type Better = Vec<(Measured, Vec<Move>, String, Vec<u32>)>;
 /// Sources good enough to stand in front of a caller.
 type Known = BTreeMap<u32, String>;
 
+/// What each function calls.
+type Calls = BTreeMap<u32, Vec<u32>>;
+
 /// Each function's first draft with every callee's source in front, compiled: what it scores, or
 /// why it can't be. A search only drops what doesn't compile, so this is how to see that the
 /// sources put together are good ones.
 pub fn fronted(s: &Split, entries: &[u32]) -> Vec<(u32, Result<Score, String>)> {
     let destructors = Destructors::of(s);
     let types = crate::types_of(s, &destructors);
-    let (inner, known) = callees(s, entries, &destructors, &types);
+    let (inner, _, known) = callees(s, entries, &destructors, &types);
     let callers: Vec<u32> = entries.iter().copied().filter(|e| inner.get(e).is_some_and(|l| !l.is_empty())).collect();
     let made = in_parallel(&callers, |e, l| {
-        let x = crate::source(s, e, l, &destructors, CHOICES, true)?;
+        let mut x = crate::source(s, e, l, &destructors, CHOICES, true)?;
+        crate::handed::apply(&mut x, &types.handed);
         Some((e, dressed(print::print(&s.program, &types, &x), inner.get(&e)?, &known)))
     });
     let mut out = Vec::new();
@@ -257,7 +264,7 @@ impl Job {
         let after = self.stood.clone();
         if !self.callees.is_empty() {
             let text = print::print(p, types, &self.here);
-            let mut sets = vec![Vec::new(), self.callees.clone()];
+            let mut sets = vec![Vec::new(), self.callees.clone(), self.deep[0].clone(), self.deep[1].clone()];
             let near = if self.callees.len() <= 6 { self.callees.len() } else { 3 };
             for _ in 0..near {
                 let n = self.next();
@@ -382,6 +389,22 @@ impl Job {
     }
 }
 
+/// Whether a function copies a register to eax right before it puts back the others and returns.
+fn puts_last(code: &[Instruction]) -> bool {
+    let puts_back = |i: &&Instruction| match i.mnemonic() {
+        Mnemonic::Pop | Mnemonic::Leave => true,
+        Mnemonic::Mov => i.memory_segment() == Register::FS || i.op0_register() == Register::ESP,
+        Mnemonic::Add => i.op0_register() == Register::ESP,
+        _ => false,
+    };
+    let ends: Vec<usize> = (0..code.len()).filter(|k| code[*k].flow_control() == FlowControl::Return).collect();
+    !ends.is_empty()
+        && ends.iter().all(|k| {
+            let last = code[..*k].iter().rev().find(|i| !puts_back(i));
+            last.is_some_and(|i| i.mnemonic() == Mnemonic::Mov && i.op0_register() == Register::EAX && i.op1_kind() == OpKind::Register)
+        })
+}
+
 /// Turns with nothing better anywhere before a search ends early.
 const TURNS: u32 = 4;
 
@@ -410,6 +433,10 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         let mut seen = HashSet::new();
         let mut all = Vec::new();
         let mut ways = readings();
+        // One that puts something in eax last of all gives that back.
+        if s.program.functions.get(&e).is_some_and(|f| puts_last(&s.program.instructions(f))) {
+            ways.retain(|w| w.0.gives != Some(false));
+        }
         if limits.time.is_zero() {
             // With no time, each function is written the two likeliest ways only, and as one that
             // gives back what its last call does, which nothing in it may show.
@@ -420,7 +447,10 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             if limits.time.is_zero() && c.gives.is_some() && all.first().is_some_and(|(_, x): &(String, Source)| x.gives.is_some()) {
                 break;
             }
-            if let Some(x) = crate::source(s, e, l, &destructors, c, objects) {
+            let Some(x) = crate::source(s, e, l, &destructors, c, objects) else { continue };
+            let mut given = x.clone();
+            let has = crate::handed::apply(&mut given, &types.handed);
+            for x in has.then_some(given).into_iter().chain([x]) {
                 let text = print::print(&s.program, &types, &x);
                 if seen.insert(hash(&text)) {
                     all.push((text, x));
@@ -429,7 +459,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         }
         Some((e, all, seen))
     });
-    let (inner, known) = callees(s, entries, &destructors, &types);
+    let (inner, deep, known) = callees(s, entries, &destructors, &types);
     let (mut jobs, mut tries, mut sources) = (Vec::new(), Vec::new(), Vec::new());
     for (e, all, seen) in drafts {
         let Some((text, here)) = all.first().cloned() else { continue };
@@ -456,6 +486,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             good: Vec::new(),
             size: s.target(e).len(),
             callees: inner.get(&e).cloned().unwrap_or_default(),
+            deep: deep.get(&e).cloned().unwrap_or_default(),
         });
     }
     let mut compiled = tries.len();
@@ -481,7 +512,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         }
     }
     if limits.time.is_zero() {
-        compiled += among(s, &mut jobs, &known, written);
+        compiled += among(s, &mut jobs, &known, &written);
     }
     // Turns of looking again from the start, and how things stood at the last one.
     let (mut turns, mut stood, mut same) = (0, (0, 0), 0);
@@ -545,61 +576,116 @@ fn settled(mut found: Found, score: Option<Score>, (text, after): (String, Vec<u
     found
 }
 
-/// Without time to look for more: each first draft after its callees, all of them and one by one.
-/// How many sources were compiled.
-fn among(s: &Split, jobs: &mut [Job], known: &Known, written: Vec<(usize, String)>) -> usize {
-    let mut tries = Vec::new();
-    for (k, text) in written {
-        let Some(j) = jobs.get(k).filter(|j| !j.found.exact() && !j.callees.is_empty()) else { continue };
-        let one = j.callees.iter().take(if j.callees.len() > 1 { 6 } else { 0 }).map(|c| vec![*c]);
-        for after in std::iter::once(j.callees.clone()).chain(one) {
-            if let Some(text) = dressed(text.clone(), &after, known) {
-                tries.push(Try { job: k, text, moves: Vec::new(), after, version: None });
+/// Without time to look for more: each first draft after its callees, one by one, all of them, and
+/// all that those call too. How many sources were compiled.
+fn among(s: &Split, jobs: &mut [Job], known: &Known, written: &[(usize, String)]) -> usize {
+    let mut sets = Vec::new();
+    for (k, (job, _)) in written.iter().enumerate() {
+        let Some(j) = jobs.get(*job).filter(|j| !j.found.exact() && !j.callees.is_empty()) else { continue };
+        let one = j.callees.iter().map(|c| vec![*c]);
+        sets.extend(j.deep.iter().cloned().chain([j.callees.clone()]).chain(one).collect::<BTreeSet<_>>().into_iter().map(|after| (k, after)));
+    }
+    let mut n = 0;
+    // One the others can't be in a file with is left out.
+    for _ in 0..8 {
+        let mut tries = Vec::new();
+        let mut of = Vec::new();
+        for (k, after) in sets {
+            let (job, text) = &written[k];
+            if let Some(text) = dressed(text.clone(), &after, known).filter(|_| !after.is_empty() && !jobs[*job].found.exact()) {
+                tries.push(Try { job: *job, text, moves: Vec::new(), after, version: None });
+                of.push(k);
             }
         }
-    }
-    let results = measure(s, jobs, &tries);
-    let n = tries.len();
-    for (t, r) in tries.into_iter().zip(results) {
-        let j = &mut jobs[t.job];
-        j.found.tries += 1;
-        if let Ok((n, code)) = r
-            && worth(Some(&n)) > j.found.worth()
-        {
-            (j.found.score, j.found.text, j.found.after, j.code) = (Some(n), t.text, t.after, code);
+        sets = Vec::new();
+        n += tries.len();
+        let results = measure(s, jobs, &tries);
+        for ((t, r), k) in tries.into_iter().zip(results).zip(of) {
+            let j = &mut jobs[t.job];
+            j.found.tries += 1;
+            match r {
+                Ok((n, code)) if worth(Some(&n)) > j.found.worth() => {
+                    (j.found.score, j.found.text, j.found.after, j.code) = (Some(n), t.text, t.after, code);
+                }
+                Ok(_) => {}
+                Err(why) => sets.extend(without(&t.text, t.after, &why).map(|after| (k, after))),
+            }
+        }
+        if sets.is_empty() {
+            break;
         }
     }
     n
 }
 
-/// What each function calls that could have been in front of it, and those callees' sources: only
-/// ones that come out exactly or nearly.
-fn callees(s: &Split, entries: &[u32], destructors: &Destructors, types: &Types) -> (BTreeMap<u32, Vec<u32>>, Known) {
-    let own: BTreeSet<u32> = s.own().into_iter().collect();
-    let mut inner: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for e in entries {
-        let Some(f) = s.program.functions.get(e) else { continue };
-        let called: BTreeSet<u32> = s
-            .program
-            .instructions(f)
-            .iter()
-            .filter(|i| i.is_call_near() || i.is_jmp_short_or_near())
-            .map(iced_x86::Instruction::near_branch32)
-            .filter(|t| t != e && own.contains(t) && s.program.functions.contains_key(t))
-            .collect();
-        inner.insert(*e, called.into_iter().collect());
+/// The callees but for the one that an error is in, or is about.
+fn without(text: &str, mut after: Vec<u32>, why: &str) -> Option<Vec<u32>> {
+    let line = why.split(':').next()?.parse::<usize>().ok()?;
+    let names = |t: &str| -> Vec<u32> { t.match_indices("sub_").filter_map(|(k, _)| u32::from_str_radix(t.get(k + 4..k + 12)?, 16).ok()).collect() };
+    let lines: Vec<&str> = text.lines().take(line).collect();
+    let within = lines.iter().rev().find(|l| l.ends_with(')') && !l.starts_with([' ', '#', '/'])).map(|l| names(l)).unwrap_or_default();
+    let about = names(why).into_iter().chain(names(lines.last()?));
+    let bad = within
+        .into_iter()
+        .take(1)
+        .filter(|_| !lines.last().is_some_and(|l| l.ends_with(';') && !l.starts_with(' ')))
+        .chain(about)
+        .find(|e| after.contains(e))?;
+    after.retain(|e| *e != bad);
+    (!after.is_empty()).then_some(after)
+}
+
+/// What's called from a function, and from there, the nearest first; only through those wanted.
+fn reached(calls: &Calls, from: u32, wanted: &dyn Fn(u32) -> bool) -> Vec<u32> {
+    let mut list = vec![from];
+    let mut k = 0;
+    while k < list.len() && list.len() <= 40 {
+        for c in calls.get(&list[k]).into_iter().flatten() {
+            if !list.contains(c) && wanted(*c) {
+                list.push(*c);
+            }
+        }
+        k += 1;
     }
-    let all: Vec<u32> = inner.values().flatten().copied().collect::<BTreeSet<_>>().into_iter().filter(|e| s.target(*e).len() <= 150).collect();
+    list.truncate(41);
+    list.remove(0);
+    list
+}
+
+/// What each function calls that could have been in front of it, the same with all those call, and
+/// their sources: only ones that come out exactly or nearly.
+fn callees(s: &Split, entries: &[u32], destructors: &Destructors, types: &Types) -> (Calls, BTreeMap<u32, [Vec<u32>; 2]>, Known) {
+    let own: BTreeSet<u32> = s.own().into_iter().collect();
+    let called = |e: u32| -> Vec<u32> {
+        let Some(f) = s.program.functions.get(&e) else { return Vec::new() };
+        let list = s.program.instructions(f);
+        let to = list.iter().filter(|i| i.is_call_near() || i.is_jmp_short_or_near()).map(iced_x86::Instruction::near_branch32);
+        let all: BTreeSet<u32> = to.filter(|t| *t != e && own.contains(t) && s.program.functions.contains_key(t) && s.target(*t).len() <= 300).collect();
+        all.into_iter().collect()
+    };
+    let mut calls: Calls = BTreeMap::new();
+    let mut todo: Vec<u32> = entries.to_vec();
+    while let Some(e) = todo.pop() {
+        if let std::collections::btree_map::Entry::Vacant(new) = calls.entry(e) {
+            todo.extend(new.insert(called(e)).iter());
+        }
+    }
+    let all: Vec<u32> = calls.values().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
     let made = in_parallel(&all, |e, l| Some((e, print::print(&s.program, types, &crate::source(s, e, l, destructors, CHOICES, true)?))));
     let units: Vec<Unit> = made.iter().map(|m| Unit { text: m.1.clone(), cpp: true }).collect();
-    let good = s.compiler.compile_each(&units, &|i, r| r.ok().and_then(|o| s.score(made[i].0, &o)).is_some_and(|n| n.share() >= 0.8));
+    let good = s.compiler.compile_each(&units, &|i, r| r.ok().and_then(|o| s.score(made[i].0, &o)).is_some_and(|n| n.share() >= 0.25));
     let known: Known = made.into_iter().zip(good).filter(|m| m.1 && with_callees("", &[(m.0.0, &m.0.1)]).is_some()).map(|m| m.0).collect();
-    for l in inner.values_mut() {
+    for l in calls.values_mut() {
         l.retain(|e| known.contains_key(e));
-        // The compiler would take longer over them than over the function.
-        l.truncate(12);
     }
-    (inner, known)
+    // The compiler would take longer over more of them than over the function.
+    let (mut near, mut deep) = (BTreeMap::new(), BTreeMap::new());
+    for e in entries {
+        let Some(direct) = calls.get(e) else { continue };
+        deep.insert(*e, [reached(&calls, *e, &|c| calls.get(&c).is_none_or(|l| l.len() < 8)), reached(&calls, *e, &|_| true)]);
+        near.insert(*e, direct.iter().copied().take(12).collect());
+    }
+    (near, deep, known)
 }
 
 fn measure(s: &Split, jobs: &[Job], tries: &[Try]) -> Vec<Result<Measured, String>> {
@@ -642,5 +728,26 @@ mod tests {
         let f = settled(found(false), Some(less.clone()), plain(), Vec::new());
         assert_eq!((f.text.as_str(), f.score, f.after, f.rewrites.len()), ("moved", Some(less.clone()), vec![5], 0));
         assert_eq!(settled(found(true), Some(less), plain(), Vec::new()).text, "rewritten");
+    }
+
+    /// Callees that go in front together are only as good as the worst: one that doesn't compile
+    /// with the rest is left out, whether the error is in it or in what calls it.
+    #[test]
+    fn the_callee_an_error_is_about_is_left_out() {
+        let text = "void sub_00000001()\n{\n    x = 1;\n}\nvoid sub_00000003()\n{\n    sub_00000002(1);\n}\n";
+        assert_eq!(without(text, vec![1, 2], "3: C2065: 'x' : undeclared identifier"), Some(vec![2]));
+        assert_eq!(without(text, vec![1, 2], "7: C2664: 'sub_00000002' : cannot convert parameter 1"), Some(vec![1]));
+        assert_eq!(without(text, vec![5], "7: C2664: 'sub_00000002' : cannot convert parameter 1"), None);
+    }
+
+    /// A search that took such a function for one that gives nothing back got nearer that way, and
+    /// then couldn't be exact.
+    #[test]
+    fn what_goes_to_eax_last_is_given_back() {
+        let code = |bytes: &[u8]| crate::program::decode(bytes, 0);
+        // mov eax, esi; pop esi; ret
+        assert!(puts_last(&code(&[0x8b, 0xc6, 0x5e, 0xc3])));
+        // mov eax, [esi]; pop esi; ret
+        assert!(!puts_last(&code(&[0x8b, 0x06, 0x5e, 0xc3])));
     }
 }

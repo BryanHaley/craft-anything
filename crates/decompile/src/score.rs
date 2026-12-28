@@ -7,7 +7,7 @@
 
 use crate::object::{Compiled, Refers};
 use crate::program::{Function, Program, is_padding, table_of};
-use iced_x86::{Decoder, Instruction, OpKind};
+use iced_x86::{Decoder, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::HashMap;
 
 /// One instruction ready to compare.
@@ -148,6 +148,18 @@ pub fn compiled_tokens(c: &Compiled) -> Vec<Token> {
     };
     if let Some(t) = code.iter().filter(|i| table_of(i).is_some()).filter_map(inside).min() {
         code.retain(|i| i.next_ip32() <= t);
+        // The table is aligned with an instruction that does nothing, where nothing gets to.
+        let nothing = |i: &Instruction| match i.mnemonic() {
+            Mnemonic::Mov => i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register(),
+            Mnemonic::Lea => i.memory_base() == i.op0_register() && i.memory_index() == Register::None && i.memory_displacement32() == 0,
+            _ => false,
+        };
+        if let [.., end, i] = &code[..]
+            && matches!(end.flow_control(), FlowControl::Return | FlowControl::UnconditionalBranch)
+            && nothing(i)
+        {
+            code.pop();
+        }
     }
     while code.last().is_some_and(is_padding) {
         code.pop();

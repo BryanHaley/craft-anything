@@ -13,6 +13,7 @@ mod checked;
 pub mod classes;
 pub mod compiler;
 pub mod copies;
+mod counted;
 pub mod dated;
 pub mod divide;
 pub mod ecoff;
@@ -25,6 +26,7 @@ pub mod frame;
 pub mod frames;
 pub mod front;
 pub mod guard;
+mod handed;
 pub mod helpers;
 pub mod idioms;
 pub mod image;
@@ -105,7 +107,11 @@ pub struct Studied {
 pub fn decompile(s: &Studied, entries: &[u32]) -> Vec<(u32, String)> {
     let destructors = Destructors::of(s);
     let types = types_of(s, &destructors);
-    in_parallel(entries, |e, l| Some((e, print::print(&s.program, &types, &source(s, e, l, &destructors, CHOICES, true)?))))
+    in_parallel(entries, |e, l| {
+        let mut x = source(s, e, l, &destructors, CHOICES, true)?;
+        handed::apply(&mut x, &types.handed);
+        Some((e, print::print(&s.program, &types, &x)))
+    })
 }
 
 /// The program's structures, from the first draft of every function.
@@ -116,6 +122,9 @@ pub fn types_of(s: &Studied, destructors: &Destructors) -> types::Types {
     if s.program.visual {
         out.bools = types::bools(&all, &s.shapes.bytes);
         out.fractions = types::fractions(&all);
+        if !s.program.object {
+            out.handed = handed::all(&all);
+        }
     }
     out
 }

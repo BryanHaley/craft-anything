@@ -1434,3 +1434,61 @@ fn a_checked_read_of_a_global_is_a_function() {
     // int &at(int i) { if (i < 0 || i >= n) { Err e; ... complain(&e); } return d[i]; } ... part(all.at(k));
     assert!(s.contains("H0 *)((int)DAT_00409040))->then("), "{s}");
 }
+
+/// A walk along a list reads the next through the one it's at, not through a copy.
+#[test]
+fn a_walk_reads_through_where_it_is() {
+    let c = compiled("8b4424048b48048a511184d2750e8bff8bc18b48048a511184d274f4c3909090", &[0x401000]);
+    let s = c.source(0x401000);
+    // while (a->r->nil == 0) a = a->r; return a;
+    assert!(s.contains("while (a1->field_4->field_11 == 0) {") && s.contains("a1 = a1->field_4;") && !s.contains("do {"), "{s}");
+}
+
+/// Addresses that go up by an element, and a number that counts down, were an index.
+#[test]
+fn a_loop_over_arrays_has_an_index() {
+    let c = compiled(
+        "8b4424088b48048b542404890ac390905355578b7c24108b1f85db8be9895c24107e375633f683c7048da424000000008b45048d4c30045751e8c2ff\
+         ffff83c40883c61883c7184b75e68b55048b4424145e5f5d89025bc204008b4d045f5d89195bc204009090909090909090909090",
+        &[0x401000, 0x401010],
+    );
+    let s = c.source(0x401010);
+    // for (int i = 0; i < n; i++) put(&d->e[i], &from->e[i]); d->n = n;
+    let index = s.lines().find(|l| l.contains("sub_00401000(") && l.contains(" * 24")).unwrap_or_default();
+    assert!(index.matches(" * 24").count() == 2 && s.contains("while (") && !s.contains("- 1"), "{s}");
+    assert!(s.lines().filter(|l| l.trim().starts_with("*this->field_4 = ")).count() == 1, "what comes after it is there once: {s}");
+}
+
+/// What a call hands back in room of its caller's is a value, there until the expression ends.
+#[test]
+fn a_structure_handed_back_is_a_value() {
+    let c = compiled(
+        "8b5424088bc18b4c240489088b4c240c895004894808c20c00909090909090908b018b51080fafc0568b71048bce0fafce03c18bca0fafca03c15ec3\
+         909090908b4424088b4808568b7424108b5608578b7e0403ca8b500403d78b38033e8b44240c89385f8950048948085ec39090908b4424088b48088b\
+         5004568b742410570fafce0fafd68b388b44240c0faffe89385f8950048948085ec39090909090908b44240483ec185356578bf1508d5e108d4c2410\
+         53518d7e04e8b2ffffff508d5424285752e876ffffff8b108bcf89118b50048951048b4008578941088d4c24345351e858ffffff8b48088b50048b00\
+         8bf80faff88bc20fafc28bd10fafd183c42403f803fa897e1c5f5e5b83c418c204009090909090909090909090909090",
+        &[0x401000, 0x401020, 0x401040, 0x401070, 0x4010a0],
+    );
+    let s = c.source(0x4010a0);
+    // at = plus(at, times(way, t)); len = plus(way, at).square();
+    assert!(s.contains("&sub_00401040(") && s.contains("(int)&sub_00401070(") && s.contains("K12 sub_00401040("), "{s}");
+    assert!(s.lines().any(|l| l.contains("&sub_00401040(") && l.matches("->field_").count() > 2), "{s}");
+}
+
+/// An address that goes up before the index does is the source's own; after it, the compiler's.
+#[test]
+fn an_address_that_goes_up_first_is_the_sources() {
+    let c = compiled(
+        "56578b7c241433d285ff7e268b74240c8b4c2410d94104d84e04d906d809dec1d85e0cdfe0f6c4057b0d4283c10c3bd77ce25f33c05ec35fb8010000\
+         005ec390568b74241033d285f6577e268b7c240c8b4c2410d94104d84f04d907d809dec1d85f0cdfe0f6c4057b0d83c10c423bd67ce25f33c05ec35f\
+         b8010000005ec390",
+        &[0x401000, 0x401040],
+    );
+    let s = c.source(0x401000);
+    // for (i = 0; i < n; i++) if (v[i].y * p->n.y + v[i].x * p->n.x < p->d) return 1;
+    assert!(s.contains(" * 12") && !s.contains(" + 12") && !s.contains(" - 4"), "{s}");
+    let s = c.source(0x401040);
+    // for (i = 0; i < n; v++, i++) if (v->y * p->n.y + v->x * p->n.x < p->d) return 1;
+    assert!(!s.contains(" * 12") && s.contains(" + 12"), "{s}");
+}

@@ -297,6 +297,9 @@ pub enum Stmt {
     Mark(usize, bool),
     /// An object with a destructor: what makes it, and what's done while it's there.
     Scope(usize, Vec<Stmt>, Vec<Stmt>),
+    /// Simple statements in one expression, `(a = f(), b = a->x)`: what a call gives is there until
+    /// the last.
+    Together(Vec<Self>),
     /// Return an object, made by these.
     Give(Vec<Stmt>),
     /// What makes the object the next statement passes by value ([`crate::passed`]).
@@ -341,6 +344,10 @@ pub struct Many {
 
 /// The state of the object a function hands back.
 pub const RETURNED: usize = usize::MAX;
+
+/// Added to the size of a structure a call gives back that nothing needs doing to at its end: no
+/// state looks after it.
+pub const PLAIN: usize = 1 << 24;
 
 /// What the function is to its class.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -583,7 +590,7 @@ impl Stmt {
     pub fn bodies(&self) -> Vec<&Vec<Self>> {
         match self {
             Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
-            Self::Loop(_, _, b) | Self::Give(b) | Self::Pass(_, b) | Self::Then(_, b) => vec![b],
+            Self::Loop(_, _, b) | Self::Together(b) | Self::Give(b) | Self::Pass(_, b) | Self::Then(_, b) => vec![b],
             Self::Switch(_, c) => c.iter().map(|c| &c.body).collect(),
             _ => Vec::new(),
         }
@@ -592,7 +599,7 @@ impl Stmt {
     pub fn bodies_mut(&mut self) -> Vec<&mut Vec<Self>> {
         match self {
             Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
-            Self::Loop(_, _, b) | Self::Give(b) | Self::Pass(_, b) | Self::Then(_, b) => vec![b],
+            Self::Loop(_, _, b) | Self::Together(b) | Self::Give(b) | Self::Pass(_, b) | Self::Then(_, b) => vec![b],
             Self::Switch(_, c) => c.iter_mut().map(|c| &mut c.body).collect(),
             _ => Vec::new(),
         }
