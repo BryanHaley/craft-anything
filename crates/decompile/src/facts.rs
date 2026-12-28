@@ -185,6 +185,14 @@ pub fn later_proto(name: &str) -> Option<Proto> {
     })
 }
 
+/// `__chkstk` finds room on the stack for as many bytes as eax has, and changes no other register:
+/// how many, where the code before the call says.
+pub fn room(code: &[iced_x86::Instruction]) -> Option<u32> {
+    use iced_x86::{FlowControl, Mnemonic, OpKind, Register};
+    let sets = code.iter().rev().take(8).take_while(|i| i.flow_control() == FlowControl::Next).find(|i| i.op0_register() == Register::EAX)?;
+    (sets.mnemonic() == Mnemonic::Mov && sets.op1_kind() == OpKind::Immediate32).then(|| sets.immediate32())
+}
+
 pub fn helper(name: &str) -> Option<Helper> {
     HELPERS.iter().find(|h| h.0 == name).map(|h| h.1)
 }
@@ -251,6 +259,77 @@ pub fn import_sizes(folders: &[std::path::PathBuf]) -> HashMap<String, u32> {
         }
     }
     out
+}
+
+/// A library function's first bytes, `None` where the linker fills something in.
+pub type Code = Vec<Option<u8>>;
+
+/// How much of a function is compared, and how much of that has to be more than what's filled in.
+const ENOUGH: (usize, usize) = (64, 24);
+
+/// The code of the compiler's own helpers in a folder's libraries: what they take isn't where any
+/// function's arguments are, so a call of one that nobody named can't be read.
+pub fn helper_code(folders: &[std::path::PathBuf]) -> Vec<(&'static str, Code)> {
+    let mut out = Vec::new();
+    for f in folders {
+        let Ok(list) = std::fs::read_dir(f) else { continue };
+        for e in list.flatten() {
+            if e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lib"))
+                && e.metadata().is_ok_and(|m| m.len() < 4 << 20)
+                && let Ok(b) = std::fs::read(e.path())
+            {
+                helpers_in(&b, &mut out);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn helpers_in(b: &[u8], out: &mut Vec<(&'static str, Code)>) -> Option<()> {
+    let big = |o: usize| b.get(o..o + 4).map(|n| u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize);
+    let n = big(68)?;
+    let names = b.get(72usize.checked_add(n.checked_mul(4)?)?..)?;
+    for (k, name) in names.split(|c| *c == 0).take(n).enumerate() {
+        let known = HELPERS.iter().map(|h| h.0).find(|h| h.as_bytes() == name);
+        if let (Some(known), Some(at)) = (known, big(72 + 4 * k)) {
+            out.extend(code_of(b.get(at.checked_add(60)?..)?, known).map(|c| (known, c)));
+        }
+    }
+    Some(())
+}
+
+/// The code of one function of an object file.
+fn code_of(o: &[u8], name: &str) -> Option<Code> {
+    use crate::image::{text_at, u16_at, u32_at};
+    let (symbols, count) = (u32_at(o, 8)? as usize, u32_at(o, 12)? as usize);
+    let strings = symbols.checked_add(count.checked_mul(18)?)?;
+    let called = |s: usize| {
+        if u32_at(o, s) == Some(0) { text_at(o, strings + u32_at(o, s + 4).unwrap_or(0) as usize) } else { text_at(o.get(..s + 8).unwrap_or(&[]), s) }
+    };
+    let mut k = 0;
+    while k < count {
+        let s = symbols + 18 * k;
+        let section = u16_at(o, s + 12)?;
+        if section > 0 && section < 0x7fff && called(s) == name {
+            let (from, head) = (u32_at(o, s + 8)? as usize, 20 + usize::from(u16_at(o, 16)?) + 40 * (usize::from(section) - 1));
+            let (size, raw) = (u32_at(o, head + 16)? as usize, u32_at(o, head + 20)? as usize);
+            let (links, many) = (u32_at(o, head + 24)? as usize, usize::from(u16_at(o, head + 32)?));
+            let mut code: Code = o.get(raw + from..(raw + from + ENOUGH.0).min(raw + size))?.iter().map(|b| Some(*b)).collect();
+            for l in 0..many {
+                let at = (u32_at(o, links + 10 * l)? as usize).wrapping_sub(from);
+                (0..4).filter_map(|j| at.checked_add(j)).for_each(|j| {
+                    if let Some(c) = code.get_mut(j) {
+                        *c = None;
+                    }
+                });
+            }
+            return (code.iter().flatten().count() >= ENOUGH.1).then_some(code);
+        }
+        k += 1 + usize::from(*o.get(s + 17)?);
+    }
+    None
 }
 
 fn read_sizes(path: &Path, out: &mut HashMap<String, u32>) {

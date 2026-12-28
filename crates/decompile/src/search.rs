@@ -384,7 +384,7 @@ const TURNS: u32 = 4;
 
 /// The ways of reading a whole function, the likeliest first.
 fn readings() -> Vec<(Choices, bool)> {
-    let mut out = vec![(CHOICES, true), (CHOICES, false), (Choices { table: false, ..CHOICES }, true)];
+    let mut out = vec![(CHOICES, true), (Choices { before: true, ..CHOICES }, true), (CHOICES, false), (Choices { table: false, ..CHOICES }, true)];
     for objects in [true, false] {
         for n in 1..16 {
             let on = |k: u32| n >> k & 1 == 0;
@@ -406,8 +406,17 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
     let drafts = in_parallel(entries, |e, l| {
         let mut seen = HashSet::new();
         let mut all = Vec::new();
-        // With no time, each function is written the likeliest way only.
-        for (c, objects) in readings().into_iter().take(if limits.time.is_zero() { 1 } else { usize::MAX }) {
+        let mut ways = readings();
+        if limits.time.is_zero() {
+            // With no time, each function is written the two likeliest ways only, and as one that
+            // gives back what its last call does, which nothing in it may show.
+            ways.truncate(2);
+            ways.push((Choices { gives: Some(true), ..CHOICES }, true));
+        }
+        for (c, objects) in ways {
+            if limits.time.is_zero() && c.gives.is_some() && all.first().is_some_and(|(_, x): &(String, Source)| x.gives.is_some()) {
+                break;
+            }
             if let Some(x) = crate::source(s, e, l, &destructors, c, objects) {
                 let text = print::print(&s.program, &types, &x);
                 if seen.insert(hash(&text)) {
@@ -446,6 +455,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         });
     }
     let mut compiled = tries.len();
+    let written: Vec<(usize, String)> = if limits.time.is_zero() { tries.iter().map(|t| (t.job, t.text.clone())).collect() } else { Vec::new() };
     let results = measure(s, &jobs, &tries);
     for ((t, r), x) in tries.into_iter().zip(results).zip(sources) {
         let j = &mut jobs[t.job];
@@ -464,6 +474,9 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             Err(m) if j.found.tries == 1 => j.found.error = m,
             Err(_) => {}
         }
+    }
+    if limits.time.is_zero() {
+        compiled += among(s, &mut jobs, &known, written);
     }
     // Turns of looking again from the start, and how things stood at the last one.
     let (mut turns, mut stood, mut same) = (0, (0, 0), 0);
@@ -515,6 +528,33 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         });
     }
     jobs.into_iter().map(|j| j.found).collect()
+}
+
+/// Without time to look for more: each first draft after its callees, all of them and one by one.
+/// How many sources were compiled.
+fn among(s: &Split, jobs: &mut [Job], known: &Known, written: Vec<(usize, String)>) -> usize {
+    let mut tries = Vec::new();
+    for (k, text) in written {
+        let Some(j) = jobs.get(k).filter(|j| !j.found.exact() && !j.callees.is_empty()) else { continue };
+        let one = j.callees.iter().take(if j.callees.len() > 1 { 6 } else { 0 }).map(|c| vec![*c]);
+        for after in std::iter::once(j.callees.clone()).chain(one) {
+            if let Some(text) = dressed(text.clone(), &after, known) {
+                tries.push(Try { job: k, text, moves: Vec::new(), after, version: None });
+            }
+        }
+    }
+    let results = measure(s, jobs, &tries);
+    let n = tries.len();
+    for (t, r) in tries.into_iter().zip(results) {
+        let j = &mut jobs[t.job];
+        j.found.tries += 1;
+        if let Ok((n, code)) = r
+            && worth(Some(&n)) > j.found.worth()
+        {
+            (j.found.score, j.found.text, j.found.after, j.code) = (Some(n), t.text, t.after, code);
+        }
+    }
+    n
 }
 
 /// What each function calls that could have been in front of it, and those callees' sources: only

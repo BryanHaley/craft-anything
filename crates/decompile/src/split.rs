@@ -6,6 +6,7 @@ use crate::compiler::Compiler;
 use crate::image::Image;
 use crate::object::{Compiled, Object, Refers};
 use crate::program::Program;
+use crate::reach::Module;
 use crate::score::{Score, Target, address_in, compare};
 use crate::shape::Shapes;
 use serde_json::Value;
@@ -59,11 +60,24 @@ impl Split {
                 }
             }
         }
-        let program = Program::new(image, &starts, names);
-        let library_blocks = blocks(&program, &library);
         let compiler = compiler(folder)?;
         let libraries: Vec<PathBuf> = compiler.include.iter().filter_map(|i| Some(i.parent()?.join("lib"))).collect();
-        let shapes = Shapes::new(&program, &crate::facts::import_sizes(&libraries));
+        let helpers = crate::facts::helper_code(&libraries);
+        for e in starts.iter().filter(|e| !names.contains_key(e)).copied().collect::<Vec<_>>() {
+            let is = |c: &crate::facts::Code| image.read(e, c.len()).is_some_and(|b| b.iter().zip(c).all(|(b, c)| c.is_none_or(|c| c == *b)));
+            if let Some((n, _)) = helpers.iter().find(|h| is(&h.1)) {
+                names.insert(e, (*n).to_string());
+            }
+        }
+        let program = Program::new(image, &starts, names);
+        let library_blocks = blocks(&program, &library);
+        // The library files that came with the program, where they're there.
+        let modules: Vec<Module> = std::fs::read_dir(folder.join("modules"))
+            .into_iter()
+            .flat_map(|l| l.flatten())
+            .filter_map(|e| Some(Module::read(&e.file_name().to_string_lossy(), Image::pe(std::fs::read(e.path()).ok()?)?)))
+            .collect();
+        let shapes = Shapes::beside(&program, &crate::facts::import_sizes(&libraries), &modules);
         let mut s = Self { studied: Studied { program, shapes, list: Vec::new() }, library, library_blocks, compiler, targets: BTreeMap::new() };
         s.studied.list = s.own();
         s.targets = s.own().into_iter().filter_map(|e| Some((e, Target::new(&s.program, s.program.functions.get(&e)?)))).collect();

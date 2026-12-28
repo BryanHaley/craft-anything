@@ -69,8 +69,13 @@ pub struct Program {
     /// It's an object file, not a linked program. What is done only for these came after the
     /// sources written for linked programs were fixed, and changes some of them.
     pub object: bool,
+    /// [`crate::ssa`] reads its code, which is 32-bit Visual C++'s.
+    pub visual: bool,
     /// Nothing was optimised: each variable is always in its place in the frame.
     pub kept: bool,
+    /// Visual C++'s `/GS`: the function that looks whether a number at the end of a frame is still
+    /// what it was, and where the program keeps that number.
+    pub check: Option<(u32, u32)>,
 }
 
 /// Visual C++'s table of what to destroy, and what to catch, in one function.
@@ -121,7 +126,7 @@ impl Program {
 
     /// The same, where `open` are functions outside and `c` says it's made from C.
     pub fn among(image: Image, starts: &BTreeSet<u32>, names: BTreeMap<u32, String>, open: BTreeSet<u32>, c: bool) -> Self {
-        let mut p = Self { image, names, open, c, ..Self::default() };
+        let mut p = Self { image, names, open, c, visual: true, ..Self::default() };
         p.read_exceptions();
         let handlers: BTreeSet<u32> = p.exceptions.values().flat_map(|t| t.tries.iter().flat_map(|t| t.catches.iter().map(|c| c.code))).collect();
         let list: Vec<u32> = starts.iter().copied().collect();
@@ -152,7 +157,52 @@ impl Program {
                 p.functions.insert(entry, f);
             }
         }
+        p.check = p.functions.keys().find_map(|e| p.checks(*e).map(|at| (*e, at)));
         p
+    }
+
+    /// `cmp ecx, [number]; jne out; ret; out: jmp failed`: the number, where that's what is here.
+    fn checks(&self, entry: u32) -> Option<u32> {
+        let code = decode(self.image.read(entry, 10)?, entry);
+        let [compare, jump, back, out, ..] = &code[..] else { return None };
+        let compares = compare.mnemonic() == Mnemonic::Cmp && compare.op0_kind() == OpKind::Register && compare.op0_register() == Register::ECX;
+        let absolute = compare.op1_kind() == OpKind::Memory && compare.memory_base() == Register::None && compare.memory_index() == Register::None;
+        let leaves = jump.mnemonic() == Mnemonic::Jne && jump.near_branch32() == out.ip32() && back.mnemonic() == Mnemonic::Ret;
+        (compares && absolute && leaves).then(|| compare.memory_displacement32())
+    }
+
+    /// Where functions go on after a `catch` body, which gives that back (`mov eax, there; ret`), and the
+    /// filters and bodies of `__except` in the table a function with one puts on the stack: -1 and
+    /// both for each.
+    fn parts_of_tries(&self, list: &[u32]) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        for (k, s) in list.iter().enumerate() {
+            let end = list.get(k + 1).copied().unwrap_or(u32::MAX);
+            let Some(code) = self.image.from(*s) else { continue };
+            let code = decode(code.get(..((end - s) as usize).min(code.len())).unwrap_or(&[]), *s);
+            for w in code.windows(2) {
+                let gives = w[0].mnemonic() == Mnemonic::Mov && w[0].op0_register() == Register::EAX && w[0].op1_kind() == OpKind::Immediate32;
+                if gives && w[1].mnemonic() == Mnemonic::Ret && w[1].op_count() == 0 && w[0].immediate32().abs_diff(*s) < 0x4000 {
+                    out.insert(w[0].immediate32());
+                }
+            }
+            let pushed: Vec<u32> =
+                code.iter().take(6).filter(|i| i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Immediate32).map(Instruction::immediate32).collect();
+            let [table, handler] = pushed[..] else { continue };
+            if self.image.is_code(table) || !self.image.is_code(handler) || self.exceptions.contains_key(&handler) {
+                continue;
+            }
+            for n in 0..16 {
+                let word = |j: u32| self.image.u32(table + 12 * n + 4 * j);
+                let (Some(from), Some(filter), Some(body)) = (word(0), word(1), word(2)) else { break };
+                let own = |a: u32| (*s..s + 0x4000).contains(&a);
+                if from != u32::MAX && from >= n || !own(body) || filter != 0 && !own(filter) {
+                    break;
+                }
+                out.extend([filter, body]);
+            }
+        }
+        out
     }
 
     /// Fill `called`; the tables jumps read are returned.
@@ -188,6 +238,17 @@ impl Program {
         }
         self.called.extend(held);
         self.called.retain(|c| !handlers.contains(c));
+        // Where a function goes on after a `catch`, and its `__except` parts, are parts of it.
+        let calls: BTreeSet<u32> = list
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| Some((*s, list.get(k + 1).copied().unwrap_or(u32::MAX), self.image.from(*s)?)))
+            .flat_map(|(s, end, code)| decode(code.get(..((end - s) as usize).min(code.len())).unwrap_or(&[]), s))
+            .filter(Instruction::is_call_near)
+            .map(|i| i.near_branch32())
+            .collect();
+        let parts = self.parts_of_tries(list);
+        self.called.retain(|c| !parts.contains(c) || calls.contains(c));
         tables
     }
 

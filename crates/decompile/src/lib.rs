@@ -42,6 +42,7 @@ pub mod numbered;
 pub mod object;
 pub mod omf;
 pub mod pairs;
+pub mod passed;
 pub mod pcode;
 pub mod picks;
 pub mod plain;
@@ -49,6 +50,7 @@ pub mod pool;
 pub mod print;
 pub mod program;
 pub mod raise;
+pub mod reach;
 pub mod reals;
 pub mod report;
 pub mod rest;
@@ -104,7 +106,12 @@ pub fn decompile(s: &Studied, entries: &[u32]) -> Vec<(u32, String)> {
 pub fn types_of(s: &Studied, destructors: &Destructors) -> types::Types {
     let mut all = in_parallel(&s.list, |e, l| source(s, e, l, destructors, Choices { table: false, ..CHOICES }, false));
     all.sort_by_key(|s| s.entry);
-    types::Types::of(&s.program, &all)
+    let mut out = types::Types::of(&s.program, &all);
+    if s.program.visual {
+        out.bools = types::bools(&all, &s.shapes.bytes);
+        out.fractions = types::fractions(&all);
+    }
+    out
 }
 
 /// SLEIGH is set up once for each stretch of work: it can't be shared.
@@ -175,7 +182,8 @@ impl Destructors {
 
 use raise::Choices;
 
-const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true, habits: language::PLAIN.habits };
+const CHOICES: Choices =
+    Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true, before: false, habits: language::PLAIN.habits };
 
 const LEAKS: &str = "memory given back when a constructor fails";
 
@@ -206,7 +214,19 @@ fn written(s: &Studied, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guar
     let raised = raise::raise(linked, &s.program, &s.shapes, choices, guard);
     let mut source = raised.source.clone();
     source.body = structure::structure(&s.program, &raised);
-    shape_up(&mut source, &linked.code);
+    // Its last call is given its own arguments as they came.
+    let last = match source.body.last() {
+        Some(tree::Stmt::Do(tree::Expr::Call(c)) | tree::Stmt::Return(Some(tree::Expr::Call(c)))) => Some(c),
+        Some(tree::Stmt::Return(None)) => match source.body.iter().nth_back(1) {
+            Some(tree::Stmt::Do(tree::Expr::Call(c))) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    };
+    let own: Vec<tree::Expr> = source.params.iter().filter_map(|p| p.1).map(tree::Expr::Var).collect();
+    let whole = own.len() == source.params.len() && last.is_some_and(|c| c.args.ends_with(&own));
+    source.gathered = whole && s.shapes.gathered.contains(&source.entry);
+    shape_up(&mut source, &linked.code, s.program.visual);
     if s.program.kept {
         frame::settle(&mut source);
     } else if s.program.object {
@@ -247,15 +267,20 @@ fn as_whole(e: &mut tree::Expr, vars: &[tree::Slot]) {
 }
 
 /// Changes to the tree that every function gets.
-fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction]) {
+fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction], visual: bool) {
     let mut uses: HashMap<tree::Var, u32> = HashMap::new();
     tree::each_expr(&source.body, &mut |e| {
         if let tree::Expr::Var(v) = e {
             *uses.entry(*v).or_default() += 1;
         }
     });
+    let gives = source.gives.is_some();
     let mut body = std::mem::take(&mut source.body);
-    tree::each_body_mut(&mut body, &mut |b| raise::join_copies(b, &uses, code));
+    tree::each_body_mut(&mut body, &mut |b| raise::join_copies(b, &uses, code, visual.then_some(gives)));
+    let copied = raise::copied_stores(code);
+    if !copied.is_empty() {
+        raise::assign_inside(&mut body, |at| copied.contains(&at));
+    }
     // One that never says what it gives back gives nothing: what's in the register is left over.
     let mut says = false;
     tree::each_stmt(&body, &mut |s| says |= matches!(s, tree::Stmt::Return(Some(_)) | tree::Stmt::Give(_)));
@@ -269,6 +294,16 @@ fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction]) {
 /// written as such.
 fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
     let mut out = plain_source(s, entry, lifter, destructors, choices, objects)?;
+    let deep = s.program.visual && !s.program.object;
+    let before = if deep { Some(out.clone()) } else { None };
+    let crossed = passed::group(&mut out, deep);
+    if let Some(before) = before
+        && !crossed.is_empty()
+        && !scope::chained(&mut out, &crossed)
+    {
+        out = before;
+        passed::group(&mut out, false);
+    }
     if choices.table {
         scope::table(&mut out, |t| !types::slots(&s.program, t).is_empty());
     }
@@ -287,6 +322,10 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
     let proto = s.shapes.protos.get(&entry).cloned().unwrap_or_default();
     let gives = raise::returned(&mut linked, &proto, choices);
     let choices = Choices { gives: Some(gives.is_some()), ..choices };
+    let mut guard = guard;
+    if s.program.visual && !s.program.object {
+        guard.merge(&mut linked);
+    }
     // Objects that turn out not to be understood are left as the plain code they are.
     let mut skip: BTreeSet<usize> = guard
         .states
@@ -322,6 +361,9 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
             )
         })
         .collect();
+    let copied = !raise::copied_stores(&linked.code).is_empty();
+    let linked_calls: Vec<u32> = linked.code.iter().filter(|i| i.is_call_near() || i.is_jmp_near()).map(iced_x86::Instruction::near_branch32).collect();
+    skip.extend((0..guard.states.len()).filter(|k| guard.same[*k] != *k));
     while objects && skip.len() < guard.states.len() {
         let mut x = linked.clone();
         let mut kept = BTreeSet::new();
@@ -334,8 +376,24 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
         let mut out = written(s, &x, choices, Some(&guard));
         news(&mut out, &guard, &entered, &mut left);
         out.things.retain(|k, _| !skip.contains(k));
+        // One that's called for every object there is here wasn't where this function could see it.
+        let calls = |by: u32| linked_calls.iter().filter(|c| **c == by).count();
+        let called: BTreeSet<u32> = out
+            .things
+            .values()
+            .map(|t| t.by)
+            .filter(|by| {
+                calls(*by)
+                    >= guard.states.iter().enumerate().filter(|s| guard.same[s.0] == s.0 && matches!(s.1.1, Some(Act::Destroy(_, b)) if b == *by)).count()
+            })
+            .collect();
         for (k, t) in &mut out.things {
-            t.code = if kept.contains(k) { &destructors.kept } else { &destructors.source }.get(&t.by).cloned();
+            let written = if kept.contains(k) { &destructors.kept } else { &destructors.source };
+            t.code = written.get(&t.by).filter(|_| !s.program.visual || !called.contains(&t.by)).cloned();
+            // The way it was written shows here, where the compiler put it into something else.
+            if let Some(d) = t.code.as_mut().filter(|_| copied) {
+                raise::assign_inside(&mut Arc::make_mut(d).body, |_| true);
+            }
         }
         match scope::scopes(&mut out) {
             Ok(()) => {

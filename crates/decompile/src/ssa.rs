@@ -39,6 +39,10 @@ pub enum Text {
     Compare,
     /// `strcmp`: left and right; its result.
     Order,
+    /// `strcpy`: to and from.
+    Put,
+    /// `strcat`: to and from.
+    Join,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,9 +162,13 @@ pub struct Ssa {
     pub top: i32,
     /// What's been put in each slot of a function with an exception frame.
     pub kept: BTreeMap<i32, Vec<Id>>,
+    /// The object a `/GS` check guards: only one with an array of characters gets a check.
+    pub buffer: Option<i32>,
     pub moved: Vec<Id>,
     /// See [`crate::program::Program::object`].
     pub object: bool,
+    /// The same for a linked program of Visual C++'s ([`Program::visual`]).
+    pub visual: bool,
     /// Sums of two numbers and something: which, the inner sum, and what was added to that.
     pub folds: Vec<(Id, Id, u64)>,
     /// They were looked at: from here on two sums stay two.
@@ -296,8 +304,16 @@ struct Build<'a> {
     touched: BTreeMap<i32, u32>,
     looked_at: BTreeSet<i32>,
     stored: BTreeSet<i32>,
+    /// The words put on the stack, and what each was.
+    words: Vec<(i32, Id)>,
     /// Places in the frame named by how far they are from its register.
     framed: BTreeSet<i32>,
+    /// Where the number a `/GS` check looks at is ([`Program::check`]).
+    check: Option<i32>,
+    /// Where room is made for an object passed by value.
+    passes: crate::passed::Rooms,
+    /// Structures of the function's own that are only copied: where, and how many bytes.
+    copied: BTreeMap<i32, i32>,
     guard: Option<&'a Guard>,
 }
 
@@ -344,7 +360,8 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
     // Once to see which slots have their address taken, and again with those left in memory.
     let mut objects = Vec::new();
     let mut wide = BTreeSet::new();
-    for round in 0..3 {
+    let mut late = BTreeSet::new();
+    for round in 0..4 {
         let s = Ssa {
             entry: f.entry,
             nodes: Vec::new(),
@@ -359,8 +376,10 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             flags: false,
             top: 0,
             kept: BTreeMap::new(),
+            buffer: None,
             moved: Vec::new(),
             object: p.object,
+            visual: p.visual,
             folds: Vec::new(),
             parted: false,
             variables: BTreeSet::new(),
@@ -393,27 +412,38 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             touched: BTreeMap::new(),
             looked_at: BTreeSet::new(),
             stored: BTreeSet::new(),
+            words: Vec::new(),
             framed: BTreeSet::new(),
+            check: None,
+            copied: if p.visual && !p.object { crate::reach::copied(&code, shape) } else { BTreeMap::new() },
+            passes: if p.c || p.kept { crate::passed::Rooms::default() } else { crate::passed::Rooms::of(&code, shape, &blocks) },
             guard,
         };
         b.run();
         b.s.settle();
+        late.extend(b.found_late());
         b.find_escapes();
+        b.escapes.extend(&late);
         let next = b.extents();
         let more: BTreeSet<i32> = b.touched.iter().filter(|(_, n)| **n == 8).map(|(k, _)| *k).collect();
-        if round == 2 || (next == objects && more == wide) {
+        if round == 3 || (next == objects && more == wide) {
             let looked_at = std::mem::take(&mut b.looked_at);
             b.s.zeroed.retain(|k| !looked_at.contains(k));
+            let buffer = b.check.and_then(|c| next.iter().find(|o| o.1 == c)).map(|o| o.0);
             let mut s = b.weave.s;
+            s.buffer = buffer;
             if !sse.is_empty()
                 && let Some(abi) = crate::abi::abi("x86-visual")
             {
                 crate::copies::join(&mut s, abi, &BTreeSet::new(), &BTreeSet::new());
             }
-            if p.object {
-                crate::divide::undo(&mut s);
+            if p.visual && !p.object {
+                crate::idioms::strings(&mut s, &p.image);
+                crate::copies::gather(&mut s);
+                crate::idioms::unsigned(&mut s, &p.image);
             }
-            if p.object && !p.kept {
+            crate::divide::undo(&mut s);
+            if !p.kept {
                 crate::idioms::find(&mut s);
             }
             if p.kept {
@@ -602,7 +632,7 @@ impl Ssa {
         let Some(i) = self.code.get(k).filter(|i| i.ip32() == n.addr) else { return false };
         match i.mnemonic() {
             Mnemonic::Lea => i.memory_index() == Register::None,
-            Mnemonic::Inc | Mnemonic::Dec => self.object && i.op0_kind() == OpKind::Register,
+            Mnemonic::Inc | Mnemonic::Dec => i.op0_kind() == OpKind::Register,
             Mnemonic::Add | Mnemonic::Sub => i.op0_kind() == OpKind::Register && i.op1_kind() != OpKind::Register && i.op1_kind() != OpKind::Memory,
             _ => false,
         }
@@ -927,7 +957,7 @@ impl Ssa {
                 None
             }
             // `not` after `neg`: one less.
-            OpCode::Int(IntOp::Bitwise(BoolOp::Negate)) if self.object => match akind {
+            OpCode::Int(IntOp::Bitwise(BoolOp::Negate)) if !self.code.is_empty() => match akind {
                 Kind::Op(OpCode::Int(IntOp::Negate)) => {
                     let less = self.number(u64::MAX, size, id);
                     Some(self.derived(OpCode::Int(IntOp::Add), vec![sub(self, 0)?, less], size, id))
@@ -978,7 +1008,7 @@ impl Ssa {
                     return Some(a);
                 }
                 // A byte of a register is told by what it's a part of.
-                if a == b || self.step > 1 && size == 1 && self.alike(a, b, 0) {
+                if a == b || (self.step > 1 || self.visual) && size == 1 && self.alike(a, b, 0) {
                     return Some(self.number(0, size, id));
                 }
                 if consts[0] == Some(0) {
@@ -1409,7 +1439,7 @@ impl Ssa {
                 return Some(r);
             }
             // Bits of one byte of a register looked at: they're the whole's.
-            if self.object
+            if !self.code.is_empty()
                 && na.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And)))
                 && let Some(c) = self.constant(na.ins[1])
                 && let part = self.node(na.ins[0]).clone()
@@ -1614,10 +1644,58 @@ impl Ssa {
         }
     }
 
+    /// Which values are a byte or two put in a register that kept the rest of something else, on some
+    /// way there: whoever takes one looks at no more than that.
+    fn stale(&self) -> Vec<bool> {
+        let mut out = vec![false; self.nodes.len()];
+        if !self.visual {
+            return out;
+        }
+        let left = |n: &Node| {
+            let rest = self.node(n.ins[0]);
+            let of = match rest.kind {
+                Kind::Undef => return true,
+                Kind::Op(OpCode::Subpiece) => self.resolve(rest.ins[0]),
+                _ => return false,
+            };
+            // One made from what was there changes it.
+            let mut todo = vec![(n.ins[1], 0)];
+            while let Some((id, depth)) = todo.pop() {
+                let id = self.resolve(id);
+                if id == of || depth > 4 {
+                    return false;
+                }
+                if matches!(self.nodes[id as usize].kind, Kind::Op(_)) {
+                    todo.extend(self.nodes[id as usize].ins.iter().map(|i| (*i, depth + 1)));
+                }
+            }
+            true
+        };
+        loop {
+            let mut changed = false;
+            for (k, n) in self.nodes.iter().enumerate().filter(|(_, n)| n.size == 4) {
+                let is = match n.kind {
+                    Kind::Op(OpCode::Piece) => left(n),
+                    Kind::Phi => n.ins.iter().any(|i| out[self.resolve(*i) as usize]),
+                    _ => false,
+                };
+                if is && !out[k] {
+                    out[k] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return out;
+            }
+        }
+    }
+
     /// Values only the low part of which anything needs are made that size.
     fn narrow(&mut self) {
         for _ in 0..3 {
             let live = self.live();
+            let stale = self.stale();
+            let low = |id: Id| stale.get(id as usize) == Some(&true) && self.nodes[id as usize].kind == Kind::Phi;
             let mut need = vec![0u32; self.nodes.len()];
             let mut todo: Vec<Id> = Vec::new();
             for (k, n) in self.nodes.iter().enumerate() {
@@ -1638,7 +1716,7 @@ impl Ssa {
                     }
                     End::Return { eax, edx, st0 } => {
                         for x in [eax, edx, st0] {
-                            need[*x as usize] = self.nodes[*x as usize].size;
+                            need[*x as usize] = if low(*x) { 1 } else { self.nodes[*x as usize].size };
                             todo.push(*x);
                         }
                     }
@@ -1651,6 +1729,7 @@ impl Ssa {
                 for (k, i) in n.ins.iter().enumerate() {
                     let s = self.nodes[*i as usize].size;
                     let want = match n.kind {
+                        Kind::Call(_) if low(*i) => 1,
                         Kind::Phi => d,
                         Kind::Op(OpCode::Copy) => d,
                         Kind::Op(OpCode::Piece) => {
@@ -1686,7 +1765,12 @@ impl Ssa {
                         // A new narrow phi, widened back for those that ask for the whole.
                         let small = self.raw(Kind::Phi, Vec::new(), need[k], n.addr, n.block);
                         self.nodes[small as usize].at = n.at;
-                        let wide = self.raw(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))), vec![small], 4, n.addr, n.block);
+                        let wide = if stale.get(k) == Some(&true) {
+                            let rest = self.raw(Kind::Undef, Vec::new(), 4 - need[k], n.addr, n.block);
+                            self.raw(Kind::Op(OpCode::Piece), vec![rest, small], 4, n.addr, n.block)
+                        } else {
+                            self.raw(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))), vec![small], 4, n.addr, n.block)
+                        };
                         self.nodes[wide as usize].at = n.at;
                         self.moved[k] = wide;
                         let ins = n
@@ -1746,8 +1830,33 @@ impl Build<'_> {
         self.try_seal();
     }
 
-    fn load(&mut self, at: Id, size: u32, addr: u32) -> Id {
+    /// A place on the stack as an instruction sees it ([`crate::passed::Rooms`]).
+    fn placed(&mut self, at: Id, addr: u32) -> Id {
         let at = self.s.resolve(at);
+        let Kind::Stack(k) = self.s.nodes[at as usize].kind else { return at };
+        let to = self.passes.at(k, addr);
+        if to == k { at } else { self.put(Kind::Stack(to), Vec::new(), 4, addr) }
+    }
+
+    /// An address taken from the stack pointer is one in the room that's there.
+    fn in_room(&mut self, i: &Instruction) {
+        let taken = match i.mnemonic() {
+            Mnemonic::Mov => i.op1_register() == Register::ESP,
+            Mnemonic::Lea => i.memory_base() == Register::ESP,
+            _ => false,
+        };
+        if taken && i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32() && i.op0_register() != Register::ESP {
+            let l = Loc::Reg(u32::from(i.op0_register().number() as u8) * 4);
+            let now = self.now(l);
+            let to = self.placed(now, i.ip32());
+            if to != self.s.resolve(now) {
+                self.keep(l, to);
+            }
+        }
+    }
+
+    fn load(&mut self, at: Id, size: u32, addr: u32) -> Id {
+        let at = self.placed(at, addr);
         if let Kind::Stack(k) = self.s.nodes[at as usize].kind {
             let i = self.s.code.partition_point(|i| i.ip32() < addr);
             if self.s.code.get(i).is_some_and(|i| i.mnemonic() != Mnemonic::Pop) {
@@ -1780,13 +1889,21 @@ impl Build<'_> {
     }
 
     fn store(&mut self, at: Id, v: Id, addr: u32) {
-        let at = self.s.resolve(at);
+        if self.passes.mark(addr).is_some() {
+            return;
+        }
+        let at = self.placed(at, addr);
+        let v = self.placed(v, addr);
         let size = self.s.nodes[v as usize].size;
         let i = self.s.code.partition_point(|i| i.ip32() < addr);
         // What the compiler writes for "four bytes less" on the stack.
         let room = self.s.code.get(i).is_some_and(|i| i.mnemonic() == Mnemonic::Push && i.op0_register() == Register::ECX);
         if let Kind::Stack(k) = self.s.nodes[at as usize].kind {
             if room && self.object_at(k) {
+                return;
+            }
+            if self.guards(v) {
+                self.check = Some(k);
                 return;
             }
             if let Some(g) = self.guard {
@@ -1806,6 +1923,9 @@ impl Build<'_> {
                 }
             }
             self.stored.insert(k);
+            if size == 4 {
+                self.words.push((k, v));
+            }
             if k < 0 && size == 4 && self.s.constant(v) == Some(0) && self.s.code.get(i).is_some_and(|i| i.mnemonic() == Mnemonic::Mov) {
                 self.s.zeroed.insert(k);
             }
@@ -1830,6 +1950,17 @@ impl Build<'_> {
             return;
         }
         self.effect(Kind::Store, vec![at, v], size, addr);
+    }
+
+    /// Whether a value is the program's `/GS` number mixed with the return address.
+    fn guards(&self, v: Id) -> bool {
+        let Some((_, number)) = self.p.check else { return false };
+        let n = self.s.node(v);
+        n.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Xor)))
+            && n.ins.iter().any(|i| {
+                let l = self.s.node(*i);
+                l.kind == Kind::Load && self.s.constant(l.ins[0]) == Some(u64::from(number))
+            })
     }
 
     fn in_frame(&mut self, k: i32, addr: u32) {
@@ -1889,6 +2020,10 @@ impl Build<'_> {
                     self.call(&i);
                     continue;
                 }
+                // The compiler's own look at the frame's end is no call of the source's.
+                FlowControl::UnconditionalBranch if self.p.check.is_some_and(|c| i.is_jmp_short_or_near() && i.near_branch32() == c.0) => {
+                    return self.returned(b);
+                }
                 FlowControl::UnconditionalBranch if self.s.blocks[b].succs.is_empty() => {
                     let c = self.call(&i);
                     self.s.blocks[b].end = End::Tail(c);
@@ -1902,17 +2037,18 @@ impl Build<'_> {
                 FlowControl::Interrupt | FlowControl::Exception => return,
                 _ => {}
             }
+            if let Some(m) = self.passes.mark(addr) {
+                self.effect(Kind::Mark(m, true), Vec::new(), 0, addr);
+            }
             if self.string(&i) || self.math(&i) {
                 continue;
             }
             self.instruction(k, &i, b);
+            self.in_room(&i);
         }
         let last = self.s.code[range.end - 1];
         match last.flow_control() {
-            FlowControl::Return => {
-                let (eax, edx, st0) = (self.read(b, Loc::Reg(regs.eax)), self.read(b, Loc::Reg(regs.edx)), self.read(b, regs.st(0)));
-                self.s.blocks[b].end = End::Return { eax, edx, st0 };
-            }
+            FlowControl::Return => self.returned(b),
             FlowControl::ConditionalBranch | FlowControl::IndirectBranch => {}
             _ => {
                 if let Some(t) = self.s.blocks[b].succs.first() {
@@ -1920,6 +2056,12 @@ impl Build<'_> {
                 }
             }
         }
+    }
+
+    fn returned(&mut self, b: usize) {
+        let regs = self.s.regs;
+        let (eax, edx, st0) = (self.read(b, Loc::Reg(regs.eax)), self.read(b, Loc::Reg(regs.edx)), self.read(b, regs.st(0)));
+        self.s.blocks[b].end = End::Return { eax, edx, st0 };
     }
 
     fn string(&mut self, i: &Instruction) -> bool {
@@ -2184,7 +2326,7 @@ impl Build<'_> {
     fn call(&mut self, i: &Instruction) -> Id {
         let addr = i.ip32();
         let regs = self.s.regs;
-        let target = call_target(self.p, i);
+        let target = self.shape.through.get(&addr).map_or_else(|| call_target(self.p, i), |s| Target::Import(*s));
         let tail = !matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
         let depth = self.shape.depth.get(&addr).copied().unwrap_or(0) + if tail { 4 } else { 0 };
         let mut ins = Vec::new();
@@ -2266,14 +2408,14 @@ impl Build<'_> {
         }
         let mut n = 0;
         while n < proto.stack {
-            let k = depth + 4 * n as i32;
+            let k = self.passes.at(depth + 4 * n as i32, addr);
             // An eight-byte number is one argument.
             if !self.object_at(k) && self.wide.contains(&k) && n + 1 < proto.stack {
                 let v = self.get(Loc::Slot(k), 0, 8, addr);
                 n += 2;
                 // Two words that are nothing to each other only happen to be where one was.
                 let halves = self.s.node(v).clone();
-                if self.p.object && halves.kind == Kind::Op(OpCode::Piece) && !self.two_of_one(halves.ins[0], halves.ins[1]) {
+                if halves.kind == Kind::Op(OpCode::Piece) && !self.two_of_one(halves.ins[0], halves.ins[1]) {
                     ins.extend([halves.ins[1], halves.ins[0]]);
                 } else {
                     ins.push(v);
@@ -2296,6 +2438,14 @@ impl Build<'_> {
         }
         let gives = proto.gives;
         let floats = proto.floats;
+        // The compiler's own: finding room for a big frame, and looking whether its end was written over.
+        let k = self.s.code.partition_point(|c| c.ip32() < addr);
+        let probe = helper == Some(facts::Helper::Stack) && facts::room(&self.s.code[..k]).is_some();
+        if probe || !tail && matches!((target, self.p.check), (Target::Direct(t), Some((c, _))) if t == c) {
+            let v = self.put(Kind::Undef, Vec::new(), 4, addr);
+            self.keep(Loc::Reg(if probe { regs.eax } else { regs.ecx }), v);
+            return v;
+        }
         let id = self.effect(Kind::Call(Box::new(Callee { target, proto, slot, helper })), ins, 4, addr);
         for (l, r) in [(regs.eax, Register::EAX), (regs.ecx, Register::ECX), (regs.edx, Register::EDX)] {
             if !self.shapes.loses(target, r) {
@@ -2382,9 +2532,26 @@ impl Build<'_> {
         }
         let (x, y) = (&self.s.nodes[a as usize], &self.s.nodes[b as usize]);
         x.kind == y.kind
-            && matches!(x.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Load | Kind::Op(OpCode::Int(IntOp::Add)))
+            && (matches!(x.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Load | Kind::Op(OpCode::Int(IntOp::Add)))
+                || self.p.visual && matches!(x.kind, Kind::Op(OpCode::Int(IntOp::Multiply | IntOp::ShiftLeft))))
             && x.ins.len() == y.ins.len()
             && x.ins.iter().zip(&y.ins).all(|(p, q)| self.same_value(*p, *q))
+    }
+
+    /// The places on the stack read or written through what was only found to be their address when
+    /// all of the function had been read: they have to be somewhere.
+    fn found_late(&self) -> Vec<i32> {
+        let live = self.s.live();
+        let nodes = self.weave.s.nodes.iter().enumerate().filter(|(id, n)| live[*id] && matches!(n.kind, Kind::Load | Kind::Store));
+        let places = nodes.filter_map(|(_, n)| if let Kind::Stack(k) = self.s.node(n.ins[0]).kind { Some(k) } else { None });
+        places.filter(|k| !self.object_at(*k)).collect()
+    }
+
+    /// Whether a value was made by such an instruction.
+    fn done_by(&self, id: Id, by: Mnemonic) -> bool {
+        let at = self.s.node(id).addr;
+        let k = self.s.code.partition_point(|c| c.ip32() < at);
+        self.s.code.get(k).is_some_and(|c| c.ip32() == at && c.mnemonic() == by)
     }
 
     /// The stack addresses used for anything but loading and storing right there.
@@ -2418,22 +2585,191 @@ impl Build<'_> {
                     if compared {
                         self.ends.insert(o);
                     } else if !direct {
-                        self.escapes.insert(o);
+                        // `strcat` starts one below where the string does.
+                        let visual = self.p.visual && !self.p.object;
+                        let below = visual && n.kind == Kind::Phi && self.done_by(*i, Mnemonic::Dec);
+                        // A pointer that goes on from there may look at what's before it too.
+                        let back = if visual && n.kind == Kind::Phi { self.looks_back(id as Id) } else { 0 };
+                        self.escapes.insert(o + i32::from(below) - back);
                     }
                 }
             }
         }
+        self.copied.retain(|k, _| !self.escapes.contains(k));
+        self.escapes.extend(self.copied.keys());
         let first = self.escapes.first().copied();
         let (ends, starts) = self.ends.iter().partition(|e| first.is_some_and(|f| f < **e));
         self.ends = ends;
         self.escapes.extend::<BTreeSet<i32>>(starts);
     }
 
+    /// The objects with a virtual base: where that is, is found in the table the object starts with.
+    fn with_shared_bases(&self) -> BTreeSet<i32> {
+        let s = &self.weave.s;
+        let mut out = BTreeSet::new();
+        if !self.p.visual || self.p.object {
+            return out;
+        }
+        let load = |id: Id| {
+            let n = s.node(id);
+            // An index is counted once.
+            let once = n.kind == Kind::Op(OpCode::Int(IntOp::Multiply)) && s.constant(n.ins[1]) == Some(1);
+            let n = if once { s.node(n.ins[0]) } else { n };
+            (n.kind == Kind::Load).then(|| n.ins[0])
+        };
+        for n in s.nodes.iter().filter(|n| n.kind == Kind::Op(OpCode::Int(IntOp::Add))) {
+            for (a, b) in [(n.ins[0], n.ins[1]), (n.ins[1], n.ins[0])] {
+                // What's four bytes into the table is how far on the first such base is.
+                if let Kind::Stack(k) = s.node(a).kind
+                    && let Some(at) = load(b)
+                    && let (crate::copies::From::Value(table), 4) = crate::copies::apart(s, at)
+                    && let Some(from) = load(table)
+                    && let Kind::Stack(object) = s.node(from).kind
+                    && (object..object + 16).contains(&k)
+                {
+                    out.insert(object);
+                }
+            }
+        }
+        out
+    }
+
+    /// How far before a pointer that's stepped along something is read or written.
+    fn looks_back(&self, pointer: Id) -> i32 {
+        let s = &self.weave.s;
+        let mut most = 0;
+        for n in s.nodes.iter().filter(|n| matches!(n.kind, Kind::Load | Kind::Store)) {
+            let at = s.node(n.ins[0]);
+            if at.kind == Kind::Op(OpCode::Int(IntOp::Add))
+                && s.resolve(at.ins[0]) == pointer
+                && let Some(c) = s.constant(at.ins[1])
+            {
+                most = most.max(-(c as u32 as i32)).min(256);
+            }
+        }
+        most
+    }
+
+    /// How much of each place on the stack is read or written through a pointer that may be to it
+    /// or to another such place.
+    fn through_a_choice(&self) -> BTreeMap<i32, i32> {
+        let s = &self.weave.s;
+        let mut out: BTreeMap<i32, i32> = BTreeMap::new();
+        if !self.p.visual || self.p.object {
+            return out;
+        }
+        let place = |i: &Id| if let Kind::Stack(k) = s.node(*i).kind { Some(k) } else { None };
+        let mut either: BTreeMap<Id, BTreeSet<i32>> = BTreeMap::new();
+        for (id, n) in s.nodes.iter().enumerate().filter(|(_, n)| n.kind == Kind::Phi) {
+            let places: BTreeSet<i32> = n.ins.iter().filter_map(place).collect();
+            if places.len() > 1 {
+                either.insert(id as Id, places);
+            }
+        }
+        for n in s.nodes.iter().filter(|n| matches!(n.kind, Kind::Load | Kind::Store)) {
+            if let (crate::copies::From::Value(pointer), far) = crate::copies::apart(s, n.ins[0])
+                && let Some(places) = either.get(&s.resolve(pointer))
+                && (0..4096).contains(&far)
+            {
+                let size = if n.kind == Kind::Store { s.node(n.ins[1]).size } else { n.size };
+                for k in places {
+                    let e = out.entry(*k).or_default();
+                    *e = (*e).max(far as i32 + size as i32);
+                }
+            }
+        }
+        out
+    }
+
+    /// Where room was made on the stack, and where each ends: an object put where a call takes it
+    /// from has only that.
+    fn rooms(&self) -> BTreeMap<i32, i32> {
+        let mut out: BTreeMap<i32, i32> = BTreeMap::new();
+        let mut last = None;
+        for i in &self.s.code {
+            let made =
+                crate::passed::makes(i).filter(|_| self.passes.mark(i.ip32()).is_none()).and_then(|n| self.shape.depth.get(&i.ip32()).map(|d| (d - n, *d)));
+            if let Some((a, b)) = made {
+                // One right after another make room for one thing.
+                let b = last.filter(|l: &(i32, i32)| l.0 == b).map_or(b, |l| l.1);
+                let e = out.entry(a).or_insert(b);
+                *e = b.min(*e);
+                last = Some((a, b));
+            } else {
+                last = None;
+            }
+        }
+        out
+    }
+
+    /// How much of each place on the stack is copied word after word from one other place: that
+    /// much is one structure.
+    fn copied_words(&self) -> BTreeMap<i32, i32> {
+        let mut out: BTreeMap<i32, i32> = BTreeMap::new();
+        if !self.p.visual || self.p.object {
+            return out;
+        }
+        let mut pairs: BTreeSet<(u32, i32, crate::copies::From, i64)> = BTreeSet::new();
+        for (k, v) in &self.words {
+            let load = self.s.node(*v);
+            if load.kind == Kind::Load && load.size == 4 {
+                let (from, far) = crate::copies::apart(&self.s, load.ins[0]);
+                if from != crate::copies::From::Stack {
+                    pairs.insert((load.block, *k, from, far));
+                }
+            }
+        }
+        for (b, k, from, far) in &pairs {
+            let n = (1..16).take_while(|j| pairs.contains(&(*b, k + 4 * j, *from, far + 4 * i64::from(*j)))).count() as i32;
+            // Two words may be two variables read from members next to each other.
+            if n > 1 {
+                let e = out.entry(*k).or_default();
+                *e = (*e).max(4 + 4 * n);
+            }
+        }
+        out
+    }
+
     /// How far each object with its address taken goes: up to the next one, or to where the
     /// saved registers start.
     fn extents(&self) -> Vec<(i32, i32)> {
         let saves: Vec<i32> = self.shape.saves.iter().filter_map(|a| self.shape.depth.get(a).map(|d| d - 4)).collect();
-        let list: Vec<i32> = self.escapes.iter().copied().collect();
+        let rooms = self.rooms();
+        // What a callee goes into is one thing, though the address of a part of it is taken too.
+        let mut needs: Vec<(i32, i32)> = Vec::new();
+        let words = self.copied_words();
+        let shared = self.with_shared_bases();
+        let mut chosen = self.through_a_choice();
+        // A number that isn't at a multiple of its size is no variable: it's in the packed one it's after.
+        for (k, size) in self.touched.iter().filter(|(k, n)| self.p.visual && !self.p.object && **n > 1 && k.rem_euclid((**n).min(4) as i32) != 0) {
+            if let Some(start) = self.escapes.range(..k).next_back().filter(|s| k - **s < 256) {
+                let e = chosen.entry(*start).or_default();
+                *e = (*e).max(k - start + *size as i32);
+            }
+        }
+        for k in &self.escapes {
+            let n = self.shapes.rooms.get(&self.f.entry).and_then(|r| r.get(k)).or_else(|| self.copied.get(k)).copied().unwrap_or(1);
+            let n = n.max(words.get(k).copied().unwrap_or(0)).max(chosen.get(k).copied().unwrap_or(0));
+            let mut end = k + n;
+            // The base it shares with others comes last in it, and its address is taken too.
+            if shared.contains(k)
+                && let Some(next) = self.escapes.range(k + 16..).next()
+            {
+                end = end.max(next + 1);
+            }
+            if *k < 0 {
+                end = end.min(0);
+            }
+            end = self.guard.filter(|g| *k < g.state - 8).map_or(end, |g| end.min(g.state - 8));
+            end = saves.iter().copied().filter(|s| *s > *k).fold(end, i32::min);
+            end = self.check.filter(|c| c > k).map_or(end, |c| end.min(c));
+            end = rooms.get(k).map_or(end, |r| end.min(*r));
+            match needs.last_mut() {
+                Some(l) if *k < l.1 => l.1 = l.1.max(end),
+                _ => needs.push((*k, end)),
+            }
+        }
+        let list: Vec<i32> = needs.iter().map(|n| n.0).collect();
         let mut out: Vec<(i32, i32)> = Vec::new();
         for (n, k) in list.iter().enumerate() {
             let mut end = if *k < 0 { 0 } else { k.div_euclid(4) * 4 + 4 };
@@ -2448,23 +2784,39 @@ impl Build<'_> {
                 }
             }
             end = saves.iter().copied().filter(|s| *s > *k).fold(end, i32::min);
+            end = rooms.get(k).map_or(end, |r| end.min(*r));
+            end = self.check.filter(|c| c > k).map_or(end, |c| end.min(c));
             if let Some(next) = list.get(n + 1) {
                 end = end.min(*next);
             }
-            if let Some(e) = self.ends.range(k + 1..=end).next() {
+            let least = needs[n].1;
+            // Where the compiler keeps an object's address for its clean-up isn't the source's.
+            if self.p.visual && !self.p.object {
+                let states = self.guard.map_or(&[][..], |g| &g.states);
+                let kept = states.iter().filter_map(|s| if let Some(Act::Destroy(Place::Held(at, _), _)) = s.1 { Some(at) } else { None });
+                end = kept.filter(|at| at > k && *at >= least).fold(end, i32::min);
+            }
+            // Nothing has its address, so it's only what is copied.
+            if self.copied.contains_key(k) && least <= end {
+                out.push((*k, least));
+                continue;
+            }
+            if let Some(e) = self.ends.range(k + 1..=end).find(|e| **e >= least) {
                 out.push((*k, *e));
                 continue;
             }
             // What's both put there and read back right there is a variable of its own.
-            if let Some(own) = self.stored.range(k + 1..end).find(|k| self.looked_at.contains(k)) {
+            if let Some(own) = self.stored.range((k + 1).max(least)..end.max(k + 1).max(least)).find(|k| self.looked_at.contains(k)) {
                 // One that's only put there is for whoever has the address, so the object goes on.
-                let on = self.p.object && self.stored.range(own + 1..end).any(|k| !self.looked_at.contains(k));
+                let on = self.stored.range(own + 1..end).any(|k| !self.looked_at.contains(k));
                 if !on {
                     end = *own;
                 }
             }
             out.push((*k, end.max(k + 1)));
         }
+        out.retain(|o| !self.passes.places().any(|p| (p.0..p.1).contains(&o.0)));
+        out.extend(self.passes.places());
         // Where nothing was optimised, every other place is a variable of its own.
         for k in &self.framed {
             if !out.iter().any(|(a, b)| k >= a && k < b) {

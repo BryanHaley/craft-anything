@@ -2,6 +2,7 @@
 //! original destroys it, an argument with a destructor, or a part of the class whose constructor
 //! or destructor this is.
 
+use crate::passed::ROOM;
 use crate::raise::add;
 use crate::tree::{Bin, Call, Expr, INT, RETURNED, Role, Slot, Source, Stmt, Ty, Var, Where, Who, Whole, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +14,7 @@ pub type Bad = (usize, &'static str);
 pub fn scopes(s: &mut Source) -> Result<(), Bad> {
     let mut body = std::mem::take(&mut s.body);
     let known: BTreeSet<usize> = s.things.keys().copied().collect();
-    each_body_mut(&mut body, &mut |b| b.retain(|x| !matches!(x, Stmt::Mark(k, _) if !known.contains(k))));
+    each_body_mut(&mut body, &mut |b| b.retain(|x| !matches!(x, Stmt::Mark(k, _) if !known.contains(k) && *k < ROOM)));
     let last = body.last().filter(|x| matches!(x, Stmt::Return(_))).cloned();
     let n = body.len();
     early(&mut body[..n - usize::from(last.is_some())], &last.unwrap_or(Stmt::Return(None)));
@@ -373,10 +374,152 @@ fn from_start(body: &[Stmt], k: usize) -> bool {
     at.is_some_and(|at| body[..at].iter().all(|s| matches!(s, Stmt::Mark(..) | Stmt::Store(..) | Stmt::Set(..))))
 }
 
+/// Objects made in the one expression that uses them: those a call takes by value were made before
+/// them. What's in each scope becomes one statement; `false` when that can't be.
+pub fn chained(s: &mut Source, which: &BTreeSet<usize>) -> bool {
+    let mut body = std::mem::take(&mut s.body);
+    let mut left = which.clone();
+    let mut steps = 0;
+    each_body_mut(&mut body, &mut |list| {
+        let mut i = 0;
+        while i < list.len() {
+            if let Stmt::Scope(k, make, inner) = &list[i]
+                && which.contains(k)
+                && let Some(Where::Local(object)) = s.things.get(k).map(|t| t.at)
+                && let Some((mut before, last)) = single(inner, object, &mut steps)
+                && let set = assigned(inner)
+                && !set.iter().any(|v| uses(&list[i + 1..], *v) && !matches!(&last, Stmt::Set(w, _) if w == v))
+            {
+                let k = *k;
+                let make = make.clone();
+                left.remove(&k);
+                before.push(last);
+                // One that a call hands back is what that call gives.
+                if !make.is_empty() || !before.iter_mut().any(|x| given(x, k, object)) {
+                    let last = before.pop();
+                    before.push(Stmt::Scope(k, make, last.into_iter().collect()));
+                }
+                let n = before.len();
+                list.splice(i..=i, before);
+                i += n;
+                continue;
+            }
+            i += 1;
+        }
+    });
+    s.body = body;
+    for k in which {
+        if let Some(t) = s.things.get_mut(k) {
+            t.inline = true;
+        }
+    }
+    left.is_empty()
+}
+
+/// Take the call that makes an object as giving it.
+fn given(x: &mut Stmt, k: usize, o: Var) -> bool {
+    let mut done = false;
+    for e in x.exprs_mut() {
+        let whole = e.clone();
+        e.each_mut(&mut |x| {
+            if let Expr::Call(c) = x
+                && makes(c, o)
+                && Expr::Call(c.clone()) != whole
+                && c.args.first() != Some(&Expr::Local(o, 0))
+            {
+                let mut c = c.clone();
+                c.args.remove(room(&c).unwrap_or(0));
+                *x = Expr::Made(k, c);
+                done = true;
+            }
+        });
+    }
+    done || x.bodies_mut().into_iter().any(|b| b.iter_mut().any(|x| given(x, k, o)))
+}
+
+/// What's done while an object is there as one statement that has it once: what goes in front of its
+/// scope, and the statement.
+fn single(inner: &[Stmt], object: Var, steps: &mut usize) -> Option<(Vec<Stmt>, Stmt)> {
+    let (mut before, mut list): (Vec<Stmt>, Vec<Stmt>) = inner.iter().cloned().partition(|x| matches!(x, Stmt::Pass(..) | Stmt::Then(..)));
+    let of = |e: &Expr| matches!(e, Expr::Local(v, _) if *v == object);
+    let plain = |x: &Stmt| matches!(x, Stmt::Do(_) | Stmt::Set(..) | Stmt::Store(..));
+    // Places in a value have it itself.
+    while let Some(at) = list
+        .iter()
+        .position(|x| matches!(x, Stmt::Set(_, e) if count(&[Stmt::Do(e.clone())], |e| matches!(e, Expr::At(..) | Expr::Call(_) | Expr::Made(..))) == 0))
+    {
+        let Stmt::Set(v, e) = list.remove(at) else { return None };
+        if assigned(&list).contains(&v) || uses(&before, v) || count(&[Stmt::Do(e.clone())], |x| *x == Expr::Var(v)) > 0 {
+            return None;
+        }
+        each_expr_mut(&mut list, &mut |x| {
+            if *x == Expr::Var(v) {
+                *x = e.clone();
+            }
+        });
+    }
+    let mut more = Vec::new();
+    while list.len() > 1 && plain(&list[0]) && !matches!(list[0], Stmt::Set(..)) && count(&list[..1], of) > 0 && count(&list[1..], of) > 0 {
+        more.push(list.remove(0));
+    }
+    // What's done with it first gives it on.
+    if !more.is_empty() {
+        inside(&mut more, |e| if let Expr::Local(v, c) = e { (*v == object).then(|| add(Expr::This, i64::from(*c))) } else { None });
+        if count(&list, of) != 1 || count(&before, of) > 0 {
+            return None;
+        }
+        let value = then(steps, &mut before, more, Expr::Local(object, 0));
+        each_expr_mut(&mut list, &mut |x| {
+            if let Expr::Local(v, c) = x
+                && *v == object
+            {
+                *x = add(value.clone(), i64::from(*c));
+            }
+        });
+    }
+    while list.len() > 1 {
+        let Stmt::Set(v, value @ Expr::Call(_)) = list.remove(0) else { return None };
+        let used = |x: &Stmt| count(std::slice::from_ref(x), |e| *e == Expr::Var(v));
+        let last = list.iter().rposition(|x| used(x) > 0)?;
+        if used(&list[last]) != 1
+            || !list[..last].iter().all(|x| used(x) > 0 && matches!(x, Stmt::Do(_) | Stmt::Store(..)))
+            || assigned(&list).contains(&v)
+            || uses(&before, v)
+        {
+            return None;
+        }
+        let mut done: Vec<Stmt> = list.drain(..last).collect();
+        let value = if done.is_empty() {
+            value
+        } else {
+            inside(&mut done, |e| (*e == Expr::Var(v)).then_some(Expr::This));
+            then(steps, &mut before, done, value)
+        };
+        each_expr_mut(&mut list, &mut |x| {
+            if *x == Expr::Var(v) {
+                *x = value.clone();
+            }
+        });
+    }
+    let last = list.pop()?;
+    let one = matches!(last, Stmt::Do(_) | Stmt::Set(..) | Stmt::Scope(..));
+    let all = count(std::slice::from_ref(&last), of) + count(&before, of);
+    (one && all == 1).then_some((before, last))
+}
+
+/// A value with something done with it first.
+fn then(steps: &mut usize, before: &mut Vec<Stmt>, done: Vec<Stmt>, value: Expr) -> Expr {
+    before.push(Stmt::Then(*steps, done));
+    *steps += 1;
+    Expr::Call(Box::new(Call { who: Who::Then(*steps - 1), args: vec![value], gives: INT, varargs: false, returns: true, addr: 0 }))
+}
+
 /// Give an object a variable of its own from where it's made.
 fn apart(list: &mut [Stmt], k: usize, old: Var, new: Var) {
     let Some(up) = list.iter().position(|s| *s == Stmt::Mark(k, true)) else { return };
-    let mut from = list[..up].iter().rposition(|s| touches(s, old)).unwrap_or(up);
+    // What made it had its address; what came after may only have read it.
+    let made = list[..up].iter().rposition(|s| hands_on(s, old));
+    let mut from = made.or_else(|| list[..up].iter().rposition(|s| touches(s, old))).unwrap_or(up);
     while from > 0 && touches(&list[from - 1], old) && list[from - 1].bodies().is_empty() {
         from -= 1;
     }
@@ -567,7 +710,7 @@ impl Run {
 /// Declare each local object where it begins, with the statements that made it as its
 /// constructor.
 fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>, fixed: &BTreeSet<Var>) -> Result<(), Bad> {
-    while let Some((at, k)) = list.iter().enumerate().find_map(|(i, x)| if let Stmt::Mark(k, true) = x { Some((i, *k)) } else { None }) {
+    while let Some((at, k)) = list.iter().enumerate().find_map(|(i, x)| if let Stmt::Mark(k, true) = x { Some((i, *k)).filter(|x| x.1 < ROOM) } else { None }) {
         let Some(Where::Local(object)) = s.things.get(&k).map(|t| t.at) else { return Err((k, "not a local")) };
         let mut r = Run { k, ..Run::default() };
         let mut alive = Some(true);
@@ -867,7 +1010,7 @@ fn keep(list: &mut Vec<Stmt>, known: &mut Vec<(Expr, Expr)>, s: &mut Source) {
 
 /// Rewrite a constructor's statements to be about its own object: `own` gives what a place in
 /// the object is from inside, and the function's own object is another there.
-fn inside(make: &mut Vec<Stmt>, own: impl Fn(&Expr) -> Option<Expr>) {
+pub(crate) fn inside(make: &mut Vec<Stmt>, own: impl Fn(&Expr) -> Option<Expr>) {
     each_expr_mut(make, &mut |e| {
         if *e == Expr::This {
             *e = Expr::Outer;
@@ -940,6 +1083,16 @@ fn leaves(s: &Stmt) -> bool {
         any |= matches!(x, Stmt::Return(_) | Stmt::Give(_) | Stmt::Goto(_) | Stmt::Break | Stmt::Continue | Stmt::Mark(..) | Stmt::Label(_))
     });
     any
+}
+
+/// Whether an object's address is used for more than reading what's there.
+fn hands_on(s: &Stmt, object: Var) -> bool {
+    let (mut all, mut read) = (0, 0);
+    each_expr(std::slice::from_ref(s), &mut |e| {
+        all += usize::from(matches!(e, Expr::Local(v, _) if *v == object));
+        read += usize::from(matches!(e, Expr::At(_, p) if matches!(**p, Expr::Local(v, _) if v == object)));
+    });
+    all > read
 }
 
 fn touches(s: &Stmt, object: Var) -> bool {

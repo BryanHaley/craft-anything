@@ -52,6 +52,13 @@ fn parts<'t>(text: &'t str, name: &str) -> Option<(Vec<&'t str>, &'t str)> {
     None
 }
 
+/// Which of a function's parameters are fractions, where a text first has it.
+fn fractions(text: &str, name: &str) -> Option<Vec<bool>> {
+    let at = text.find(&format!("{name}("))? + name.len() + 1;
+    let list = text.get(at..)?.split(')').next()?;
+    Some(list.split(',').map(|p| words(p).find(|w| w.0).is_some_and(|w| w.1 == "float") && !p.contains('*')).collect())
+}
+
 /// The caller's source with each callee's in front. `None` when one can't go there.
 pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
     let mut out = String::new();
@@ -61,6 +68,13 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
     for (e, text) in callees {
         let own = [format!("sub_{e:08x}"), format!("C_{e:08x}")];
         let (lines, body) = parts(text, &own[0])?;
+        // The caller hands on each argument the way it takes the callee to be declared.
+        if let (Some(a), Some(b)) = (fractions(body, &own[0]), fractions(caller, &own[0]))
+            && a.len() == b.len()
+            && a != b
+        {
+            return None;
+        }
         // Its other names may be declared another way in the caller, so they're made its own.
         // What the compiler writes itself, it knows by name.
         let inline: BTreeSet<&str> = lines.iter().filter_map(|l| l.strip_prefix("#pragma intrinsic(")?.strip_suffix(')')).collect();

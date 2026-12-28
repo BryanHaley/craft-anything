@@ -12,6 +12,9 @@ pub enum Ty {
     Float(u32),
     /// An address of two words, a segment and a place in it ([`crate::short`]).
     Far,
+    /// A class of so many words, passed by value, and its constructor when that's a function of
+    /// the program (else 0).
+    Class(u32, u32),
 }
 
 pub const INT: Ty = Ty::Int(4, true);
@@ -22,6 +25,7 @@ impl Ty {
             Self::Void => 0,
             Self::Bool => 1,
             Self::Far => 8,
+            Self::Class(n, _) => 4 * n,
             Self::Int(n, _) | Self::Float(n) => n,
         }
     }
@@ -35,6 +39,15 @@ impl Ty {
         }
     }
 
+    /// The class's name, where it's one.
+    pub fn class(self) -> Option<String> {
+        match self {
+            Self::Class(n, 0) => Some(format!("P{n}")),
+            Self::Class(_, by) => Some(format!("P_{by:08x}")),
+            _ => None,
+        }
+    }
+
     pub fn is_float(self) -> bool {
         matches!(self, Self::Float(_))
     }
@@ -43,6 +56,7 @@ impl Ty {
         match self {
             Self::Void => "void",
             Self::Far => "char far *",
+            Self::Class(..) => "class",
             Self::Bool => "bool",
             Self::Int(1, true) => "char",
             Self::Int(1, false) => "unsigned char",
@@ -66,6 +80,8 @@ pub enum Un {
     Not,
     /// `!`
     No,
+    /// The bits of a variable for a whole number, read as a fraction.
+    Bits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,6 +204,8 @@ pub enum Who {
     },
     /// Assembly the author wrote, a line each; `{}` is the place that's the one argument.
     Assembly(Vec<String>),
+    /// What's done with a value before it's used further ([`Stmt::Then`]): gives it back.
+    Then(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +239,9 @@ pub enum Expr {
     Step(Box<Expr>, i64),
     /// A variable's value, and then so much is added to it: `v++`.
     Stepped(Var, i64),
+    /// An object of so many words made for a call where it takes its argument from, by the
+    /// statements before ([`Stmt::Pass`]).
+    Passed(Var, u32, u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +299,10 @@ pub enum Stmt {
     Scope(usize, Vec<Stmt>, Vec<Stmt>),
     /// Return an object, made by these.
     Give(Vec<Stmt>),
+    /// What makes the object the next statement passes by value ([`crate::passed`]).
+    Pass(Var, Vec<Stmt>),
+    /// What a call in the next statement does with its value, which is `this` here ([`Who::Then`]).
+    Then(usize, Vec<Stmt>),
 }
 
 /// Where an object with a destructor is.
@@ -296,6 +321,8 @@ pub struct Thing {
     pub by: u32,
     /// The destructor's own source, when the original had it where it could be inlined.
     pub code: Option<Arc<Source>>,
+    /// It's made in the one statement of its scope.
+    pub inline: bool,
 }
 
 /// The state of the object a function hands back.
@@ -336,6 +363,8 @@ pub struct Source {
     pub top: i32,
     /// How far below the stack pointer the function was entered with each object starts.
     pub places: BTreeMap<Var, i32>,
+    /// One of those that's an array of characters.
+    pub buffer: Option<Var>,
     /// The register each variable is in, for those that are in one.
     pub homes: BTreeMap<Var, u32>,
     /// Variables that are addresses of two words ([`crate::short`]).
@@ -358,6 +387,8 @@ pub struct Source {
     pub stdcall: bool,
     /// Its compiler chose the registers some arguments come in, as it does for a `static` function.
     pub chosen: bool,
+    /// The arguments are the words of one structure.
+    pub gathered: bool,
     /// Every argument in order: its type, and the variable that is it when it's used.
     pub params: Vec<(Ty, Option<Var>)>,
     pub body: Vec<Stmt>,
@@ -397,8 +428,10 @@ impl Expr {
             Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) => *t,
             Self::Real(_, n) => Ty::Float(*n),
             Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Outer | Self::Local(..) | Self::Made(..) => INT,
+            Self::Passed(_, n, by) => Ty::Class(*n, *by),
             Self::Var(v) | Self::Stepped(v, _) => vars.get(*v).map_or(INT, |s| s.ty),
             Self::Un(Un::No, _) => Ty::Bool,
+            Self::Un(Un::Bits, _) => Ty::Float(4),
             Self::Un(_, a) => promoted(a.ty(vars)),
             Self::Bin(o, ..) if o.compares() || matches!(o, Bin::Both | Bin::Either) => Ty::Bool,
             Self::Bin(Bin::Shl | Bin::Shr, a, _) => promoted(a.ty(vars)),
@@ -529,7 +562,7 @@ impl Stmt {
     pub fn bodies(&self) -> Vec<&Vec<Self>> {
         match self {
             Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
-            Self::Loop(_, _, b) | Self::Give(b) => vec![b],
+            Self::Loop(_, _, b) | Self::Give(b) | Self::Pass(_, b) | Self::Then(_, b) => vec![b],
             Self::Switch(_, c) => c.iter().map(|c| &c.body).collect(),
             _ => Vec::new(),
         }
@@ -538,7 +571,7 @@ impl Stmt {
     pub fn bodies_mut(&mut self) -> Vec<&mut Vec<Self>> {
         match self {
             Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
-            Self::Loop(_, _, b) | Self::Give(b) => vec![b],
+            Self::Loop(_, _, b) | Self::Give(b) | Self::Pass(_, b) | Self::Then(_, b) => vec![b],
             Self::Switch(_, c) => c.iter_mut().map(|c| &mut c.body).collect(),
             _ => Vec::new(),
         }

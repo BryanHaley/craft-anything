@@ -40,6 +40,8 @@ pub struct Guard {
     /// For each state: the one outside it, and what it cleans up.
     pub states: Vec<(i32, Option<Act>)>,
     pub tries: usize,
+    /// For each state, the first one that looks after the same object ([`Self::merge`]).
+    pub same: Vec<usize>,
 }
 
 impl Guard {
@@ -56,12 +58,82 @@ impl Guard {
         let state = shape.depth.get(&outside.ip32())? - 4;
         let table = p.exceptions.get(&handler)?;
         let states = table.unwind.iter().map(|(to, at)| (*to, if *at == 0 { None } else { Some(act(p, *at, state + 4)) })).collect();
-        Some(Self { state, states, tries: table.tries.len() })
+        let states: Vec<(i32, Option<Act>)> = states;
+        let same = (0..states.len()).collect();
+        Some(Self { state, states, tries: table.tries.len(), same })
     }
 
     /// The states from `s` outwards whose objects are looked at.
     fn known(&self, s: i32, skip: &BTreeSet<usize>) -> Vec<usize> {
-        self.chain(s).into_iter().map(|k| k as usize).filter(|k| !skip.contains(k)).collect()
+        let mut out: Vec<usize> = Vec::new();
+        for k in self.chain(s) {
+            let k = self.same.get(k as usize).copied().unwrap_or(k as usize);
+            if !skip.contains(&k) && !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out
+    }
+
+    /// Whether what a state looks after is passed by value: the function that takes it ends it.
+    fn handed(&self, s: &Ssa, k: usize) -> bool {
+        matches!(self.states.get(k), Some((_, Some(Act::Destroy(place @ Place::Held(..), _)))) if part_of_this(s, *place).is_none())
+    }
+
+    /// Once a call has taken one of its arguments that were made before an object, what's left is
+    /// other states, with the object in them again. Find which are the same, by the states that
+    /// follow each other. Where the compiler notes such arguments' addresses for them is of no use.
+    pub fn merge(&mut self, s: &mut Ssa) {
+        let into = states(s, self, &BTreeSet::new());
+        let mut steps = BTreeSet::new();
+        for (b, start) in into.iter().enumerate().take(s.blocks.len()) {
+            let mut now = *start;
+            for e in &s.blocks[b].effects {
+                if let Kind::State(to) = s.node(*e).kind {
+                    steps.insert((now, to));
+                    now = to;
+                }
+            }
+        }
+        for (from, to) in steps {
+            let (a, b) = (self.chain(from), self.chain(to));
+            if !a.iter().any(|k| !b.contains(k) && self.handed(s, *k as usize)) {
+                continue;
+            }
+            for x in &a {
+                for y in &b {
+                    let (x, y) = (*x as usize, *y as usize);
+                    if x != y && !self.handed(s, x) && self.states[x].1.is_some() && self.states[x].1 == self.states[y].1 {
+                        let (x, y) = (self.same[x], self.same[y]);
+                        let k = x.min(y);
+                        self.same.iter_mut().filter(|j| **j == x || **j == y).for_each(|j| *j = k);
+                    }
+                }
+            }
+        }
+        let notes: BTreeSet<i32> = self
+            .states
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| self.handed(s, *k))
+            .filter_map(|(_, x)| if let Some(Act::Destroy(Place::Held(at, _), _)) = x.1 { Some(at) } else { None })
+            .collect();
+        let gone: BTreeSet<Id> = (0..s.nodes.len() as Id)
+            .filter(|i| {
+                let n = s.node(*i);
+                n.kind == Kind::Store
+                    && matches!(s.node(n.ins[0]).kind, Kind::Stack(k) if notes.contains(&k))
+                    && matches!(s.node(n.ins[1]).kind, Kind::Stack(_))
+            })
+            .collect();
+        for b in &mut s.blocks {
+            b.effects.retain(|e| !gone.contains(e));
+        }
+    }
+
+    /// The state with exactly these looked after.
+    fn having(&self, want: &BTreeSet<usize>, skip: &BTreeSet<usize>) -> Option<i32> {
+        (-1..self.states.len() as i32).find(|k| self.known(*k, skip).into_iter().collect::<BTreeSet<_>>() == *want)
     }
 
     /// The states from `s` outwards.
@@ -529,7 +601,8 @@ fn states(s: &Ssa, g: &Guard, skip: &BTreeSet<usize>) -> Vec<i32> {
                 None => now,
                 Some(x) => {
                     let (x, now) = (g.known(x, skip), g.known(now, skip));
-                    x.iter().find(|k| now.contains(k)).map_or(-1, |k| *k as i32)
+                    let both: BTreeSet<usize> = x.iter().copied().filter(|k| now.contains(k)).collect();
+                    g.having(&both, skip).unwrap_or_else(|| x.iter().find(|k| now.contains(k)).map_or(-1, |k| *k as i32))
                 }
             };
             if into[*t].is_none_or(|x| g.known(x, skip) != g.known(new, skip)) {
@@ -604,9 +677,11 @@ fn ending(s: &mut Ssa, g: &Guard, k: usize, b: usize, before: Option<usize>, int
         let end = if c == b { before.unwrap_or(s.blocks[c].effects.len()) } else { s.blocks[c].effects.len() };
         let from = s.blocks[c].effects[..end].iter().rposition(|e| matches!(s.node(*e).kind, Kind::State(_))).map_or(0, |i| i + 1);
         let now = s.blocks[c].effects[..end].iter().rev().find_map(|e| if let Kind::State(n) = s.node(*e).kind { Some(n) } else { None }).unwrap_or(into[c]);
-        if !g.known(now, skip).contains(&k) {
+        let there = g.known(now, skip);
+        if !there.contains(&k) {
             continue;
         }
+        let out = g.having(&there.into_iter().filter(|x| *x != k).collect(), skip).unwrap_or(out);
         let called = (from..end).rev().find(|i| {
             let n = s.node(s.blocks[c].effects[*i]);
             matches!(&n.kind, Kind::Call(f) if f.target == Target::Direct(by)) && n.ins.get(1).is_some_and(|o| reaches(s, base, *o) == Some(0))
