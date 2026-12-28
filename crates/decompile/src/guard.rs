@@ -143,6 +143,52 @@ impl Guard {
         }
     }
 
+    /// The compiler notes no state for an object while nothing can be thrown. Find those that calls
+    /// hand back, by the code of a destructor on one further down: each gets a state of its own.
+    pub fn unnoted(&mut self, s: &mut Ssa, destructors: &BTreeMap<u32, Ssa>) {
+        let mut found = Vec::new();
+        // One that calls nothing is hard to tell from what else a function does.
+        let calls = |d: &Ssa| d.blocks.iter().flat_map(|b| &b.effects).any(|e| matches!(d.node(*e).kind, Kind::Call(_)));
+        let known: Vec<u32> = destructors.iter().filter(|d| calls(d.1)).map(|d| *d.0).collect();
+        for b in 0..s.blocks.len() {
+            let effects = &s.blocks[b].effects;
+            let handed = |e: &Id| {
+                let n = s.node(*e);
+                let Kind::Call(c) = &n.kind else { return None };
+                let place = n.ins.get(1 + usize::from(c.slot.is_some() || c.proto.ecx))?;
+                if let Kind::Stack(k) = s.node(*place).kind { Some(k).filter(|k| *k < 0) } else { None }
+            };
+            let Some((i, k)) = effects.iter().enumerate().rev().find_map(|(i, e)| handed(e).map(|k| (i, k))) else { continue };
+            if effects[i + 1..].iter().any(|e| matches!(s.node(*e).kind, Kind::State(_) | Kind::Mark(..))) {
+                continue;
+            }
+            let ends = |by: &u32| (i + 1..=effects.len()).rev().find(|at| destroyed(&mut s.clone(), b, *at, Place::Stack(k), *by, destructors) == Ok(false));
+            if let Some((by, at)) = known.iter().find_map(|by| ends(by).map(|at| (*by, at))) {
+                found.push((b, i, at, k, by));
+            }
+        }
+        for (b, i, at, k, by) in found {
+            let state = self.states.len();
+            self.states.push((-1, Some(Act::Destroy(Place::Stack(k), by))));
+            self.same.push(state);
+            let call = s.blocks[b].effects[i];
+            let (when, addr) = (s.node(call).at, s.node(call).addr);
+            // The rest of the block is the destructor's test: all else there was worked out before.
+            let own = |e: &Id| s.node(*e).kind == Kind::Load && matches!(s.node(s.node(*e).ins[0]).kind, Kind::Stack(j) if j == k);
+            let (own, mut rest): (Vec<Id>, Vec<Id>) = s.blocks[b].effects[at..].iter().copied().partition(own);
+            let from = at;
+            let at = from + rest.len();
+            rest.extend(own);
+            let end = s.nodes.iter().filter(|n| n.block as usize == b).map(|n| n.at).max().unwrap_or(when) + 1;
+            s.blocks[b].effects.splice(from.., rest);
+            for (at, up, when) in [(at, false, end), (i + 1, true, when)] {
+                let id = s.raw(Kind::Mark(state, up), Vec::new(), 0, addr, b as u32);
+                s.nodes[id as usize].at = when;
+                s.blocks[b].effects.insert(at, id);
+            }
+        }
+    }
+
     /// The state with exactly these looked after.
     fn having(&self, want: &BTreeSet<usize>, skip: &BTreeSet<usize>) -> Option<i32> {
         (-1..self.states.len() as i32).find(|k| self.known(*k, skip).into_iter().collect::<BTreeSet<_>>() == *want)
@@ -547,9 +593,18 @@ impl Matcher<'_> {
 /// not to be understood are returned.
 pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &BTreeSet<usize>, kept: &mut BTreeSet<usize>) -> BTreeMap<usize, &'static str> {
     let mut bad = BTreeMap::new();
+    let mut noted = g.clone();
+    // Of those found by what they do ([`Guard::unnoted`]), too.
+    let left = |s: &Ssa, e: Id| !matches!(s.node(e).kind, Kind::Mark(k, _) if skip.contains(&k));
+    for b in 0..s.blocks.len() {
+        let effects = std::mem::take(&mut s.blocks[b].effects);
+        s.blocks[b].effects = effects.into_iter().filter(|e| left(s, *e)).collect();
+    }
     if s.visual && !s.object {
         own_calls(s, g);
+        in_turn(s, &mut noted, skip, destructors);
     }
+    let g = &noted;
     match mend(s, g, skip, destructors) {
         Ok(into) => marks(s, g, skip, &into),
         Err(k) => return BTreeMap::from([(k, "its end is not found")]),
@@ -592,6 +647,61 @@ pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &
         }
     }
     bad
+}
+
+/// Once calls have taken arguments made between a statement's temporaries, the compiler counts those
+/// that are left in another order than it destroys them in. The one that ends is the one whose
+/// destructor is there.
+fn in_turn(s: &mut Ssa, g: &mut Guard, skip: &BTreeSet<usize>, destructors: &BTreeMap<u32, Ssa>) {
+    if g.same.iter().enumerate().all(|(k, j)| k == *j) {
+        return;
+    }
+    for _ in 0..4 * g.states.len() {
+        let into = states(s, g, skip);
+        let Some((e, want)) = (0..s.blocks.len()).find_map(|b| out_of_turn(s, g, (b, into[b]), skip, destructors)) else { return };
+        let to = g.having(&want.iter().copied().collect(), skip).unwrap_or_else(|| {
+            let mut outer = -1;
+            for k in want {
+                g.states.push((outer, g.states[k].1));
+                g.same.push(k);
+                outer = g.states.len() as i32 - 1;
+            }
+            outer
+        });
+        s.nodes[e as usize].kind = Kind::State(to);
+    }
+}
+
+/// The first state stored in a block, come to in state `now`, that says the wrong object has ended;
+/// and those that are still there, the outermost first.
+fn out_of_turn(s: &Ssa, g: &Guard, (b, mut now): (usize, i32), skip: &BTreeSet<usize>, destructors: &BTreeMap<u32, Ssa>) -> Option<(Id, Vec<usize>)> {
+    let there = |at: usize, k: usize| {
+        let Some((_, Some(Act::Destroy(place, by)))) = g.states.get(k) else { return false };
+        destroyed(&mut s.clone(), b, at, *place, *by, destructors).is_ok()
+    };
+    // Called before the next state is stored.
+    let called = |at: usize, k: usize| {
+        let Some((_, Some(Act::Destroy(place, by)))) = g.states.get(k) else { return false };
+        let Some(base) = base(s, *place) else { return false };
+        let next = s.blocks[b].effects.iter().skip(at).map(|e| s.node(*e)).take_while(|n| !matches!(n.kind, Kind::State(_)));
+        next.into_iter()
+            .any(|n| matches!(&n.kind, Kind::Call(c) if c.target == Target::Direct(*by)) && n.ins.get(1).is_some_and(|o| reaches(s, base, *o) == Some(0)))
+    };
+    for (i, e) in s.blocks[b].effects.iter().enumerate() {
+        let Kind::State(to) = s.node(*e).kind else { continue };
+        let (from, inner) = (g.known(now, skip), g.known(to, skip));
+        now = to;
+        let mut gone = from.iter().filter(|k| !inner.contains(k));
+        let (Some(k), None) = (gone.next(), gone.next()) else { continue };
+        if inner.is_empty() || inner.iter().any(|k| !from.contains(k)) || g.handed(s, *k) || called(i + 1, *k) {
+            continue;
+        }
+        let mut others = inner.iter().filter(|k| !g.handed(s, **k));
+        if let Some(ends) = others.clone().find(|k| called(i + 1, **k)).or_else(|| if there(i + 1, *k) { None } else { others.find(|k| there(i + 1, **k)) }) {
+            return Some((*e, from.iter().rev().copied().filter(|k| k != ends).collect()));
+        }
+    }
+    None
 }
 
 /// Ways that end with a destructor each may share the call, which gets another object from each.

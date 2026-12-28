@@ -271,6 +271,52 @@ pub enum Target {
     Pointer,
 }
 
+/// Whether the last thing pushed before a call is the address of something on the stack.
+fn given_a_place(code: &[Instruction], call: u32) -> bool {
+    let before = &code[..code.partition_point(|i| i.ip32() < call)];
+    let Some(k) = before.iter().rposition(|i| i.mnemonic() == Mnemonic::Push) else { return false };
+    let r = before[k].op0_register();
+    before[..k]
+        .iter()
+        .rev()
+        .take(4)
+        .find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register() == r)
+        .is_some_and(|i| i.mnemonic() == Mnemonic::Lea && i.memory_base() == Register::ESP)
+}
+
+/// Calls through the tables of the object a function is of, or of one it has a pointer to: those of
+/// the same slot of the same object.
+fn same_slots(code: &[Instruction]) -> Vec<Vec<u32>> {
+    let to = |i: &Instruction| if i.op_count() > 0 && i.op0_kind() == OpKind::Register { i.op0_register() } else { Register::None };
+    let loads = |i: &Instruction| i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Memory && i.memory_index() == Register::None;
+    // The register that has the object, until it gets something else at the end.
+    let me = code.iter().find(|i| i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Register && i.op1_register() == Register::ECX).map(to);
+    let Some(me) = me.filter(|r| facts::is_kept(*r)) else { return Vec::new() };
+    let mut writes = code.iter().enumerate().filter(|(_, i)| to(i) == me && i.mnemonic() != Mnemonic::Push).map(|(k, _)| k);
+    let until = writes.nth(1).unwrap_or(code.len());
+    let mut all: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+    for (k, i) in code.iter().enumerate().take(until + 1) {
+        if i.flow_control() != FlowControl::IndirectCall || i.op0_kind() != OpKind::Memory || i.memory_index() != Register::None {
+            continue;
+        }
+        let set = |r: Register, k: usize| {
+            let j = code[..k].iter().rposition(|j| to(j) == r || j.flow_control() != FlowControl::Next)?;
+            (loads(&code[j]) && to(&code[j]) == r).then_some(j)
+        };
+        let Some(table) = set(i.memory_base(), k).filter(|j| code[*j].memory_displacement32() == 0) else { continue };
+        let object = code[table].memory_base();
+        let place = if object == me {
+            u32::MAX
+        } else if let Some(j) = set(object, table).filter(|j| code[*j].memory_base() == me) {
+            code[j].memory_displacement32()
+        } else {
+            continue;
+        };
+        all.entry((place, i.memory_displacement32())).or_default().push(i.ip32());
+    }
+    all.into_values().filter(|v| v.len() > 1).collect()
+}
+
 impl Shapes {
     /// Whether a call may change a register.
     pub fn loses(&self, callee: Target, r: Register) -> bool {
@@ -585,8 +631,21 @@ impl Shapes {
         let mut guess: HashMap<u32, (u32, bool)> = HashMap::new();
         let mut best: Option<Shape> = None;
         let mut tries = 0;
+        let again = if p.visual && !p.object { same_slots(code) } else { Vec::new() };
         while tries < 6 {
             let (sh, off, order, short) = self.walk_with(p, f, code, &guess);
+            // The same function of the same object takes as much each time.
+            let mut less = false;
+            for sites in &again {
+                let n = |at: &u32| sh.indirect.get(at).filter(|g| g.1).map(|g| g.0);
+                let Some(least) = sites.iter().filter_map(n).min() else { continue };
+                for at in sites.iter().filter(|at| n(at).is_some_and(|n| n > least)) {
+                    less |= guess.insert(*at, (least, true)) != Some((least, true));
+                }
+            }
+            if less {
+                continue;
+            }
             // One before a call that then had too few took what was waiting for that.
             if let Some((at, n)) = short {
                 guess.insert(at, (n, true));
@@ -850,9 +909,14 @@ impl Shapes {
                                 // The nearest ones took them, as many of them as it needs: they were right
                                 // under what's there now.
                                 && let under = st.words.len() - st.pending() as usize
-                                && let Some((last, n, _)) = order.iter().rev().filter(|o| o.0 < at).take(3).find(|o| o.1 > 0 && o.2 && bases.get(&o.0).is_some_and(|b| *b >= under))
                             {
-                                short = Some((*last, n.saturating_sub(lacks)));
+                                let fits = |o: &&(u32, u32, bool)| o.0 < at && o.1 > 0 && o.2 && bases.get(&o.0).is_some_and(|b| *b >= under);
+                                let mut near = order.iter().rev().filter(|o| o.0 < at).take(3);
+                                // The place for what a call hands back is for that.
+                                let other = near.clone().find(|o| fits(o) && !(o.1 == lacks && given_a_place(code, o.0)));
+                                if let Some((last, n, _)) = other.or_else(|| near.find(fits)) {
+                                    short = Some((*last, n.saturating_sub(lacks)));
+                                }
                             }
                             st.pop(c.pops as i32);
                             // The caller takes these off later; no other call gets them.

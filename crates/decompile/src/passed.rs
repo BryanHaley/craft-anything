@@ -185,6 +185,31 @@ pub fn group(s: &mut Source, into: bool) -> BTreeSet<usize> {
 /// Room made just before another object is there, for what's made and passed while it is, is made
 /// then.
 fn enter(list: &mut Vec<Stmt>, of: &dyn Fn(usize) -> Option<Var>) {
+    // So is what's read for only that, once it's known where it goes.
+    let mut at = list.len();
+    while at > 1 {
+        at -= 1;
+        let Stmt::Set(v, _) = list[at - 1] else { continue };
+        let reads = |b: &[Stmt]| crate::scope::uses(b, v);
+        if matches!(list[at], Stmt::Mark(k, true) if k >= ROOM) {
+            // For what makes the first thing in the room.
+            let mut used = (0..list.len()).filter(|i| *i != at - 1 && reads(&list[*i..=*i]));
+            let object = matches!(list.get(at + 1), Some(Stmt::Do(call)) if object_of(call, v));
+            if object && (used.next(), used.next()) == (Some(at + 1), None) {
+                list.swap(at - 1, at);
+            }
+            continue;
+        }
+        let rest = list[..at - 1].iter().chain(&list[at + 1..]).any(|x| reads(std::slice::from_ref(x)));
+        let Stmt::Scope(_, make, body) = &mut list[at] else { continue };
+        let passes = body.iter().any(|x| matches!(x, Stmt::Mark(k, true) if *k >= ROOM));
+        if !rest && make.is_empty() && passes && reads(body) && !crate::scope::assigned(body).contains(&v) {
+            let set = list.remove(at - 1);
+            if let Stmt::Scope(_, _, body) = &mut list[at - 1] {
+                body.insert(0, set);
+            }
+        }
+    }
     let mut at = list.len();
     while at > 0 {
         at -= 1;
@@ -312,6 +337,18 @@ fn one(list: &mut Vec<Stmt>, at: usize, (v, words, written): (Var, u32, bool), (
     inside(&mut make, |e| if let Expr::Local(w, k) = e { (*w == v).then(|| add(Expr::This, i64::from(*k))) } else { None });
     if deep {
         unnoted(&mut make);
+        // What's read for only the call that makes it is read there.
+        if let [Stmt::Set(v, read), Stmt::Do(call)] = &make[..] {
+            let (v, read, mut call) = (*v, read.clone(), call.clone());
+            if object_of(&call, v) {
+                call.each_mut(&mut |e| {
+                    if *e == Expr::Var(v) {
+                        *e = read.clone();
+                    }
+                });
+                make = vec![Stmt::Do(call)];
+            }
+        }
     }
     // With nothing else to do, the constructor is the one that's called.
     let mut by = 0;
@@ -347,6 +384,16 @@ fn one(list: &mut Vec<Stmt>, at: usize, (v, words, written): (Var, u32, bool), (
         });
     }
     list.insert(from, Stmt::Pass(v, make));
+}
+
+/// Whether all a variable is for is to be the object of a virtual call.
+fn object_of(e: &Expr, v: Var) -> bool {
+    let (mut all, mut objects) = (0, 0);
+    e.each(&mut |e| {
+        all += usize::from(*e == Expr::Var(v));
+        objects += usize::from(matches!(e, Expr::Call(c) if matches!(c.who, Who::Virtual(_)) && c.args.first() == Some(&Expr::Var(v))));
+    });
+    (all, objects) == (1, 1)
 }
 
 /// The compiler notes where such an object is on the stack, for what cleans up: it does again.

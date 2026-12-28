@@ -25,6 +25,8 @@ struct Printer<'a> {
     made: BTreeMap<u32, (Call, Vec<Ty>, String)>,
     /// Table slots called: offset, parameters and result, a class made for each.
     tables: Vec<(u32, Vec<Ty>, Ty)>,
+    /// Those that hand back an object, with its class.
+    handing: Vec<(u32, Vec<Ty>, String)>,
     /// Writing the constructor of the object that's handed back: `this` is the object, and the
     /// function's own object is `self`.
     inside: bool,
@@ -89,6 +91,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         args: BTreeMap::new(),
         made: BTreeMap::new(),
         tables: Vec::new(),
+        handing: Vec::new(),
         inside: false,
         making: false,
         within: BTreeSet::new(),
@@ -263,6 +266,12 @@ impl<'a> Printer<'a> {
                     }
                     Expr::Made(k, c) => {
                         let types: Vec<Ty> = c.args.iter().map(|a| self.arg_type(a)).collect();
+                        if let Who::Virtual(slot) = c.who {
+                            let t = (slot, types.get(1..).unwrap_or(&[]).to_vec(), self.class_of(*k, c));
+                            if !self.handing.contains(&t) {
+                                self.handing.push(t);
+                            }
+                        }
                         if let Some(at) = key(&c.who) {
                             made.entry(at).or_insert_with(|| ((**c).clone(), types, self.class_of(*k, c)));
                         }
@@ -559,13 +568,16 @@ impl<'a> Printer<'a> {
         for (f, k) in others {
             let _ = writeln!(o, "void {}(...);", apart_name(f, k));
         }
-        for (n, (k, types, gives)) in self.tables.iter().enumerate() {
-            let _ = write!(o, "struct V{n} {{ ");
+        let tables = self.tables.iter().enumerate().map(|(n, (k, types, gives))| (format!("V{n}"), k, types, self.l.named(*gives)));
+        let handing = self.handing.iter().enumerate().map(|(n, (k, types, gives))| (format!("W{n}"), k, types, gives.clone()));
+        for (name, k, types, gives) in tables.chain(handing) {
+            let _ = write!(o, "struct {name} {{ ");
             for j in 0..k / 4 {
                 let _ = write!(o, "virtual void s{j}(); ");
             }
-            let _ = writeln!(o, "virtual {} call({}); }};", self.l.named(*gives), self.l.list(types, false));
+            let _ = writeln!(o, "virtual {gives} call({}); }};", self.l.list(types, false));
         }
+        self.named.borrow_mut().extend(self.handing.iter().map(|t| t.2.clone()));
         self.outside = code.iter().copied().chain(decls.iter().filter(|d| matches!(d.1.who, Who::At { member: false, .. })).map(|d| d.0.0)).collect();
         self.named.borrow_mut().extend(crate::passed::classes(&self.s.body).into_iter().filter_map(Ty::class));
         for (k, why) in &self.s.left {
@@ -2190,6 +2202,11 @@ impl<'a> Printer<'a> {
                 format!("{}then({})", me(format!("H{k}")), all.get(k).map(|m| self.pass(m)).unwrap_or_default())
             }
             Who::Import { at, .. } => format!("{}({})", self.import(*at), args(0)),
+            Who::Virtual(k) if made => {
+                let types: Vec<Ty> = c.args.iter().skip(1).map(|a| self.arg_type(a)).collect();
+                let n = self.handing.iter().position(|t| t.0 == *k && t.1 == types).unwrap_or(0);
+                format!("{}call({})", me(format!("W{n}")), args(1))
+            }
             Who::Virtual(k) => {
                 let types: Vec<Ty> = c.args.iter().skip(1).map(|a| self.arg_type(a)).collect();
                 let n = self.tables.iter().position(|t| *t == (*k, types.clone(), c.gives)).unwrap_or(0);

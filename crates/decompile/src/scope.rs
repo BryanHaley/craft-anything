@@ -119,6 +119,10 @@ pub fn scopes(s: &mut Source, visual: bool) -> Result<(), Bad> {
         s.mirrored = found;
     }
     each_body_mut(&mut body, &mut |b| temporaries(b, s));
+    if visual {
+        let whole = body.clone();
+        each_body_mut(&mut body, &mut |b| tested(b, &whole, s));
+    }
     if s.object
         && !s.things.is_empty()
         && let Some(Some(v)) = s.params.first().map(|p| p.1)
@@ -151,6 +155,42 @@ fn sooner(b: &mut Vec<Stmt>, locals: &BTreeMap<usize, Var>) {
             let mark = b.remove(i);
             b.insert(from, mark);
         }
+    }
+}
+
+/// A test of something worked out with an object there only for that: the object is gone before
+/// either way goes on, and the test is written where it's worked out.
+fn tested(b: &mut Vec<Stmt>, whole: &[Stmt], s: &Source) {
+    let made = |e: &Expr| count(&[Stmt::Do(e.clone())], |x| matches!(x, Expr::Made(..))) > 0;
+    let mut i = 0;
+    while i < b.len() {
+        i += 1;
+        let Stmt::Set(v, e) = &b[i - 1] else { continue };
+        let (v, e) = (*v, e.clone());
+        if !made(&e) || count(whole, |x| *x == Expr::Var(v)) != 1 {
+            continue;
+        }
+        // What's read since for nothing.
+        let idle = |x: &Stmt| matches!(x, Stmt::Set(w, Expr::At(_, a)) if !uses(whole, *w) && !made(a) && count(&[Stmt::Do((**a).clone())], |x| matches!(x, Expr::Call(_))) == 0);
+        let Some(to) = (i..b.len()).find(|j| !idle(&b[*j])) else { continue };
+        let Stmt::If(test, ..) = &mut b[to] else { continue };
+        let not = Expr::Var(v).opposite();
+        if *test == not {
+            *test = e.opposite();
+        } else if matches!(test, Expr::Bin(Bin::Ne, x, n) if **x == Expr::Var(v) && matches!(**n, Expr::Num(0, _)))
+            && matches!(s.vars.get(v), Some(Slot { ty: Ty::Int(1, _), .. }))
+        {
+            *test = e;
+        } else if count(&[Stmt::Do(test.clone())], |x| *x == Expr::Var(v)) == 1 {
+            test.each_mut(&mut |x| {
+                if *x == Expr::Var(v) {
+                    *x = e.clone();
+                }
+            });
+        } else {
+            continue;
+        }
+        b.drain(i - 1..to);
     }
 }
 
@@ -1013,9 +1053,30 @@ pub fn chained(s: &mut Source, which: &BTreeSet<usize>) -> bool {
     let mut body = std::mem::take(&mut s.body);
     let mut left = which.clone();
     let mut steps = 0;
+    let mut also = BTreeSet::new();
     each_body_mut(&mut body, &mut |list| {
         let mut i = 0;
         while i < list.len() {
+            // One around such a statement, handed back by a call in it.
+            if let Stmt::Scope(k, make, inner) = &list[i]
+                && !which.contains(k)
+                && make.is_empty()
+                && inner.iter().any(|x| matches!(x, Stmt::Pass(..)))
+                && let Some(Where::Local(object)) = s.things.get(k).map(|t| t.at)
+                && let [first @ .., last] = &inner[..]
+                && first.iter().all(|x| matches!(x, Stmt::Pass(..) | Stmt::Then(..)))
+                && matches!(last, Stmt::Do(_) | Stmt::Scope(..))
+                && count(inner, |e| matches!(e, Expr::Local(v, _) if *v == object)) == 1
+            {
+                let (k, mut inner) = (*k, inner.clone());
+                if inner.iter_mut().any(|x| given(x, k, object)) {
+                    let n = inner.len();
+                    list.splice(i..=i, inner);
+                    also.insert(k);
+                    i += n;
+                    continue;
+                }
+            }
             if let Stmt::Scope(k, make, inner) = &list[i]
                 && which.contains(k)
                 && let Some(Where::Local(object)) = s.things.get(k).map(|t| t.at)
@@ -1041,7 +1102,7 @@ pub fn chained(s: &mut Source, which: &BTreeSet<usize>) -> bool {
         }
     });
     s.body = body;
-    for k in which {
+    for k in which.iter().chain(&also) {
         if let Some(t) = s.things.get_mut(k) {
             t.inline = true;
         }
@@ -1417,6 +1478,7 @@ pub const NEW: Expr = Expr::Num(0, Ty::Void);
 fn room(c: &Call) -> Option<usize> {
     match c.who {
         Who::At { member, fast: false, .. } => Some(usize::from(member)),
+        Who::Virtual(_) => Some(1),
         _ => None,
     }
 }

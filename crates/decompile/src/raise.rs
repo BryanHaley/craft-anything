@@ -1297,6 +1297,7 @@ impl<'a> Raise<'a> {
             Kind::Load | Kind::Op(_) if self.s.variables.contains(&id) => true,
             Kind::Load if self.choices.habits.rooms && self.before_whom(id) => true,
             Kind::Load | Kind::Gave(_) if self.p.visual && self.before_pushes(id) => true,
+            Kind::Op(OpCode::Int(IntOp::Add)) if self.p.visual && !self.p.object && self.part_of_result(id) && self.before_pushes(id) => true,
             Kind::Load if self.p.visual && self.divides_a_constant(id) => true,
             Kind::Load if self.choices.habits.rooms && self.read_both_ways(id) => false,
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) if self.choices.habits.rooms && self.signed_for_nothing(id) => true,
@@ -1348,6 +1349,7 @@ impl<'a> Raise<'a> {
                 true
             }
             Kind::Op(OpCode::Int(IntOp::Add)) if self.p.visual && self.choices.pointers && self.pointer_apart(id) => true,
+            Kind::Op(OpCode::Int(IntOp::Add)) if self.p.visual && !self.p.object && self.over_a_call(id, &points) => true,
             Kind::Op(OpCode::Int(IntOp::Add)) if self.choices.habits.elses_first && points.iter().any(|p| self.held_over(id, *p)) => true,
             Kind::Op(_) if self.p.object && self.on_the_way(id) => true,
             // Loaded and widened by one instruction, and used after what may change the place.
@@ -1486,6 +1488,24 @@ impl<'a> Raise<'a> {
         to != id && self.s.nodes[from as usize].ins.contains(&to)
     }
 
+    /// Whether a place in a list was worked out, all but what's in it, before a call and used only
+    /// after that: what's written after a call is worked out after it.
+    fn over_a_call(&self, id: Id, points: &[Point]) -> bool {
+        let n = self.node(id);
+        let Ok(k) = self.s.code.binary_search_by_key(&n.addr, Instruction::ip32) else { return false };
+        let i = &self.s.code[k];
+        let sum = i.mnemonic() == Mnemonic::Lea && i.memory_index() != Register::None && i.memory_base() != Register::None;
+        let within = self.users[id as usize].iter().any(|u| matches!(u, User::Node(u) if self.s.nodes[*u as usize].addr == n.addr));
+        let calls = |b: u32, from: u32, to: u32| {
+            let called = |e: &Id| matches!(self.node(*e).kind, Kind::Call(_)) && (from + 1..to).contains(&self.node(*e).at);
+            self.s.blocks[b as usize].effects.iter().any(called)
+        };
+        sum && !within
+            && crate::facts::is_kept(i.op0_register())
+            && !points.is_empty()
+            && points.iter().all(|(b, to)| calls(n.block, n.at, if *b == n.block { *to } else { LAST }))
+    }
+
     fn halved(&self, id: Id) -> bool {
         self.users[id as usize].iter().any(|u| matches!(u, User::Node(k) if self.s.nodes[*k as usize].kind == Kind::Op(OpCode::Subpiece)))
     }
@@ -1622,6 +1642,15 @@ impl<'a> Raise<'a> {
             })
     }
 
+    /// Whether a value is so far from where what a call gives points, and nothing else is.
+    fn part_of_result(&self, id: Id) -> bool {
+        let n = self.node(id);
+        n.kind == Kind::Op(OpCode::Int(IntOp::Add))
+            && self.s.constant(n.ins[1]).is_some()
+            && matches!(self.node(n.ins[0]).kind, Kind::Gave(_))
+            && self.users[self.s.resolve(n.ins[0]) as usize].len() == 1
+    }
+
     fn early(&self, id: Id, u: &Node, c: &Callee) -> bool {
         let n = &self.s.nodes[id as usize];
         let (own, all) = (u.ins.iter().skip(1).position(|i| *i == id), u.ins.len() - 1);
@@ -1638,9 +1667,10 @@ impl<'a> Raise<'a> {
         if between.iter().any(calls) || pushes.len() != words {
             return false;
         }
-        if matches!(n.kind, Kind::Gave(_)) {
+        let gave = if self.part_of_result(id) { self.node(n.ins[0]) } else { n };
+        if matches!(gave.kind, Kind::Gave(_)) {
             // What a call hands back may be the object made for this one.
-            return !self.node(n.ins[0]).ins.iter().skip(1).any(|i| matches!(self.node(*i).kind, Kind::Stack(_)));
+            return !self.node(gave.ins[0]).ins.iter().skip(1).any(|i| matches!(self.node(*i).kind, Kind::Stack(_)));
         }
         // The compiler moves a load up past a push or two, or past what's done to the first of them.
         right > 3

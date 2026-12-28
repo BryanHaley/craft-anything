@@ -1541,7 +1541,7 @@ fn room(b: &mut [Stmt], i: usize, way: usize, s: &mut Source) -> Option<bool> {
             if n == way + 1 {
                 size = Some(*k - PLAIN);
                 let mut c = c.clone();
-                c.args.insert(usize::from(matches!(c.who, Who::At { member: true, .. })), Expr::Local(v, 0));
+                c.args.insert(usize::from(matches!(c.who, Who::At { member: true, .. } | Who::Virtual(_))), Expr::Local(v, 0));
                 *e = Expr::Call(c);
             }
         });

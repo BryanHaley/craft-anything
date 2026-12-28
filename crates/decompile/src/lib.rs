@@ -501,6 +501,9 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
         .flat_map(|n| guard.chain(n))
         .collect();
     skip.extend((0..guard.states.len()).filter(|k| !entered.contains(&(*k as i32))));
+    if s.program.visual && !s.program.object && objects {
+        guard.unnoted(&mut linked, &destructors.linked);
+    }
     let mut left: Vec<(usize, &'static str)> = skip
         .iter()
         .filter(|k| guard.states[**k].1.is_some_and(|a| !matches!(a, Act::Flag(_))) && entered.contains(&(**k as i32)))
