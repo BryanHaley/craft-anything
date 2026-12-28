@@ -97,6 +97,9 @@ fn json_in(text: &str) -> Option<Value> {
 /// A piece of work for the models, and what came of it.
 type Work<'a, J, R> = dyn Fn(usize, &mut ModelSlot, Option<Effort>, &J) -> Result<R, ToolError> + Sync + 'a;
 
+/// What one model did: which it is, each job's place and what came of it, and what stopped it.
+type Lane<R> = (usize, Vec<(usize, R)>, Option<ToolError>);
+
 /// Have the models at once work through `jobs`, each taking the next when it's done with one. What
 /// came of each job done, in the jobs' order, and the first error that stopped a model.
 fn on_all<J: Sync, R: Send>(small: &mut SmallModel, jobs: &[J], work: &Work<'_, J, R>) -> (Vec<(usize, R)>, Option<ToolError>) {
@@ -105,7 +108,7 @@ fn on_all<J: Sync, R: Send>(small: &mut SmallModel, jobs: &[J], work: &Work<'_, 
     let (lead, others) = (small.level, small.workers_level);
     let mut slots: Vec<(&mut ModelSlot, Option<Effort>)> = vec![(&mut small.slot, lead)];
     slots.extend(small.workers.iter_mut().map(|w| (w, others)));
-    let lanes: Vec<(usize, Vec<(usize, R)>, Option<ToolError>)> = std::thread::scope(|scope| {
+    let lanes: Vec<Lane<R>> = std::thread::scope(|scope| {
         let handles: Vec<_> = slots
             .into_iter()
             .enumerate()
@@ -372,7 +375,7 @@ impl Worker {
             }
             Stage::Tidy => {
                 for s in &at {
-                    lines.push(self.tidy_step(ws, small, &splits, s)?);
+                    lines.push(self.tidy_step(ws, small, splits, s)?);
                 }
             }
             Stage::Match => {}

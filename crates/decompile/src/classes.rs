@@ -11,7 +11,7 @@
 //! where the code does.
 
 use crate::program::Program;
-use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Who, Whole, each_expr, each_expr_mut, each_stmt};
+use crate::tree::{Bin, Call, Expr, INT, Role, Source, Stmt, Ty, Var, Who, Whole, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// How a table of methods says where each is.
@@ -39,6 +39,8 @@ pub struct Class {
     /// Nothing makes one by itself: its constructor doesn't ask for memory, or its destructor
     /// doesn't give it back, where the compiler has them do it for every other class.
     pub bare: bool,
+    /// Its constructor asks for memory or its destructor gives it back: it leaves nothing to others.
+    pub whole: bool,
     /// The source has no destructor for it: one the compiler writes itself doesn't give the object
     /// its table back first.
     pub unwritten: bool,
@@ -55,10 +57,10 @@ pub enum Is {
 }
 
 /// How a method that classes have in common is declared in all of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
-    /// Arguments, without the object.
-    pub takes: usize,
+    /// Arguments, without the object: what those that look at one take it for, where they agree.
+    pub takes: Vec<Option<Ty>>,
     pub gives: bool,
 }
 
@@ -267,6 +269,24 @@ fn no_calls(e: &Expr) -> bool {
     ok
 }
 
+/// `if (!this) this = new; if (this) { … } return this;` as the other way the same is written:
+/// `if (!this) { this = new; if (!this) return this; } … return this;`.
+fn one_way(s: &mut Source) {
+    let Some(Some(this)) = s.params.first().map(|q| q.1) else { return };
+    let given = |x: &Stmt| matches!(x, Stmt::Return(Some(e)) if is_var(e, this));
+    let [Stmt::If(none, ask, no), Stmt::If(some, body, other), last] = &mut s.body[..] else { return };
+    let asks = tested(none) == Some((this, true)) && no.is_empty() && matches!(&ask[..], [Stmt::Set(v, _)] if *v == this);
+    if !asks || tested(some) != Some((this, false)) || !other.is_empty() || !given(last) {
+        return;
+    }
+    let nothing = Stmt::If(none.clone(), vec![last.clone()], Vec::new());
+    ask.push(nothing);
+    let (rest, last) = (std::mem::take(body), last.clone());
+    s.body.truncate(1);
+    s.body.extend(rest);
+    s.body.push(last);
+}
+
 /// A constructor that's given no memory asks for it: the statements after that, how many bytes it
 /// asks for, and what it asks.
 fn asks_for_memory(body: &[Stmt], this: Var) -> Option<(usize, i32, u32)> {
@@ -282,7 +302,8 @@ fn asks_for_memory(body: &[Stmt], this: Var) -> Option<(usize, i32, u32)> {
     // Nothing there: nothing is made.
     let nothing =
         matches!(rest, [Stmt::If(c, gone, none)] if none.is_empty() && tested(c) == Some((this, true)) && matches!(gone.last(), Some(Stmt::Return(_))));
-    (*v == this && nothing && (1..0x100_0000).contains(size)).then_some((1, *size as i32, *at))
+    // An object is whole words.
+    (*v == this && nothing && (1..0x100_0000).contains(size) && size % 4 == 0).then_some((1, *size as i32, *at))
 }
 
 fn uses(body: &[Stmt], v: Var) -> bool {
@@ -465,6 +486,7 @@ impl Finder<'_> {
 /// The classes of a program, by the first draft of every function; none when nothing says it has any.
 /// Calls through tables are written as such in the sources.
 pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]) -> Option<Classes> {
+    sources.iter_mut().for_each(one_way);
     let entries = entries_of(sources);
     virtual_calls(sources, entries);
     let this = |s: &Source| if s.member || s.object { None } else { s.params.first().and_then(|q| q.1) };
@@ -511,6 +533,7 @@ pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]
                 },
                 |t| t.1,
             );
+            out.list[class].whole |= asked.is_some();
             if let Some((_, size, from)) = asked {
                 out.list[class].size = Some(size);
                 out.allocates.insert(from);
@@ -574,6 +597,9 @@ pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]
         out.list[*class].bare |= e.frees.is_none() && out.list[*class].constructors.is_empty();
         out.list[*class].unwritten = !stores && e.base.is_some() && e.from == 0;
     }
+    for (_, class, e) in &destroys {
+        out.list[*class].whole |= e.frees.is_some();
+    }
     for (entry, class, e) in &destroys {
         if let (Some(b), Some((_, Is::Destructor))) = (e.base, out.of.get(entry)) {
             bases.push((*class, b));
@@ -608,6 +634,7 @@ pub fn find(p: &Program, outside: &BTreeMap<u32, String>, sources: &mut [Source]
     if out.allocates.is_empty() {
         out.list.iter_mut().for_each(|c| c.bare = false);
     }
+    out.in_place(sources);
     out.listed();
     out.follow(sources);
     out.methods(sources);
@@ -667,6 +694,29 @@ impl Classes {
     /// The first class of a chain that has a place in its table.
     pub fn first_with(&self, class: usize, slot: usize) -> usize {
         self.chain(class).into_iter().take_while(|c| self.list[*c].slots.len() > slot).last().unwrap_or(class)
+    }
+
+    /// One without a table that's made where there's memory already, on the stack or in another object,
+    /// is made by a plain function: nothing says a constructor wasn't called that way, and the compiler
+    /// doesn't make the same of a call of one.
+    fn in_place(&mut self, sources: &[Source]) {
+        let mut found: BTreeSet<u32> = BTreeSet::new();
+        for s in sources {
+            each_expr(&s.body, &mut |e| {
+                if let Expr::Call(c) = e
+                    && let (Some(f), Some(a)) = (at_of(c), c.args.first())
+                    && matches!(self.of.get(&f), Some((k, Is::Constructor)) if self.list[*k].table.is_none())
+                    && !matches!(bare(a), Expr::Num(0, _))
+                {
+                    found.insert(f);
+                }
+            });
+        }
+        for f in found {
+            if let Some((c, _)) = self.of.remove(&f) {
+                self.list[c].constructors.retain(|x| *x != f);
+            }
+        }
     }
 
     /// The methods in the tables: each is of the first class that has it there.
@@ -871,8 +921,17 @@ impl Classes {
                     odd.insert(family);
                     continue;
                 }
-                let shape = self.shapes.entry(family).or_insert(Shape { takes: 0, gives: false });
-                shape.takes = shape.takes.max(s.params.len().saturating_sub(1));
+                let shape = self.shapes.entry(family).or_insert(Shape { takes: Vec::new(), gives: false });
+                for (n, (t, v)) in s.params.iter().skip(1).enumerate() {
+                    if shape.takes.len() <= n {
+                        shape.takes.push(None);
+                    }
+                    let own = v.map(|_| *t);
+                    shape.takes[n] = match (shape.takes[n], own) {
+                        (Some(a), Some(b)) if a != b => Some(INT),
+                        (a, b) => a.or(b),
+                    };
+                }
                 shape.gives |= s.gives.is_some();
             }
         }
@@ -890,6 +949,12 @@ impl Classes {
                 o.1 = Is::Method;
             }
         }
+    }
+
+    /// Whether a place in a class's table is its destructor's: its own, or that of one built on it.
+    pub fn ends_at(&self, class: usize, slot: usize) -> bool {
+        let is = |c: &Class| c.slots.get(slot).copied().flatten().and_then(|f| self.of.get(&f)).filter(|o| o.1 == Is::Destructor).map(|o| o.0);
+        is(&self.list[class]).is_some() || self.list.iter().any(|x| is(x).is_some_and(|d| self.is_a(d, class)))
     }
 
     /// The class a variable has the address of.
@@ -915,13 +980,21 @@ impl Classes {
     /// How the method in a place of a class's table is called.
     pub fn method(&self, class: usize, slot: usize) -> Option<(String, Shape)> {
         let family = (self.first_with(class, slot), slot);
-        self.shapes.get(&family).map(|s| (format!("virtual_{:x}", 4 * slot), *s))
+        self.shapes.get(&family).map(|s| (format!("virtual_{:x}", 4 * slot), s.clone()))
     }
 
     /// The function a compiled name is of, when it says so by its class: a constructor's, a
     /// destructor's or a method's in a table. `there` is what's called there in the original, for a
     /// class with several constructors.
     pub fn function(&self, name: &str, there: Option<u32>) -> Option<u32> {
+        // The program's own, where the source only says `new` and `delete`.
+        let bare = name.trim_start_matches('_');
+        if ["nw__F", "Znw"].iter().any(|n| bare.starts_with(n)) {
+            return self.allocates.first().copied();
+        }
+        if ["dl__F", "ZdlPv"].iter().any(|n| bare.starts_with(n)) {
+            return self.frees.first().copied();
+        }
         let hex = name.find("Class_").and_then(|i| name.get(i + 6..i + 14))?;
         let at = u32::from_str_radix(hex, 16).ok()?;
         let class = self.list.iter().position(|c| c.at == at)?;
@@ -947,9 +1020,14 @@ impl Classes {
 
     /// Write every function as the method it is, and its calls as calls of methods. Where a
     /// constructor's first store may be its own or that of a class put inline in it, one way, or
-    /// the `other`.
+    /// the `other`; that way, calls through tables are written out, as some compilers make other
+    /// code of the short form than of what the author wrote.
     pub fn apply(&mut self, all: &mut [&mut Source], other: bool) {
         for s in all.iter_mut() {
+            one_way(s);
+            if !other || matches!(self.of.get(&s.entry), Some((_, Is::Constructor | Is::Destructor))) {
+                virtual_calls(std::slice::from_mut(s), self.entries);
+            }
             self.own(s);
         }
         // Calls are written by what each constructor turned out to take.
@@ -963,7 +1041,6 @@ impl Classes {
     }
 
     fn own(&self, s: &mut Source) {
-        virtual_calls(std::slice::from_mut(s), self.entries);
         let own = self.of.get(&s.entry).copied();
         if let Some((class, is)) = own
             && let Some(Some(v)) = s.params.first().map(|q| q.1).or(Some(None))
@@ -1012,6 +1089,9 @@ impl Classes {
         match is {
             Is::Constructor => {
                 let asked = asks_for_memory(&s.body, v).map_or(0, |a| a.0);
+                // What gives memory may seem to take all there was, where nothing says otherwise.
+                let mut handed = false;
+                each_expr(&s.body[..asked], &mut |e| handed |= matches!(e, Expr::Call(c) if c.args.len() > 1));
                 s.body.drain(..asked);
                 let at = s.body.iter().rposition(|x| gives_table(x, v).is_some() && gives_table(x, v) == table);
                 let before = at.unwrap_or(0);
@@ -1038,7 +1118,8 @@ impl Classes {
                     s.inherited = 0;
                 }
                 // What was only handed on when asking for memory isn't an argument.
-                while let Some((_, last)) = s.params.last()
+                while handed
+                    && let Some((_, last)) = s.params.last()
                     && s.params.len() > 1
                     && last.is_none_or(|w| !uses(&s.body, w) && !s.base.as_ref().is_some_and(|b| uses(&[Stmt::Do(Expr::Call(Box::new(b.clone())))], w)))
                 {
@@ -1312,7 +1393,7 @@ mod tests {
     use super::*;
     use crate::image::{Image, Section};
     use crate::program::Function;
-    use crate::tree::{INT, Slot};
+    use crate::tree::Slot;
 
     const PARENT: u32 = 0x2000;
     const CHILD: u32 = 0x2100;
@@ -1423,6 +1504,8 @@ mod tests {
             assert_eq!([is(0x1200), is(0x1400)], [Some((parent, Is::Virtual(2))), Some((child, Is::Virtual(1)))], "one both have is the parent's");
             assert_eq!(c.of_var(0x1600, 0), Some(child));
             assert!(c.certain(&BTreeMap::new()));
+            assert_eq!([c.function("__nw__FUi", None), c.function("__dl__FPv", None)], [Some(0x1800), Some(0x1700)], "the program's own");
+            assert_eq!([c.function("__ct__14Class_00002100Fv", None), c.function("virtual_4__14Class_00002100Fi", None)], [Some(0x1500), Some(0x1400)]);
 
             c.apply(&mut all.iter_mut().collect::<Vec<_>>(), false);
             let made = all.iter().find(|s| s.entry == 0x1500).unwrap();

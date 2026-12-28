@@ -2,7 +2,7 @@
 //! each built on its parent, with the methods its table has, and only its own members.
 
 use super::{Printer, function_name};
-use crate::classes::{Classes, Is};
+use crate::classes::{Classes, Is, Shape};
 use crate::tree::{Bin, Call, Expr, INT, Source, Ty, Who, Whole, each_expr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -54,7 +54,6 @@ impl<'a> Printer<'a> {
             self.full(l);
             self.ptr(e, l, 20)
         };
-        let given = |from: usize| c.args.iter().skip(from).map(|a| self.as_type(a, INT)).collect::<Vec<_>>().join(", ");
         match &c.who {
             Who::New { at, .. } => {
                 let (class, _) = self.is_of(*at)?;
@@ -68,7 +67,10 @@ impl<'a> Printer<'a> {
                 let name = known.name(class);
                 self.full(self.t.layout_of(class)?);
                 Some(match is {
-                    Is::Virtual(_) => format!("{this}->{name}::{}({})", self.method_name(*at), given(1)),
+                    Is::Virtual(k) => {
+                        let shape = known.method(class, k)?.1;
+                        format!("{this}->{name}::{}({})", self.method_name(*at), self.shaped(&shape, &c.args))
+                    }
                     Is::Destructor => format!("{this}->{name}::~{name}()"),
                     Is::Constructor => {
                         let args: Vec<String> = c.args.iter().enumerate().skip(1).map(|(k, a)| self.given_to(*at, k, a)).collect();
@@ -79,7 +81,7 @@ impl<'a> Printer<'a> {
             }
             Who::Virtual(k) => {
                 if let Some((o, slot)) = crate::classes::deleted(c) {
-                    let class = self.class_at(o).filter(|c| known.list[*c].slots.len() > slot);
+                    let class = self.class_at(o).filter(|c| known.ends_at(*c, slot));
                     return Some(match class {
                         Some(class) => format!("delete {}", object(class, o)),
                         // One of a class nobody knows, with its destructor there.
@@ -91,11 +93,22 @@ impl<'a> Printer<'a> {
                 }
                 let class = self.class_at(c.args.first()?)?;
                 let (name, shape) = known.method(class, *k as usize / 4)?;
-                (shape.takes + 1 == c.args.len() && (shape.gives || c.gives == Ty::Void))
-                    .then(|| format!("{}->{name}({})", object(class, &c.args[0]), given(1)))
+                let given = self.shaped(&shape, &c.args);
+                let fits = shape.takes.len() + 1 == c.args.len() && (shape.gives || c.gives == Ty::Void);
+                fits.then(|| format!("{}->{name}({given})", object(class, &c.args[0])))
             }
             _ => None,
         }
+    }
+
+    /// The arguments of a method in a table, as every class declares it.
+    fn shape_takes(&self, s: &Shape) -> String {
+        s.takes.iter().map(|t| self.l.name(t.unwrap_or(INT))).collect::<Vec<_>>().join(", ")
+    }
+
+    /// What a call gives such a method, the object left out.
+    fn shaped(&self, s: &Shape, args: &[Expr]) -> String {
+        args.iter().skip(1).enumerate().map(|(k, a)| self.as_type(a, s.takes.get(k).copied().flatten().unwrap_or(INT))).collect::<Vec<_>>().join(", ")
     }
 
     /// An argument as a function takes it.
@@ -145,27 +158,25 @@ impl<'a> Printer<'a> {
             for k in 0..class.slots.len() {
                 let theirs = class.parent.and_then(|p| known.list[p].slots.get(k));
                 // One that's as it is in the parent says nothing new.
-                if theirs.is_some_and(|t| *t == class.slots[k]) {
+                if theirs.is_some_and(|t| *t == class.slots[k]) && !(class.whole && class.slots[k].is_none()) {
                     continue;
                 }
-                let end = class.slots[k].is_some_and(|f| matches!(known.of.get(&f), Some((_, Is::Destructor))))
-                    || known
-                        .list
-                        .iter()
-                        .any(|x| x.slots.get(k).copied().flatten().is_some_and(|f| matches!(known.of.get(&f), Some((d, Is::Destructor)) if known.is_a(*d, c))));
-                let left = if class.slots[k].is_none() { " = 0" } else { "" };
+                let end = known.ends_at(c, k);
+                let left = if class.slots[k].is_none() && !class.whole { " = 0" } else { "" };
                 let _ = match known.method(c, k) {
                     // The compiler writes it.
                     _ if end && class.unwritten => Ok(()),
                     _ if end => write!(body, "virtual ~{name}(){left}; "),
-                    Some((n, s)) => write!(body, "virtual {} {n}({}){left}; ", if s.gives { "int" } else { "void" }, vec!["int"; s.takes].join(", ")),
+                    Some((n, s)) => write!(body, "virtual {} {n}({}){left}; ", if s.gives { "int" } else { "void" }, self.shape_takes(&s)),
                     None => write!(body, "virtual void slot_{:x}(){left}; ", 4 * k),
                 };
             }
             // One that's only ever a part of another has something left to that other.
             if class.bare && class.slots.iter().all(Option::is_some) {
                 body.push_str("virtual void left_to_others() = 0; ");
-            } else if !class.bare && class.parent.is_some_and(|p| known.chain(p).iter().any(|c| known.list[*c].bare && known.list[*c].slots.iter().all(Option::is_some))) {
+            } else if !class.bare
+                && class.parent.is_some_and(|p| known.chain(p).iter().any(|c| known.list[*c].bare && known.list[*c].slots.iter().all(Option::is_some)))
+            {
                 body.push_str("virtual void left_to_others(); ");
             }
             if class.table.is_none() && class.destructor.is_some() {
@@ -277,13 +288,12 @@ impl<'a> Printer<'a> {
             }
             Is::Virtual(k) => {
                 let Some((method, shape)) = self.known_classes().and_then(|c| c.method(class, k)) else { return false };
-                let takes = (0..shape.takes)
-                    .map(|k| {
-                        // One no class but another's looks at has no name here.
-                        if s.params.get(k).is_some_and(|p| p.1.is_some()) { format!("int a{}", k + 1) } else { "int".to_string() }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                // One only another class's looks at has no name here.
+                let one = |(k, t): (usize, &Option<Ty>)| {
+                    let t = self.l.name(t.unwrap_or(INT));
+                    if s.params.get(k).is_some_and(|p| p.1.is_some()) { format!("{t} a{}", k + 1) } else { t.to_string() }
+                };
+                let takes = shape.takes.iter().enumerate().map(one).collect::<Vec<_>>().join(", ");
                 let _ = writeln!(self.out, "\n{} {name}::{method}({takes})\n{{", if shape.gives { "int" } else { "void" });
             }
             Is::Method => return false,

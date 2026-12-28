@@ -41,6 +41,9 @@ fn words(v: &Value, key: &str) -> Vec<String> {
     v.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
+/// Where each name a function uses is, and where the original has the functions its object has a copy of.
+pub type Named = (Vec<(String, u32)>, BTreeMap<String, u32>);
+
 impl Split {
     pub fn open(folder: &Path) -> Result<Self, String> {
         let original = folder.join("original.bin");
@@ -165,7 +168,7 @@ impl Split {
     /// What [`Split::places`] and [`Split::copies`] are for a function whose code isn't the
     /// original's, so that its bytes don't say what is where: the addresses its names carry. `None`
     /// when the object doesn't have the function. A name without one is the linker's to find.
-    pub fn named(&self, entry: u32, o: &Object) -> Option<(Vec<(String, u32)>, BTreeMap<String, u32>)> {
+    pub fn named(&self, entry: u32, o: &Object) -> Option<Named> {
         let name = Self::own_name(entry, o)?;
         let places = o.missing().filter_map(|n| Some((n.to_string(), address_in(n)?))).collect();
         let copies = o.functions().filter(|n| *n != name).filter_map(|n| Some((n.to_string(), address_in(n)?)));

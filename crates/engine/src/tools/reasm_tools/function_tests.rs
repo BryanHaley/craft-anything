@@ -286,7 +286,7 @@ impl Bench {
         for v in &case.args {
             let mut b = bytes_of(v, side)?;
             b.resize(b.len().next_multiple_of(4), 0);
-            args.extend(b.chunks_exact(4).map(|w| u64::from(u32::from_le_bytes([w[0], w[1], w[2], w[3]]))));
+            args.extend(b.as_chunks::<4>().0.iter().map(|w| u64::from(u32::from_le_bytes(*w))));
         }
         let registers = case.registers.iter().map(|(n, v)| Ok((n.clone(), word_of(v, side)?))).collect::<Result<Vec<_>, ToolError>>()?;
         let mut memory = Vec::new();

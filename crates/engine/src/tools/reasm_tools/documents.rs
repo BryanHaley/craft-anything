@@ -98,8 +98,8 @@ pub fn write_all(folder: &Path, new: &BTreeMap<String, String>) -> Result<Vec<St
         let (a, b) = s.map_or((0, 0), |s| (s.matched, s.out_of));
         names.push_str(&format!("function,{},{:#x},{},{},{a},{b}\n", cell(&f.symbol), f.entry, sizes.get(&f.entry).copied().unwrap_or(0), cell(&file)));
         *files.entry(file).or_default() += 1;
-        if b > 0 {
-            bands[usize::try_from(10 * a / b).unwrap_or(0).min(10)] += 1;
+        if let Some(tenth) = (10 * a).checked_div(b) {
+            bands[usize::try_from(tenth).unwrap_or(0).min(10)] += 1;
             (matched, out_of) = (matched + a, out_of + b);
         }
         if a < b {

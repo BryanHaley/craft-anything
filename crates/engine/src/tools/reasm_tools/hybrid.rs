@@ -1565,8 +1565,12 @@ impl Declared {
     fn open(folder: &Path) -> Declared {
         use super::small_model::{Kind, items};
         let shared = super::shared::text(folder);
-        let mut out =
-            Declared { items: Vec::new(), named: BTreeMap::new(), uses: Vec::new(), always: std::fs::read_to_string(folder.join("include/context.h")).unwrap_or_default() };
+        let mut out = Declared {
+            items: Vec::new(),
+            named: BTreeMap::new(),
+            uses: Vec::new(),
+            always: std::fs::read_to_string(folder.join("include/context.h")).unwrap_or_default(),
+        };
         for i in items(&shared) {
             let text = &shared[i.start..i.end];
             if i.kind == Kind::Directive || words_of(text).contains("enum") {
