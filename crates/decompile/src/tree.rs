@@ -204,6 +204,8 @@ pub enum Who {
     },
     /// Assembly the author wrote, a line each; `{}` is the place that's the one argument.
     Assembly(Vec<String>),
+    /// What's done with a value before it's used further ([`Stmt::Then`]): gives it back.
+    Then(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -299,6 +301,8 @@ pub enum Stmt {
     Give(Vec<Stmt>),
     /// What makes the object the next statement passes by value ([`crate::passed`]).
     Pass(Var, Vec<Stmt>),
+    /// What a call in the next statement does with its value, which is `this` here ([`Who::Then`]).
+    Then(usize, Vec<Stmt>),
 }
 
 /// Where an object with a destructor is.
@@ -317,6 +321,8 @@ pub struct Thing {
     pub by: u32,
     /// The destructor's own source, when the original had it where it could be inlined.
     pub code: Option<Arc<Source>>,
+    /// It's made in the one statement of its scope.
+    pub inline: bool,
 }
 
 /// The state of the object a function hands back.
@@ -556,7 +562,7 @@ impl Stmt {
     pub fn bodies(&self) -> Vec<&Vec<Self>> {
         match self {
             Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
-            Self::Loop(_, _, b) | Self::Give(b) | Self::Pass(_, b) => vec![b],
+            Self::Loop(_, _, b) | Self::Give(b) | Self::Pass(_, b) | Self::Then(_, b) => vec![b],
             Self::Switch(_, c) => c.iter().map(|c| &c.body).collect(),
             _ => Vec::new(),
         }
@@ -565,7 +571,7 @@ impl Stmt {
     pub fn bodies_mut(&mut self) -> Vec<&mut Vec<Self>> {
         match self {
             Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
-            Self::Loop(_, _, b) | Self::Give(b) | Self::Pass(_, b) => vec![b],
+            Self::Loop(_, _, b) | Self::Give(b) | Self::Pass(_, b) | Self::Then(_, b) => vec![b],
             Self::Switch(_, c) => c.iter_mut().map(|c| &mut c.body).collect(),
             _ => Vec::new(),
         }

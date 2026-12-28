@@ -111,6 +111,219 @@ fn from_unsigned(s: &mut Ssa, h: usize, image: &Image) -> bool {
     true
 }
 
+/// `strcpy` and `strcat`, each a loop over the bytes.
+pub fn strings(s: &mut Ssa, image: &Image) {
+    let mut some = false;
+    for h in 0..s.blocks.len() {
+        some |= length(s, h);
+    }
+    for h in 0..s.blocks.len() {
+        some |= copied(s, h) || joined(s, h, image);
+    }
+    if some {
+        s.settle();
+    }
+}
+
+/// A block that goes round until the byte it loads is zero: the way out, that load and where it's
+/// from.
+fn until_zero(s: &Ssa, h: usize) -> Option<(usize, Id, Id)> {
+    let End::If { cond, yes, no } = s.blocks[h].end else { return None };
+    let out = if yes == h { no } else { yes };
+    let c = s.node(cond);
+    let same = match c.kind {
+        Kind::Op(OpCode::Int(IntOp::Equal)) => yes == out,
+        Kind::Op(OpCode::Int(IntOp::NotEqual)) => no == out,
+        _ => return None,
+    };
+    let load = s.resolve(*c.ins.first()?);
+    let l = s.node(load);
+    let is = same && out != h && (yes == h || no == h) && l.kind == Kind::Load && l.size == 1 && l.block as usize == h && s.constant(c.ins[1]) == Some(0);
+    is.then(|| (out, load, s.resolve(l.ins[0])))
+}
+
+/// The number that goes up by one each time round, where nothing else goes round with it: what it
+/// starts with, and the way in.
+fn counter(s: &Ssa, h: usize, phi: Id) -> Option<(Id, usize)> {
+    let next = (0..s.nodes.len() as Id).find(|k| s.resolve(*k) == *k && past(s, *k, 1) == Some(phi) && start(s, h, phi, *k).is_some())?;
+    let live = s.live();
+    if s.blocks[h].phis.iter().any(|p| s.resolve(*p) != phi && live[s.resolve(*p) as usize]) {
+        return None;
+    }
+    start(s, h, phi, next)
+}
+
+/// Whether something outside a loop's block uses a value.
+fn wanted(s: &Ssa, h: usize, value: impl Fn(Id) -> bool) -> bool {
+    let live = s.live();
+    s.nodes.iter().enumerate().any(|(k, n)| live[k] && s.resolve(k as Id) == k as Id && n.block as usize != h && n.ins.iter().any(|i| value(s.resolve(*i))))
+}
+
+/// Leave a loop out: only these effects are left of it.
+fn straight(s: &mut Ssa, h: usize, before: usize, out: usize, effects: Vec<Id>) {
+    let b = &mut s.blocks[h];
+    b.effects = effects;
+    b.phis.clear();
+    b.preds = vec![before];
+    b.succs = vec![out];
+    b.end = End::To(out);
+}
+
+/// `mov cl, [eax]; mov [edx + eax], cl; inc eax; test cl, cl`, with the distance between the two
+/// strings in `edx`.
+fn copied(s: &mut Ssa, h: usize) -> bool {
+    let Some((out, load, phi)) = until_zero(s, h) else { return false };
+    let Some((from, before)) = counter(s, h, phi) else { return false };
+    let [first, store] = s.blocks[h].effects[..] else { return false };
+    let st = s.node(store);
+    if s.resolve(first) != load || st.kind != Kind::Store || s.resolve(st.ins[1]) != load {
+        return false;
+    }
+    let sum = s.node(st.ins[0]);
+    if sum.kind != Kind::Op(OpCode::Int(IntOp::Add)) {
+        return false;
+    }
+    let once = |i: Id| {
+        let n = s.node(i);
+        if n.kind == Kind::Op(OpCode::Int(IntOp::Multiply)) && s.constant(n.ins[1]) == Some(1) { s.resolve(n.ins[0]) } else { s.resolve(i) }
+    };
+    let ends = [once(sum.ins[0]), once(sum.ins[1])];
+    let Some(between) = ends.iter().find(|e| **e != phi).filter(|_| ends.contains(&phi)) else { return false };
+    let d = s.node(*between);
+    if d.kind != Kind::Op(OpCode::Int(IntOp::Subtract)) || s.resolve(d.ins[1]) != from {
+        return false;
+    }
+    let to = s.resolve(d.ins[0]);
+    if wanted(s, h, |i| i == phi || past(s, i, 1) == Some(phi)) {
+        return false;
+    }
+    let (at, addr) = (s.node(store).at, s.node(store).addr);
+    let n = s.raw(Kind::Text(Text::Put), vec![to, from], 0, addr, h as u32);
+    s.nodes[n as usize].at = at;
+    // Where it stopped is left in a register for nobody.
+    let nothing = s.raw(Kind::Undef, Vec::new(), 4, addr, h as u32);
+    let left: Vec<Id> = (0..n).filter(|i| s.resolve(*i) == *i && (*i == phi || past(s, *i, 1) == Some(phi))).collect();
+    for i in left {
+        s.moved[i as usize] = nothing;
+    }
+    // The last one was zero.
+    s.moved[load as usize] = s.number(0, 1, n);
+    straight(s, h, before, out, vec![n]);
+    true
+}
+
+/// `dec edi`, a loop with `mov al, [edi + 1]; inc edi` to the zero, and there the other string: its
+/// bytes one word after the other, or as many as `strlen` said.
+fn joined(s: &mut Ssa, h: usize, image: &Image) -> bool {
+    let Some((out, load, place)) = until_zero(s, h) else { return false };
+    let Some(phi) = past(s, place, 1) else { return false };
+    let Some((one_less, before)) = counter(s, h, phi) else { return false };
+    if s.blocks[h].effects.len() != 1 || s.resolve(s.blocks[h].effects[0]) != load || s.blocks[out].preds != [h] {
+        return false;
+    }
+    let below = s.node(one_less);
+    let less = |c: Id| s.constant(c).map(|c| c as u32) == Some(u32::MAX);
+    let to = match below.kind {
+        Kind::Stack(k) => s.stack(k + 1, one_less),
+        Kind::Op(OpCode::Int(IntOp::Add)) if less(below.ins[1]) => s.resolve(below.ins[0]),
+        Kind::Op(OpCode::Int(IntOp::Subtract)) if s.constant(below.ins[1]) == Some(1) => s.resolve(below.ins[0]),
+        _ => return false,
+    };
+    // How far from the zero a place is.
+    let end = |s: &Ssa, i: Id| past(s, i, 1) == Some(phi);
+    let far = |s: &Ssa, i: Id| -> Option<u64> {
+        let n = s.node(i);
+        if end(s, i) {
+            return Some(0);
+        }
+        if n.kind != Kind::Op(OpCode::Int(IntOp::Add)) {
+            return None;
+        }
+        let (of, c) = (s.resolve(n.ins[0]), s.constant(n.ins[1])?);
+        if of == phi { c.checked_sub(1) } else { end(s, of).then_some(c) }
+    };
+    let effects = s.blocks[out].effects.clone();
+    let mut gone = Vec::new();
+    let mut from = None;
+    let copies: Vec<Id> = effects.iter().copied().filter(|e| s.node(*e).kind == Kind::Text(Text::Copy)).take(2).collect();
+    if let [a, b] = copies[..]
+        && end(s, s.node(a).ins[0])
+        && let source = s.resolve(s.node(a).ins[1])
+        && let and = s.node(s.node(b).ins[2])
+        && and.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And)))
+        && s.constant(and.ins[1]) == Some(3)
+        && let Some(length) = past(s, and.ins[0], 1)
+        && s.node(length).kind == Kind::Text(Text::Length)
+        && s.resolve(s.node(length).ins[0]) == source
+    {
+        gone.extend([a, b]);
+        from = Some(source);
+        // It's only for this.
+        let total = s.resolve(and.ins[0]);
+        let live = s.live();
+        let used = |x: Id| s.nodes.iter().enumerate().filter(|(k, n)| live[*k] && n.ins.iter().any(|i| s.resolve(*i) == x)).count();
+        if used(length) == 1 && used(total) == 2 {
+            for b in &mut s.blocks {
+                b.effects.retain(|e| *e != length);
+            }
+        }
+    } else {
+        let mut text = None;
+        let mut n = 0u32;
+        for e in &effects {
+            let x = s.node(*e);
+            if x.kind != Kind::Store || far(s, x.ins[0]) != Some(u64::from(n)) {
+                continue;
+            }
+            let l = s.node(x.ins[1]);
+            let at = if l.kind == Kind::Load { s.constant(l.ins[0]).map(|a| a as u32) } else { None };
+            let Some(at) = at else { break };
+            let start = *text.get_or_insert(at);
+            if at != start + n {
+                break;
+            }
+            n += l.size;
+            gone.push(*e);
+            gone.push(s.resolve(x.ins[1]));
+        }
+        if let Some(t) = text
+            && image.cstr(t).is_some_and(|c| c.len() as u32 + 1 == n)
+        {
+            from = Some(s.raw(Kind::Const(u64::from(t)), Vec::new(), 4, s.node(gone[0]).addr, out as u32));
+        }
+    }
+    let Some(from) = from else { return false };
+    let first = gone[0];
+    let left: Vec<Id> = effects.iter().copied().filter(|e| !gone.contains(&s.resolve(*e)) && !gone.contains(e)).collect();
+    // Nothing else is done with where it ended.
+    let live = s.live();
+    let around = |i: Id| i == phi || past(s, i, 1) == Some(phi) || far(s, i).is_some();
+    let other = s.nodes.iter().enumerate().any(|(k, n)| {
+        live[k]
+            && s.resolve(k as Id) == k as Id
+            && n.block as usize != h
+            && !gone.contains(&(k as Id))
+            && n.ins.iter().any(|i| around(s.resolve(*i)))
+            && !around(k as Id)
+            && {
+                // The place the second copy starts is worked out from the first's.
+                !(copies.len() == 2 && gone.contains(&copies[1]) && s.resolve(s.node(copies[1]).ins[0]) == k as Id)
+            }
+    });
+    if other {
+        return false;
+    }
+    let (at, addr) = (s.node(first).at, s.node(first).addr);
+    let n = s.raw(Kind::Text(Text::Join), vec![to, from], 0, addr, out as u32);
+    s.nodes[n as usize].at = at;
+    let place = effects.iter().take_while(|e| **e != first).filter(|e| left.contains(e)).count();
+    let mut left = left;
+    left.insert(place, n);
+    s.blocks[out].effects = left;
+    straight(s, h, before, out, Vec::new());
+    true
+}
+
 /// `strlen` where registers have eight bytes: a number that starts one below zero counts up to the zero.
 pub fn counted(s: &mut Ssa) {
     let mut some = false;

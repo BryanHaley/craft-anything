@@ -294,7 +294,16 @@ fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction], visual: b
 /// written as such.
 fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
     let mut out = plain_source(s, entry, lifter, destructors, choices, objects)?;
-    passed::group(&mut out);
+    let deep = s.program.visual && !s.program.object;
+    let before = if deep { Some(out.clone()) } else { None };
+    let crossed = passed::group(&mut out, deep);
+    if let Some(before) = before
+        && !crossed.is_empty()
+        && !scope::chained(&mut out, &crossed)
+    {
+        out = before;
+        passed::group(&mut out, false);
+    }
     if choices.table {
         scope::table(&mut out, |t| !types::slots(&s.program, t).is_empty());
     }
@@ -313,6 +322,10 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
     let proto = s.shapes.protos.get(&entry).cloned().unwrap_or_default();
     let gives = raise::returned(&mut linked, &proto, choices);
     let choices = Choices { gives: Some(gives.is_some()), ..choices };
+    let mut guard = guard;
+    if s.program.visual && !s.program.object {
+        guard.merge(&mut linked);
+    }
     // Objects that turn out not to be understood are left as the plain code they are.
     let mut skip: BTreeSet<usize> = guard
         .states
@@ -350,6 +363,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
         .collect();
     let copied = !raise::copied_stores(&linked.code).is_empty();
     let linked_calls: Vec<u32> = linked.code.iter().filter(|i| i.is_call_near() || i.is_jmp_near()).map(iced_x86::Instruction::near_branch32).collect();
+    skip.extend((0..guard.states.len()).filter(|k| guard.same[*k] != *k));
     while objects && skip.len() < guard.states.len() {
         let mut x = linked.clone();
         let mut kept = BTreeSet::new();
@@ -368,7 +382,10 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
             .things
             .values()
             .map(|t| t.by)
-            .filter(|by| calls(*by) >= guard.states.iter().filter(|s| matches!(s.1, Some(Act::Destroy(_, b)) if b == *by)).count())
+            .filter(|by| {
+                calls(*by)
+                    >= guard.states.iter().enumerate().filter(|s| guard.same[s.0] == s.0 && matches!(s.1.1, Some(Act::Destroy(_, b)) if b == *by)).count()
+            })
             .collect();
         for (k, t) in &mut out.things {
             let written = if kept.contains(k) { &destructors.kept } else { &destructors.source };

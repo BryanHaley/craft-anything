@@ -344,8 +344,23 @@ pub fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
     gives
 }
 
+/// Whether a function gives back its first argument, as one that hands back an object does with
+/// where to put it: it's in eax on every way out, and what's put there goes through a copy.
+fn hands_on(s: &Ssa) -> bool {
+    let ends: Vec<Id> = s.blocks.iter().filter_map(|b| if let End::Return { eax, .. } = b.end { Some(eax) } else { None }).collect();
+    let copied = |i: &iced_x86::Instruction| {
+        i.mnemonic() == iced_x86::Mnemonic::Mov && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op1_register() == Register::EAX
+    };
+    let stored =
+        s.blocks.iter().flat_map(|b| &b.effects).any(|e| s.node(*e).kind == Kind::Store && s.node(s.node(*e).ins[0]).kind == Kind::Entry(Loc::Slot(4)));
+    !ends.is_empty() && stored && ends.iter().all(|e| s.node(*e).kind == Kind::Entry(Loc::Slot(4))) && s.code.iter().any(copied)
+}
+
 /// Whether eax is set for the caller: something puts a value there that nothing else uses.
 fn leaves(s: &Ssa) -> Option<Ty> {
+    if s.visual && hands_on(s) {
+        return Some(INT);
+    }
     let mut bare = s.clone();
     let zero = bare.number(0, 4, 0);
     let mut found: Vec<Id> = Vec::new();
@@ -1106,7 +1121,7 @@ impl<'a> Raise<'a> {
         let n = &self.s.nodes[id as usize];
         match n.kind {
             Kind::Store | Kind::Phi => true,
-            Kind::Text(Text::Fill | Text::Copy) => true,
+            Kind::Text(Text::Fill | Text::Copy | Text::Put | Text::Join) => true,
             Kind::Call(_) => !self.call_inline(id),
             _ => {
                 self.settle(id);
@@ -2458,6 +2473,7 @@ impl<'a> Raise<'a> {
             .filter(|_| !filled)
             .filter(|s| !points(s))
             // A table of functions, whose addresses can spell something.
+            .filter(|_| !(self.p.visual && !self.p.object && a.is_multiple_of(4) && self.p.image.u32(a).is_some_and(|f| self.starts(f))))
             .filter(|s| {
                 !(self.p.visual
                     && a.is_multiple_of(4)
@@ -2468,6 +2484,15 @@ impl<'a> Raise<'a> {
             return Expr::Text(s.into_bytes(), a);
         }
         Expr::Global(a)
+    }
+
+    /// Whether a function nobody calls by its address may start somewhere: after another's end and
+    /// what fills up to a multiple of sixteen.
+    fn starts(&self, at: u32) -> bool {
+        let image = &self.p.image;
+        at.is_multiple_of(16)
+            && image.section(at).is_some_and(|s| s.code)
+            && image.from(at.wrapping_sub(3)).is_some_and(|b| matches!(b, [_, _, 0x90 | 0xcc | 0xc3, ..] | [0xc2, _, 0, ..]))
     }
 
     fn expr(&self, id: Id) -> Expr {
@@ -2500,13 +2525,22 @@ impl<'a> Raise<'a> {
             }
             Kind::Call(_) => self.call(n),
             Kind::Text(t) => {
-                let args = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
+                let string = |e: Expr| match e {
+                    // However short it is.
+                    Expr::Global(a) if matches!(t, Text::Put | Text::Join) && self.p.image.section(a).is_some_and(|s| !s.writable) => {
+                        self.p.image.cstr(a).map_or(Expr::Global(a), |s| Expr::Text(s.into_bytes(), a))
+                    }
+                    e => e,
+                };
+                let args = (0..n.ins.len()).map(|k| string(self.arg(n, k))).collect();
                 let (name, gives) = match t {
                     Text::Fill => ("memset", Ty::Void),
                     Text::Copy => ("memcpy", Ty::Void),
                     Text::Length => ("strlen", if n.size == 8 { Ty::Int(8, false) } else { INT }),
                     Text::Compare => ("memcmp", INT),
                     Text::Order => ("strcmp", INT),
+                    Text::Put => ("strcpy", Ty::Void),
+                    Text::Join => ("strcat", Ty::Void),
                 };
                 let e = Expr::Call(Box::new(Call { who: Who::Named(name), args, gives, varargs: false, returns: true, addr: n.addr }));
                 if *t == Text::Compare { Expr::bin(Bin::Eq, e, Expr::num(0)) } else { e }
@@ -3357,6 +3391,7 @@ impl<'a> Raise<'a> {
                     }
                     Kind::Mark(k, up) => list.push((n.at, Stmt::Mark(*k, *up))),
                     Kind::Text(Text::Fill) => list.push((n.at, self.fill(n))),
+                    Kind::Text(Text::Put | Text::Join) => list.push((n.at, Stmt::Do(self.expr(*e)))),
                     Kind::Text(Text::Copy) => {
                         let (to, from, size) = (self.arg(n, 0), self.arg(n, 1), self.arg(n, 2));
                         list.push((
@@ -3795,7 +3830,7 @@ impl<'a> Raise<'a> {
                 place => part_of_this(self.s, *place).map(Where::Member),
             };
             if let Some(at) = at {
-                out.insert(k, Thing { at, by: *by, code: None });
+                out.insert(k, Thing { at, by: *by, code: None, inline: false });
             }
         }
         out

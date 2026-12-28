@@ -39,6 +39,10 @@ pub enum Text {
     Compare,
     /// `strcmp`: left and right; its result.
     Order,
+    /// `strcpy`: to and from.
+    Put,
+    /// `strcat`: to and from.
+    Join,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -431,6 +435,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
                 crate::copies::join(&mut s, abi, &BTreeSet::new(), &BTreeSet::new());
             }
             if p.visual && !p.object {
+                crate::idioms::strings(&mut s, &p.image);
                 crate::copies::gather(&mut s);
                 crate::idioms::unsigned(&mut s, &p.image);
             }
@@ -1000,7 +1005,7 @@ impl Ssa {
                     return Some(a);
                 }
                 // A byte of a register is told by what it's a part of.
-                if a == b || self.step > 1 && size == 1 && self.alike(a, b, 0) {
+                if a == b || (self.step > 1 || self.visual) && size == 1 && self.alike(a, b, 0) {
                     return Some(self.number(0, size, id));
                 }
                 if consts[0] == Some(0) {
@@ -2521,7 +2526,8 @@ impl Build<'_> {
         }
         let (x, y) = (&self.s.nodes[a as usize], &self.s.nodes[b as usize]);
         x.kind == y.kind
-            && matches!(x.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Load | Kind::Op(OpCode::Int(IntOp::Add)))
+            && (matches!(x.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Load | Kind::Op(OpCode::Int(IntOp::Add)))
+                || self.p.visual && matches!(x.kind, Kind::Op(OpCode::Int(IntOp::Multiply | IntOp::ShiftLeft))))
             && x.ins.len() == y.ins.len()
             && x.ins.iter().zip(&y.ins).all(|(p, q)| self.same_value(*p, *q))
     }
@@ -2533,6 +2539,13 @@ impl Build<'_> {
         let nodes = self.weave.s.nodes.iter().enumerate().filter(|(id, n)| live[*id] && matches!(n.kind, Kind::Load | Kind::Store));
         let places = nodes.filter_map(|(_, n)| if let Kind::Stack(k) = self.s.node(n.ins[0]).kind { Some(k) } else { None });
         places.filter(|k| !self.object_at(*k)).collect()
+    }
+
+    /// Whether a value was made by such an instruction.
+    fn done_by(&self, id: Id, by: Mnemonic) -> bool {
+        let at = self.s.node(id).addr;
+        let k = self.s.code.partition_point(|c| c.ip32() < at);
+        self.s.code.get(k).is_some_and(|c| c.ip32() == at && c.mnemonic() == by)
     }
 
     /// The stack addresses used for anything but loading and storing right there.
@@ -2566,7 +2579,9 @@ impl Build<'_> {
                     if compared {
                         self.ends.insert(o);
                     } else if !direct {
-                        self.escapes.insert(o);
+                        // `strcat` starts one below where the string does.
+                        let below = self.p.visual && !self.p.object && n.kind == Kind::Phi && self.done_by(*i, Mnemonic::Dec);
+                        self.escapes.insert(o + i32::from(below));
                     }
                 }
             }
@@ -2643,6 +2658,12 @@ impl Build<'_> {
                 end = end.min(*next);
             }
             let least = needs[n].1;
+            // Where the compiler keeps an object's address for its clean-up isn't the source's.
+            if self.p.visual && !self.p.object {
+                let states = self.guard.map_or(&[][..], |g| &g.states);
+                let kept = states.iter().filter_map(|s| if let Some(Act::Destroy(Place::Held(at, _), _)) = s.1 { Some(at) } else { None });
+                end = kept.filter(|at| at > k && *at >= least).fold(end, i32::min);
+            }
             // Nothing has its address, so it's only what is copied.
             if self.copied.contains_key(k) && least <= end {
                 out.push((*k, least));

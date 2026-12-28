@@ -392,6 +392,8 @@ pub struct Export {
     pub reach: BTreeMap<Place, i32>,
     /// It leaves a fraction.
     pub fraction: Option<Gives>,
+    /// How many bytes it takes off the stack.
+    pub pops: u32,
 }
 
 impl Module {
@@ -412,7 +414,8 @@ impl Module {
             .iter()
             .map(|(e, n)| {
                 let fraction = shapes.protos.get(e).map(|p| p.gives).filter(|g| matches!(g, Gives::Float | Gives::Real(_)));
-                (n.clone(), Export { reach: shapes.reach.get(e).cloned().unwrap_or_default(), fraction })
+                let pops = shapes.protos.get(e).map_or(0, |p| p.pops);
+                (n.clone(), Export { reach: shapes.reach.get(e).cloned().unwrap_or_default(), fraction, pops })
             })
             .collect();
         Self { name: name.to_ascii_lowercase(), exports }

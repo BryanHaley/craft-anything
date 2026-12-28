@@ -155,8 +155,10 @@ fn hands_back(make: &mut [Stmt], words: u32) {
     }
 }
 
-/// Group what fills each room into the constructor of the argument it is.
-pub fn group(s: &mut Source) {
+/// Group what fills each room into the constructor of the argument it is. With `into`, that may be
+/// passed by a call in the scope of an object made later: those scopes are given back.
+pub fn group(s: &mut Source, into: bool) -> BTreeSet<usize> {
+    let mut crossed = BTreeSet::new();
     let mut body = std::mem::take(&mut s.body);
     let mut sets: BTreeMap<Var, usize> = BTreeMap::new();
     let mut reads: BTreeMap<Var, usize> = BTreeMap::new();
@@ -164,15 +166,49 @@ pub fn group(s: &mut Source) {
     let places = s.places.clone();
     let rooms = |slot: i32| places.iter().find(|p| *p.1 == slot).map(|p| *p.0);
     let words = |v: Var| if let Some(Role::Object(n)) = s.vars.get(v).map(|x| &x.role) { n / 4 } else { 0 };
+    let of = |k: usize| rooms(-((k & (INSIDE - 1)) as i32));
+    if into {
+        enter(&mut body, &of);
+    }
     each_body_mut(&mut body, &mut |list| {
         while let Some(at) = list.iter().rposition(|x| matches!(x, Stmt::Mark(k, true) if *k >= ROOM)) {
             let Stmt::Mark(k, _) = list.remove(at) else { continue };
-            if let Some(v) = rooms(-((k & (INSIDE - 1)) as i32)).filter(|v| (1..=8).contains(&words(*v))) {
-                one(list, at, (v, words(v), k & INSIDE != 0), (&sets, &reads));
+            if let Some(v) = of(k).filter(|v| (1..=8).contains(&words(*v))) {
+                one(list, at, (v, words(v), k & INSIDE != 0), (&sets, &reads), into.then_some(&mut crossed));
             }
         }
     });
     s.body = body;
+    crossed
+}
+
+/// Room made just before another object is there, for what's made and passed while it is, is made
+/// then.
+fn enter(list: &mut Vec<Stmt>, of: &dyn Fn(usize) -> Option<Var>) {
+    let mut at = list.len();
+    while at > 0 {
+        at -= 1;
+        let Stmt::Mark(k, true) = list[at] else { continue };
+        let Some(v) = of(k).filter(|_| k >= ROOM) else { continue };
+        let has = |x: &Stmt| {
+            let mut found = false;
+            each_expr(std::slice::from_ref(x), &mut |e| found |= matches!(e, Expr::Local(w, _) if *w == v));
+            found
+        };
+        let mut all = (at + 1..list.len()).filter(|i| has(&list[*i]));
+        let (Some(i), None) = (all.next(), all.next()) else { continue };
+        if let Stmt::Scope(_, make, body) = &mut list[i]
+            && !make.iter().any(has)
+        {
+            body.insert(0, Stmt::Mark(k, true));
+            list.remove(at);
+        }
+    }
+    for x in list {
+        for b in x.bodies_mut() {
+            enter(b, of);
+        }
+    }
 }
 
 type Counts<'a> = (&'a BTreeMap<Var, usize>, &'a BTreeMap<Var, usize>);
@@ -204,6 +240,12 @@ fn taken(x: &Stmt, v: Var, words: u32) -> (usize, usize) {
     (whole, all)
 }
 
+/// The same, also in the scopes of objects.
+fn within(x: &Stmt, v: Var, words: u32) -> (usize, usize) {
+    let Stmt::Scope(_, make, b) = x else { return taken(x, v, words) };
+    make.iter().map(|x| (0, taken(x, v, words).1)).chain(b.iter().map(|x| within(x, v, words))).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
 /// Whether a call's arguments from one on are all of the object's words.
 fn takes(args: &[Expr], v: Var, words: u32) -> bool {
     let word = |k: usize, e: &Expr| matches!(e, Expr::At(t, a) if t.size() == 4 && **a == Expr::Local(v, 4 * k as i32));
@@ -220,9 +262,11 @@ fn leaves(list: &[Stmt]) -> bool {
     found
 }
 
-fn one(list: &mut Vec<Stmt>, at: usize, (v, words, written): (Var, u32, bool), (sets, reads): Counts<'_>) {
-    let Some(call) = (at..list.len()).find(|k| taken(&list[*k], v, words).0 > 0) else { return };
-    if taken(&list[call], v, words) != (1, words as usize) || matches!(list[call], Stmt::Loop(..)) {
+fn one(list: &mut Vec<Stmt>, at: usize, (v, words, written): (Var, u32, bool), (sets, reads): Counts<'_>, crossed: Option<&mut BTreeSet<usize>>) {
+    let deep = crossed.is_some();
+    let own = |x: &Stmt| if deep { within(x, v, words) } else { taken(x, v, words) };
+    let Some(call) = (at..list.len()).find(|k| own(&list[*k]).0 > 0) else { return };
+    if own(&list[call]) != (1, words as usize) || matches!(list[call], Stmt::Loop(..)) {
         return;
     }
     let touches = |x: &Stmt| {
@@ -259,7 +303,9 @@ fn one(list: &mut Vec<Stmt>, at: usize, (v, words, written): (Var, u32, bool), (
         }
         from += 1;
     }
-    if from == last || last < call || leaves(&list[from..last]) {
+    // Others made since are handed on by the same call.
+    let since = deep && list[last..call].iter().all(|x| matches!(x, Stmt::Pass(..)));
+    if from == last || last < call && !since || leaves(&list[from..last]) {
         return;
     }
     let mut make: Vec<Stmt> = list.drain(from..last).collect();
@@ -279,7 +325,16 @@ fn one(list: &mut Vec<Stmt>, at: usize, (v, words, written): (Var, u32, bool), (
     if by == 0 {
         hands_back(&mut make, words);
     }
-    for e in list[from].exprs_mut() {
+    let mut to = &mut list[call - (last - from)];
+    let mut crossed = crossed;
+    while let Stmt::Scope(k, _, b) = to {
+        let Some(x) = b.iter_mut().find(|x| within(x, v, words).0 > 0) else { return };
+        if let Some(c) = crossed.as_deref_mut() {
+            c.insert(*k);
+        }
+        to = x;
+    }
+    for e in to.exprs_mut() {
         e.each_mut(&mut |e| {
             if let Expr::Call(c) = e
                 && let Some(k) = (0..c.args.len()).find(|k| takes(&c.args[*k..], v, words))

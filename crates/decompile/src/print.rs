@@ -163,6 +163,8 @@ const KNOWN: &[(&str, &str)] = &[
     ("abs", "int abs(int)"),
     ("strlen", "unsigned int strlen(const char *)"),
     ("strcmp", "int strcmp(const char *, const char *)"),
+    ("strcpy", "char *strcpy(char *, const char *)"),
+    ("strcat", "char *strcat(char *, const char *)"),
 ];
 
 /// Every list of statements of a function's own.
@@ -172,6 +174,17 @@ fn lists(s: &Source) -> Vec<&Vec<Stmt>> {
         out.extend(parts.iter().map(|p| &p.1));
     }
     out
+}
+
+fn steps<'s>(list: &'s [Stmt], out: &mut BTreeMap<usize, &'s Vec<Stmt>>) {
+    for s in list {
+        if let Stmt::Then(k, make) = s {
+            out.insert(*k, make);
+        }
+        for b in s.bodies() {
+            steps(b, out);
+        }
+    }
 }
 
 fn scopes<'s>(list: &'s [Stmt], out: &mut BTreeMap<usize, &'s Vec<Stmt>>) {
@@ -499,6 +512,7 @@ impl<'a> Printer<'a> {
             let _ = writeln!(self.out, "// State {k}: {why}.");
         }
         self.by_value();
+        self.steps();
         self.classes();
         self.function();
         let used = std::mem::take(&mut *self.used.borrow_mut());
@@ -823,6 +837,22 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// Classes for what's done with a value on the way: a member of each does it.
+    fn steps(&mut self) {
+        let s: &'a Source = self.s;
+        let mut all = BTreeMap::new();
+        steps(&s.body, &mut all);
+        for (k, make) in all {
+            let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
+            let _ = writeln!(self.out, "struct H{k} {{\n    __forceinline int then({}) {{", takes.join(", "));
+            self.making = true;
+            self.variables(&assigned(make));
+            self.body(make, 2);
+            self.making = false;
+            self.out.push_str("        return (int)this;\n    }\n};\n");
+        }
+    }
+
     fn arity(&self, c: &Call) -> usize {
         arity(&c.args.iter().map(|a| self.arg_type(a)).collect::<Vec<_>>())
     }
@@ -896,6 +926,9 @@ impl<'a> Printer<'a> {
                 self.body(make, 2);
                 self.making = false;
                 self.line(1, "}");
+            }
+            if t.inline {
+                self.line(1, "int at() { return (int)this; }");
             }
             self.destructor(&format!("T{k}"), t);
             self.out.push_str("};\n");
@@ -1474,6 +1507,7 @@ impl<'a> Printer<'a> {
                     self.passing.insert(*v, k);
                 }
             }
+            Stmt::Then(..) => {}
             Stmt::Give(make) => {
                 let args = self.pass(make);
                 self.line(depth, &format!("return {}({args});", self.returned()));
@@ -1485,6 +1519,18 @@ impl<'a> Printer<'a> {
                     _ => "o".to_string(),
                 };
                 let args = self.pass(make);
+                if self.s.things.get(k).is_some_and(|t| t.inline) {
+                    let from = self.out.len();
+                    self.body(body, depth + 1);
+                    let text = self.out.split_off(from);
+                    let name = format!("&{object}");
+                    let whole = |i: &usize| !text[i + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric());
+                    if let Some(i) = text.match_indices(&name).map(|m| m.0).find(whole) {
+                        self.out.push_str(&format!("{}T{k}({args}).at(){}", &text[..i], &text[i + name.len()..]));
+                        self.line(depth, "}");
+                        return;
+                    }
+                }
                 self.line(depth + 1, &if args.is_empty() { format!("T{k} {object};") } else { format!("T{k} {object}({args});") });
                 self.body(body, depth + 1);
                 self.line(depth, "}");
@@ -1854,7 +1900,7 @@ impl<'a> Printer<'a> {
             }
             match &c.who {
                 Who::Virtual(_) | Who::Pointer { .. } => self.as_type(a, self.arg_type(a)),
-                Who::Named("strlen" | "strcmp") => format!("(char *){}", self.tight(a)),
+                Who::Named("strlen" | "strcmp" | "strcpy" | "strcat") => format!("(char *){}", self.tight(a)),
                 Who::Named("memcpy" | "memcmp") if k < 2 => format!("(void *){}", self.tight(a)),
                 Who::Named("memset") if k == 0 => format!("(void *){}", self.tight(a)),
                 _ => self.e(a, 0),
@@ -1885,6 +1931,11 @@ impl<'a> Printer<'a> {
             }
             Who::At { at, .. } if self.several.contains(at) => format!("{}_{}({})", function_name(*at), c.args.len(), args(0)),
             Who::At { at, .. } => format!("{}({})", self.name_of(*at), args(0)),
+            Who::Then(k) => {
+                let mut all = BTreeMap::new();
+                steps(&self.s.body, &mut all);
+                format!("{}then({})", me(format!("H{k}")), all.get(k).map(|m| self.pass(m)).unwrap_or_default())
+            }
             Who::Import { at, .. } => format!("{}({})", self.import(*at), args(0)),
             Who::Virtual(k) => {
                 let types: Vec<Ty> = c.args.iter().skip(1).map(|a| self.arg_type(a)).collect();
@@ -1936,7 +1987,7 @@ impl<'a> Printer<'a> {
 /// The variables a list needs declared: those a constructor in it has for itself aren't.
 fn outside(list: &[Stmt], out: &mut BTreeSet<Var>) {
     for s in list {
-        if let Stmt::Scope(_, make, _) | Stmt::Give(make) | Stmt::Pass(_, make) = s {
+        if let Stmt::Scope(_, make, _) | Stmt::Give(make) | Stmt::Pass(_, make) | Stmt::Then(_, make) = s {
             let own = assigned(make);
             each_expr(make, &mut |e| {
                 if let Expr::Var(v) | Expr::Local(v, _) = e

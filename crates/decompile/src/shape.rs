@@ -137,6 +137,20 @@ enum Word {
 /// to take instead for a later call to have enough.
 type Walked = (Shape, i32, Vec<(u32, u32, bool)>, Option<(u32, u32)>);
 
+/// A function's code from its start to the first return or jump.
+fn straight(p: &Program, at: u32) -> Vec<Instruction> {
+    let bytes = p.image.from(at).unwrap_or(&[]);
+    let mut out = Vec::new();
+    for i in crate::program::decode(&bytes[..bytes.len().min(64)], at) {
+        let ends = matches!(i.flow_control(), FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch);
+        out.push(i);
+        if ends {
+            break;
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default)]
 struct State {
     words: Vec<Word>,
@@ -311,6 +325,14 @@ impl Shapes {
             let mut pr = facts::import(i, imports);
             if let Some(e) = modules.iter().find(|m| m.name.eq_ignore_ascii_case(&i.library)).and_then(|m| m.exports.get(&i.name)) {
                 pr.gives = e.fraction.unwrap_or(pr.gives);
+                // Fractions don't go in registers: with one of those left, all there are on the stack are such.
+                let (all, stack) = (u32::from(pr.ecx) + u32::from(pr.edx) + pr.stack, e.pops / 4);
+                if pr.convention == Convention::Fast && stack > pr.stack && stack <= all {
+                    let within = all - stack;
+                    let one = |fraction| Param { slot: 0, size: 4, float: false, fraction };
+                    pr.params = (0..within).map(|_| one(false)).chain((within..all).map(|_| one(true))).collect();
+                    (pr.ecx, pr.edx, pr.stack, pr.pops) = (within > 0, within > 1, stack, e.pops);
+                }
                 outside.insert(*slot, e.reach.clone());
             }
             s.protos.insert(*slot, pr);
@@ -328,8 +350,21 @@ impl Shapes {
             }
         }
         let code: BTreeMap<u32, Vec<Instruction>> = p.functions.values().map(|f| (f.entry, p.instructions(f))).collect();
+        // Functions of a library that nothing was said of, as far as their first way out.
+        let beyond: BTreeMap<u32, Vec<Instruction>> = if p.visual && !p.object {
+            let targets: BTreeSet<u32> = code
+                .values()
+                .flatten()
+                .filter(|i| i.is_call_near() || i.is_jmp_near())
+                .map(Instruction::near_branch32)
+                .filter(|t| !p.functions.contains_key(t) && !s.known(*t))
+                .collect();
+            targets.into_iter().map(|t| (t, straight(p, t))).collect()
+        } else {
+            BTreeMap::new()
+        };
         // A stub that only jumps to an import takes what that does.
-        for (e, c) in &code {
+        for (e, c) in code.iter().chain(&beyond) {
             if let [i] = &c[..]
                 && i.is_jmp_near_indirect()
                 && let Target::Import(slot) = call_target(p, i)
@@ -381,7 +416,7 @@ impl Shapes {
             s.given_this(p, &code);
         }
         s.registers(p, &code);
-        s.results(p, &code);
+        s.results(p, &code, &beyond);
         if p.object || p.visual {
             s.left_over(p, &code);
         }
@@ -511,6 +546,13 @@ impl Shapes {
             }
             if done {
                 break;
+            }
+            // What's taken off after a call can be the function's own, and the call took its words.
+            if p.visual
+                && let Some((at, n, _)) = order.iter().rev().find(|(at, n, own)| !own && *n > 0 && i64::from(*n) == -i64::from(off) && !guess.contains_key(at))
+            {
+                guess.insert(*at, (*n, true));
+                continue;
             }
             // Some call through a pointer took a different number of words than were waiting.
             let fix = order.iter().rev().find(|(at, n, _)| {
@@ -1187,7 +1229,7 @@ impl Shapes {
     }
 
     /// Which functions' callers use what they leave in eax (and edx).
-    fn results(&mut self, p: &Program, code: &BTreeMap<u32, Vec<Instruction>>) {
+    fn results(&mut self, p: &Program, code: &BTreeMap<u32, Vec<Instruction>>, beyond: &BTreeMap<u32, Vec<Instruction>>) {
         let mut factory = InstructionInfoFactory::new();
         let mut used: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
         let mut floats = BTreeSet::new();
@@ -1244,7 +1286,7 @@ impl Shapes {
             }
         }
         // edx filled just before a return and read by nothing there is half of what's returned.
-        for (e, c) in code {
+        for (e, c) in code.iter().chain(beyond) {
             let long = c.iter().enumerate().filter(|(_, i)| i.flow_control() == FlowControl::Return).any(|(k, _)| {
                 for j in c[..k].iter().rev().take(10).take_while(|j| j.flow_control() == FlowControl::Next) {
                     let (mut reads, mut writes) = (false, false);
@@ -1262,7 +1304,7 @@ impl Shapes {
                 false
             });
             // One that's called here, and whose callers never look at it, gives no such half.
-            let unwanted = p.object && used.get(e).is_some_and(|u| !u.1);
+            let unwanted = p.object && used.get(e).is_some_and(|u| !u.1) || beyond.contains_key(e) && used.get(e).is_none_or(|u| !u.1);
             if long
                 && !unwanted
                 && let Some(pr) = self.protos.get_mut(e).filter(|p| p.name.is_none() && p.gives != Gives::Float)

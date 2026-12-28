@@ -2,7 +2,7 @@
 //! code says of another only shows with both.
 
 use craft_anything_decompile::image::{Image, Import, Section};
-use craft_anything_decompile::program::Program;
+use craft_anything_decompile::program::{ExceptionTable, Program};
 use craft_anything_decompile::reach::{ECX, Export, Module};
 use craft_anything_decompile::shape::{Gives, Shapes};
 use craft_anything_decompile::{Studied, decompile};
@@ -21,6 +21,8 @@ struct Code {
     modules: Vec<Module>,
     /// What the data starts with.
     data: Vec<u8>,
+    /// What cleans up when something is thrown, by the handler a function's frame has.
+    guards: BTreeMap<u32, ExceptionTable>,
 }
 
 impl Code {
@@ -62,7 +64,8 @@ impl Code {
             imports: self.imports.clone(),
             ..Image::default()
         };
-        let program = Program::new(image, &self.starts, BTreeMap::new());
+        let mut program = Program::new(image, &self.starts, BTreeMap::new());
+        program.exceptions.extend(self.guards.iter().map(|(k, t)| (*k, t.clone())));
         let shapes = Shapes::beside(&program, &HashMap::new(), &self.modules);
         let s = Studied { program, shapes, list: self.starts.iter().copied().collect() };
         decompile(&s, &[entry]).remove(0).1
@@ -324,7 +327,7 @@ fn a_library_file_says_what_its_functions_do() {
     c.put(&[0x83, 0xec, 12, 0xc7, 0x44, 0x24, 4, 5, 0, 0, 0, 0x8d, 0x0c, 0x24, 0xff, 0x15]).put(&DATA.to_le_bytes());
     c.put(&[0x8b, 0x44, 0x24, 4, 0xa3]).put(&(DATA + 8).to_le_bytes()).put(&[0xd9, 0x1d]).put(&(DATA + 4).to_le_bytes()).put(&[0x83, 0xc4, 12, 0xc3]);
     let alone = c.source(f);
-    let export = Export { reach: BTreeMap::from([(ECX, 12)]), fraction: Some(Gives::Float) };
+    let export = Export { reach: BTreeMap::from([(ECX, 12)]), fraction: Some(Gives::Float), pops: 0 };
     c.modules.push(Module { name: "engine.dll".into(), exports: BTreeMap::from([("@Length@4".into(), export)]) });
     let s = c.source(f);
     let store = |s: &str| s.lines().find(|l| l.contains("= 5;")).unwrap_or_default().to_string();
@@ -491,4 +494,92 @@ fn calls_in_between_leave_what_each_later_one_takes() {
     c.put(&[0x8b, 0xc8]).call(up).put(&[0x50]).call(scaled).put(&[0x83, 0xc4, 8, 0x5e, 0x59, 0xc3]);
     let s = c.source(f);
     assert!(s.contains("->call()") && s.contains(", 5)"), "{s}");
+}
+
+/// The loops the compiler writes for `strcpy` and `strcat` are those again.
+#[test]
+fn loops_over_the_bytes_of_strings_are_calls_again() {
+    let mut c = Code::default();
+    let f = c.function();
+    // mov eax, [esp+8]; mov edx, [esp+4]; sub edx, eax;
+    c.put(&[0x8b, 0x44, 0x24, 8, 0x8b, 0x54, 0x24, 4, 0x2b, 0xd0]);
+    // l: mov cl, [eax]; mov [edx+eax], cl; inc eax; test cl, cl; jne l; ret
+    c.put(&[0x8a, 0x08, 0x88, 0x0c, 0x02, 0x40, 0x84, 0xc9, 0x75, 0xf6, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("strcpy((char *)a1") && !s.contains("while"), "{s}");
+
+    let mut c = Code { data: b"ab\0".to_vec(), ..Code::default() };
+    let f = c.function();
+    // mov ecx, [esp+4]; push edi; mov edi, ecx; dec edi; l: mov al, [edi+1]; inc edi; test al, al; jne l;
+    c.put(&[0x8b, 0x4c, 0x24, 4, 0x57, 0x8b, 0xf9, 0x4f, 0x8a, 0x47, 1, 0x47, 0x84, 0xc0, 0x75, 0xf8]);
+    // mov ax, [DATA]; mov [edi], ax; mov al, [DATA+2]; mov [edi+2], al; mov eax, 1; pop edi; ret
+    c.put(&[0x66, 0xa1])
+        .put(&DATA.to_le_bytes())
+        .put(&[0x66, 0x89, 0x07, 0xa0])
+        .put(&(DATA + 2).to_le_bytes())
+        .put(&[0x88, 0x47, 2, 0xb8, 1, 0, 0, 0, 0x5f, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("strcat((char *)a1") && !s.contains("for ("), "{s}");
+}
+
+/// Arguments made before an object the call works on: all of it is one expression.
+#[test]
+fn what_was_made_before_the_object_is_passed_to_its_call() {
+    let mut c = Code::default();
+    let make = c.function();
+    // mov eax, [esp+4]; mov dword [eax], 7; ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0xc7, 0x00, 7, 0, 0, 0, 0xc3]);
+    let made = c.function();
+    // mov eax, ecx; mov dword [ecx], 3; ret
+    c.put(&[0x8b, 0xc1, 0xc7, 0x01, 3, 0, 0, 0, 0xc3]);
+    let gone = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    let take = c.function();
+    // mov eax, [esp+4]; add [ecx], eax; ret 4
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x01, 0x01, 0xc2, 4, 0]);
+    // What ends it when something is thrown: lea ecx, [ebp-0x10]; jmp gone
+    let end = c.function();
+    c.put(&[0x8d, 0x4d, 0xf0, 0xe9]);
+    let next = AT + c.bytes.len() as u32 + 4;
+    c.put(&gone.wrapping_sub(next).to_le_bytes());
+    c.starts.remove(&end);
+    let f = c.function();
+    c.guards.insert(f, ExceptionTable { unwind: vec![(-1, end)], ..ExceptionTable::default() });
+    // push -1; push f; mov eax, fs:[0]; push eax; mov fs:[0], esp;
+    c.put(&[0x6a, 0xff, 0x68]).put(&f.to_le_bytes()).put(&[0x64, 0xa1, 0, 0, 0, 0, 0x50, 0x64, 0x89, 0x25, 0, 0, 0, 0]);
+    // push ecx; push ecx; mov eax, esp; push eax; call make; add esp, 4; lea ecx, [esp+4]; call made;
+    c.put(&[0x51, 0x51, 0x8b, 0xc4, 0x50]).call(make).put(&[0x83, 0xc4, 4, 0x8d, 0x4c, 0x24, 4]).call(made);
+    // lea ecx, [esp+4]; mov dword [esp+0x10], 0; call take; lea ecx, [esp]; mov dword [esp+0xc], -1; call gone;
+    c.put(&[0x8d, 0x4c, 0x24, 4, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0]).call(take);
+    c.put(&[0x8d, 0x0c, 0x24, 0xc7, 0x44, 0x24, 0x0c, 0xff, 0xff, 0xff, 0xff]).call(gone);
+    // mov ecx, [esp+4]; mov fs:[0], ecx; add esp, 0x10; ret
+    c.put(&[0x8b, 0x4c, 0x24, 4, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains(").at()"), "{s}");
+}
+
+/// A function only tables have the address of gives back where it was told to put an object.
+#[test]
+fn where_an_object_is_put_is_given_back() {
+    let mut c = Code::default();
+    let f = c.function();
+    // push esi; mov eax, [esp+8]; mov edx, eax; mov esi, [ecx+8]; mov [edx], esi; mov ecx, [ecx+12]; mov [edx+4], ecx; pop esi; ret 4
+    c.put(&[0x56, 0x8b, 0x44, 0x24, 8, 0x8b, 0xd0, 0x8b, 0x71, 8, 0x89, 0x32, 0x8b, 0x49, 12, 0x89, 0x4a, 4, 0x5e, 0xc2, 4, 0]);
+    let s = c.source(f);
+    assert!(s.contains("return "), "{s}");
+}
+
+/// What a library's own function takes off the stack says which arguments aren't in registers.
+#[test]
+fn a_fraction_takes_no_register() {
+    let mut c = Code::default();
+    c.import("@scale@8");
+    let export = Export { pops: 4, ..Export::default() };
+    c.modules.push(Module { name: "engine.dll".into(), exports: BTreeMap::from([("@scale@8".to_string(), export)]) });
+    let f = c.function();
+    // mov eax, [esp+4]; push eax; call [DATA]; ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x50, 0xff, 0x15]).put(&DATA.to_le_bytes()).put(&[0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("scale(int, float)"), "{s}");
 }
