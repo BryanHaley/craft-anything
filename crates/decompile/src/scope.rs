@@ -73,6 +73,9 @@ pub fn scopes(s: &mut Source, visual: bool) -> Result<(), Bad> {
                 return Err((first, "a constructor that returns something else"));
             }
             let made = made(&mut body, &parts, &fixed)?;
+            if let Some(k) = crate::many::alone(s, &made) {
+                return Err((k, "its constructor is mixed with other work"));
+            }
             // Before the function's body there are no locals yet to make a part with.
             for (k, m) in &made {
                 let mut local = false;

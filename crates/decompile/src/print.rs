@@ -296,7 +296,7 @@ impl<'a> Printer<'a> {
                 self.args.insert((k, arity(&types)), types);
             }
         }
-        for t in self.s.things.values().filter(|t| t.code.is_none()) {
+        for t in self.s.things.values().filter(|t| t.code.is_none() && t.by != 0) {
             let c = Call {
                 who: Who::At { at: t.by, member: true, fast: false, stdcall: false },
                 args: vec![Expr::This],
@@ -993,7 +993,12 @@ impl<'a> Printer<'a> {
         if s.things.values().any(|t| matches!(t.at, Where::Placed(_))) {
             self.out.push_str("inline void *operator new(unsigned int, void *p) { return p; }\ninline void operator delete(void *, void *) {}\n");
         }
-        for (k, t) in &s.things {
+        let many: BTreeMap<(u32, u32), u32> = s.things.values().filter_map(|t| t.many).map(|m| ((m.make, m.end), m.size)).collect();
+        for ((make, end), size) in many {
+            let name = format!("A_{make:08x}_{end:08x}");
+            let _ = writeln!(self.out, "struct {name} {{\n    int w[{}];\n    {name}();\n    ~{name}();\n}};", size / 4);
+        }
+        for (k, t) in s.things.iter().filter(|t| t.1.many.is_none()) {
             let bytes = match t.at {
                 Where::Local(_) if !makes.contains_key(k) => continue,
                 Where::Local(_) => self.bytes(t),
@@ -1066,6 +1071,7 @@ impl<'a> Printer<'a> {
 
     fn destructor(&mut self, name: &str, t: &'a Thing) {
         match &t.code {
+            None if t.by == 0 => {}
             Some(d) => {
                 let _ = writeln!(self.out, "    ~{name}() {{");
                 let main = self.s;
@@ -1285,6 +1291,11 @@ impl<'a> Printer<'a> {
                 if *o > at {
                     let _ = writeln!(self.out, "    int x{at}[{}];", (o - at) / 4);
                 }
+                if let Some(m) = s.things[k].many {
+                    let _ = writeln!(self.out, "    A_{:08x}_{:08x} m{k}[{}];", m.make, m.end, m.count);
+                    at = o + (m.size * m.count) as i32;
+                    continue;
+                }
                 if below != Some(*k) {
                     let _ = writeln!(self.out, "    T{k} m{k};");
                 }
@@ -1296,6 +1307,7 @@ impl<'a> Printer<'a> {
                     .into_iter()
                     .chain(
                         made.iter()
+                            .filter(|(k, _)| s.things.get(k).is_none_or(|t| t.many.is_none()))
                             .map(|(k, m)| (k, self.pass(m)))
                             .filter(|m| !m.1.is_empty())
                             .map(|(k, m)| format!("{}{k}({m})", if below == Some(*k) { "T" } else { "m" })),

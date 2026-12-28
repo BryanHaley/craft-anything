@@ -1178,3 +1178,71 @@ fn an_end_the_compiler_moved_or_shared_is_found() {
     let s = c.source(f);
     assert!(s.contains("T0 o") && !s.contains("// State"), "{s}");
 }
+
+/// What's passed on was moved on in the register it was loaded over itself in: a variable was.
+#[test]
+fn a_pointer_moved_on_before_it_is_passed_is_a_variable() {
+    let mut c = Code::default();
+    let g = c.function();
+    // mov eax, [esp+4]; mov eax, [eax]; ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x8b, 0, 0xc3]);
+    let passes = |c: &mut Code, add: &[u8]| {
+        let f = c.function();
+        // mov eax, [esp+4]; mov eax, [eax]; ...; push eax; call g; add esp, 4; ret
+        c.put(&[0x8b, 0x44, 0x24, 4, 0x8b, 0]).put(add).call(g).put(&[0x83, 0xc4, 4, 0xc3]);
+        f
+    };
+    // add eax, 12; push eax
+    let moved = passes(&mut c, &[0x83, 0xc0, 12, 0x50]);
+    // lea ecx, [eax+12]; push ecx
+    let summed = passes(&mut c, &[0x8d, 0x48, 12, 0x51]);
+    let call = |f: u32| c.source(f).lines().rfind(|l| l.contains(&format!("sub_{g:08x}("))).unwrap_or_default().to_string();
+    assert!(!call(moved).contains("12"), "{}", c.source(moved));
+    assert!(call(summed).contains("12"), "{}", c.source(summed));
+}
+
+/// Tests that take a little more off each time, from nothing on, are a `switch`.
+#[test]
+fn a_number_taken_down_step_by_step_is_a_switch() {
+    let mut c = Code::default();
+    let f = c.function();
+    // mov edx, [esp+4]; sub edx, 0; je a; dec edx; je b; dec edx; je d;
+    c.put(&[0x8b, 0x54, 0x24, 4, 0x83, 0xea, 0, 0x74, 12, 0x4a, 0x74, 15, 0x4a, 0x74, 18]);
+    // mov eax, 9; ret; a: mov eax, 5; ret; b: mov eax, 6; ret; d: mov eax, 7; ret
+    for n in [9, 5, 6, 7] {
+        c.put(&[0xb8, n, 0, 0, 0, 0xc3]);
+    }
+    let s = c.source(f);
+    assert!(s.contains("switch (") && ["case 0:", "case 1:", "case 2:"].iter().all(|k| s.contains(k)), "{s}");
+}
+
+/// A part that's an array of objects is made by a call that has their constructor and destructor.
+#[test]
+fn an_array_that_is_a_part_is_declared_as_one() {
+    let mut c = Code::default();
+    let (make, end, work) = (plain(&mut c), plain(&mut c), c.function());
+    // mov dword [ecx+0x40], 2; ret
+    c.put(&[0xc7, 0x41, 0x40, 2, 0, 0, 0, 0xc3]);
+    let makes = c.function();
+    // mov eax, [esp+4]; mov dword [eax], 0; ret 20
+    c.put(&[0x8b, 0x44, 0x24, 4, 0xc7, 0, 0, 0, 0, 0, 0xc2, 20, 0]);
+    let unmakes = c.function();
+    // mov eax, [esp+4]; mov dword [eax], 0; ret 16
+    c.put(&[0x8b, 0x44, 0x24, 4, 0xc7, 0, 0, 0, 0, 0, 0xc2, 16, 0]);
+    let given = |more: &[u32]| more.iter().flat_map(|a| [&[0x68][..], &a.to_le_bytes()].concat()).collect::<Vec<u8>>();
+    // push end; push 4; push 12; mov eax, [ebp-0x10]; add eax, 8; push eax; call unmakes; ret
+    let clean = c.apart(&given(&[end]));
+    c.put(&[0x6a, 4, 0x6a, 12, 0x8b, 0x45, 0xf0, 0x83, 0xc0, 8, 0x50]).call(unmakes).put(&[0xc3]);
+    let f = c.framed(vec![(-1, clean)]);
+    // push ecx; push esi; mov esi, ecx; mov [esp+4], esi; push end; push make; push 4; push 12; lea eax, [esi+8]; push eax;
+    c.put(&[0x51, 0x56, 0x8b, 0xf1, 0x89, 0x74, 0x24, 4]).put(&given(&[end, make])).put(&[0x6a, 4, 0x6a, 12, 0x8d, 0x46, 8, 0x50]);
+    // call makes; mov ecx, esi; mov dword [esp+0x10], 0; call work; mov eax, esi
+    c.call(makes).put(&[0x8b, 0xce, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0]).call(work).put(&[0x8b, 0xc6]).put(&LEAVE);
+    let s = c.source(f);
+    let class = format!("A_{make:08x}_{end:08x}");
+    let calls = |l: &&str| l.starts_with(' ') && l.contains(&format!("sub_{makes:08x}("));
+    assert!(s.contains(&format!("{class} m0[4];")) && s.lines().filter(calls).count() == 0, "{s}");
+    // Its functions are the program's.
+    let named = |n: &str| craft_anything_decompile::score::address_in(&format!("??{n}{class}@@QAE@XZ"));
+    assert_eq!((named("0"), named("1")), (Some(make), Some(end)));
+}

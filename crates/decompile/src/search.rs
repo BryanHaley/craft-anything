@@ -81,6 +81,8 @@ struct Job {
     draft: Source,
     /// What the best source scores. A rewrite of the text may have done better.
     stands: Option<Score>,
+    /// The best the text has been without rewrites, and the callees in front of it.
+    plain: (String, Vec<u32>),
     /// The instructions of what's found.
     code: u64,
     /// The rewriting of the text, once it began.
@@ -361,6 +363,7 @@ impl Job {
             // They were made from where it stood before, so most still apply.
             self.good = std::iter::once(Vec::new()).chain(better.into_iter().filter(|b| worth(Some(&b.0.0)) > was).take(3).map(|b| b.1)).collect();
             self.stands = Some(n.clone());
+            self.plain = (text.clone(), after.clone());
             self.made.extend(m);
             if worth(Some(&n)) > self.found.worth() {
                 (self.found.score, self.found.text, self.found.after, self.code) = (Some(n), text, after, code);
@@ -442,6 +445,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             draft: here.clone(),
             here,
             stands: None,
+            plain: (String::new(), Vec::new()),
             code: 0,
             walk: None,
             stood: Vec::new(),
@@ -467,6 +471,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
                 }
                 if worth(Some(&n)) > j.found.worth() {
                     j.stands = Some(n.clone());
+                    j.plain.0.clone_from(&t.text);
                     (j.found.score, j.found.text, j.code) = (Some(n), t.text, code);
                     (j.best, j.draft, j.here) = (x.clone(), x.clone(), x);
                 }
@@ -527,7 +532,17 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             j.rewritten(w);
         });
     }
-    jobs.into_iter().map(|j| j.found).collect()
+    jobs.into_iter().map(|j| settled(j.found, j.stands, j.plain, j.made)).collect()
+}
+
+/// What a search hands over. A rewrite is tried by what the compiler makes of it, not by what it
+/// means: only one that gives the original's instructions is known to do what the original does.
+fn settled(mut found: Found, score: Option<Score>, (text, after): (String, Vec<u32>), moves: Vec<Move>) -> Found {
+    if !found.exact() && !found.rewrites.is_empty() && !text.is_empty() {
+        (found.text, found.after, found.score, found.moves) = (text, after, score, moves);
+        found.rewrites.clear();
+    }
+    found
 }
 
 /// Without time to look for more: each first draft after its callees, all of them and one by one.
@@ -600,4 +615,32 @@ fn measure(s: &Split, jobs: &[Job], tries: &[Try]) -> Vec<Result<Measured, Strin
         }
         Err(f) => Err(f.errors.first().map(|x| format!("{}: {}", x.0, x.1)).unwrap_or_default()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rewrite can change what the source means, so it only stays where the instructions are the
+    /// original's.
+    #[test]
+    fn a_rewrite_stays_only_when_it_is_exact() {
+        let near = Score { matched: 8, strict: 8, out_of: 9, ..Score::default() };
+        let found = |exact: bool| Found {
+            entry: 1,
+            text: "rewritten".into(),
+            score: Some(Score { exact, ..near.clone() }),
+            error: String::new(),
+            first: None,
+            tries: 2,
+            moves: Vec::new(),
+            rewrites: vec!["a cast dropped".into()],
+            after: Vec::new(),
+        };
+        let less = Score { matched: 7, ..near.clone() };
+        let plain = || ("moved".to_string(), vec![5]);
+        let f = settled(found(false), Some(less.clone()), plain(), Vec::new());
+        assert_eq!((f.text.as_str(), f.score, f.after, f.rewrites.len()), ("moved", Some(less.clone()), vec![5], 0));
+        assert_eq!(settled(found(true), Some(less), plain(), Vec::new()).text, "rewritten");
+    }
 }

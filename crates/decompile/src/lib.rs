@@ -37,6 +37,7 @@ pub mod linked;
 pub mod live;
 pub mod maker;
 pub mod mangled;
+mod many;
 pub mod merge;
 pub mod moves;
 pub mod narrow;
@@ -133,6 +134,8 @@ fn in_parallel<T: Send>(entries: &[u32], f: impl Fn(u32, &pcode::Lifter) -> Opti
 /// The program's destructors that are small enough for its compiler to have put them inline.
 #[derive(Debug, Default)]
 pub struct Destructors {
+    /// What makes arrays of objects.
+    makers: BTreeSet<u32>,
     linked: BTreeMap<u32, ssa::Ssa>,
     source: BTreeMap<u32, Arc<tree::Source>>,
     /// The same, when what they stored and loaded is remembered.
@@ -144,9 +147,11 @@ impl Destructors {
         let mut all = BTreeSet::new();
         // Those some function has without calling them were where it could see them.
         let mut inline = BTreeSet::new();
+        let mut makers = BTreeSet::new();
         for e in &s.list {
             let (Some(f), Some(shape)) = (s.program.functions.get(e), s.shapes.shapes.get(e)) else { continue };
             let Some(g) = Guard::read(&s.program, f, shape) else { continue };
+            many::makers(&g, &s.program.instructions(f), &mut makers);
             let calls: BTreeSet<u32> =
                 s.program.instructions(f).iter().filter(|i| i.is_call_near() || i.is_jmp_near() || i.is_jmp_short()).map(|i| i.near_branch32()).collect();
             for (_, a) in &g.states {
@@ -171,7 +176,7 @@ impl Destructors {
             linked.forget_results();
             Some((e, linked, Arc::new(source)))
         });
-        let mut out = Self::default();
+        let mut out = Self { makers, ..Self::default() };
         for (e, linked, source) in made {
             if inline.contains(&e) && source.params.is_empty() {
                 out.kept.insert(e, Arc::new(scope::kept(&source)));
@@ -216,7 +221,7 @@ fn news(out: &mut tree::Source, guard: &Guard, entered: &BTreeSet<i32>, left: &m
 /// A function that never says which objects it has, as nothing in it throws: the compiler only
 /// took out what did after it had made ready for that. The parts a constructor has are still
 /// known from its clean-ups.
-fn idle(out: &mut tree::Source, guard: &Guard) {
+fn idle(out: &mut tree::Source, guard: &Guard, makers: &BTreeSet<u32>) {
     out.idle = true;
     let mut parts: BTreeMap<i32, (usize, u32)> = BTreeMap::new();
     let mut held = BTreeSet::new();
@@ -230,8 +235,14 @@ fn idle(out: &mut tree::Source, guard: &Guard) {
     if held.len() != 1 || out.object || !out.member || !scope::constructs(out) {
         return;
     }
-    out.things.extend(parts.into_iter().map(|(off, (k, by))| (k, tree::Thing { at: tree::Where::Member(off), by, code: None, inline: false })));
+    out.things.extend(parts.into_iter().map(|(off, (k, by))| (k, tree::Thing { at: tree::Where::Member(off), by, code: None, inline: false, many: None })));
     out.whole = tree::Whole::Constructor(Vec::new());
+    let before = out.clone();
+    if !many::idle(out, guard, makers) {
+        *out = before;
+        out.things.clear();
+        out.whole = tree::Whole::Plain;
+    }
 }
 
 /// An object made where a pointer says, if there is anything there: `new (p) T`.
@@ -240,7 +251,7 @@ fn placed(out: &mut tree::Source, guard: &Guard) {
     let mut body = std::mem::take(&mut out.body);
     for k in states {
         if let Some((v, by)) = scope::placement(&mut body, k) {
-            out.things.insert(k, tree::Thing { at: tree::Where::Placed(v), by, code: None, inline: false });
+            out.things.insert(k, tree::Thing { at: tree::Where::Placed(v), by, code: None, inline: false, many: None });
             out.left.retain(|l| l.0 != k);
         }
     }
@@ -402,7 +413,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
     let copied = !raise::copied_stores(&linked.code).is_empty();
     let linked_calls: Vec<u32> = linked.code.iter().filter(|i| i.is_call_near() || i.is_jmp_near()).map(iced_x86::Instruction::near_branch32).collect();
     skip.extend((0..guard.states.len()).filter(|k| guard.same[*k] != *k));
-    while objects && skip.len() < guard.states.len() {
+    while objects && skip.range(..guard.states.len()).count() < guard.states.len() {
         let mut x = linked.clone();
         let mut kept = BTreeSet::new();
         let bad = guard::resolve(&mut x, &guard, &destructors.linked, &skip, &mut kept);
@@ -414,6 +425,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
         let mut out = written(s, &x, choices, Some(&guard));
         news(&mut out, &guard, &entered, &mut left);
         out.things.retain(|k, _| !skip.contains(k));
+        many::parts(&mut out, &guard, &destructors.makers, &skip, |t| choices.table && !types::slots(&s.program, t).is_empty());
         // One that's called for every object there is here wasn't where this function could see it.
         let calls = |by: u32| linked_calls.iter().filter(|c| **c == by).count();
         let called: BTreeSet<u32> = out
@@ -425,9 +437,17 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
                     >= guard.states.iter().enumerate().filter(|s| guard.same[s.0] == s.0 && matches!(s.1.1, Some(Act::Destroy(_, b)) if b == *by)).count()
             })
             .collect();
-        for (k, t) in &mut out.things {
+        for (k, t) in out.things.iter_mut().filter(|t| t.1.many.is_none()) {
             let written = if kept.contains(k) { &destructors.kept } else { &destructors.source };
             t.code = written.get(&t.by).filter(|_| !s.program.visual || !called.contains(&t.by)).cloned();
+            if let Some(&[size, count, one]) = guard.arrays.get(k) {
+                let who = tree::Who::At { at: t.by, member: false, fast: false, stdcall: true };
+                let args = vec![tree::Expr::This, tree::Expr::num(i64::from(size)), tree::Expr::num(i64::from(count)), tree::Expr::Func(one)];
+                let call = tree::Call { who, args, gives: tree::Ty::Void, varargs: false, returns: true, addr: 0 };
+                let body = vec![tree::Stmt::Do(tree::Expr::Call(Box::new(call)))];
+                t.code = Some(Arc::new(tree::Source { entry: t.by, member: true, body, ..tree::Source::default() }));
+                continue;
+            }
             // The way it was written shows here, where the compiler put it into something else.
             if let Some(d) = t.code.as_mut().filter(|_| copied) {
                 raise::assign_inside(&mut Arc::make_mut(d).body, |_| true);
@@ -456,7 +476,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
     out.things.clear();
     out.left = left;
     if objects && s.program.visual && !s.program.object && !guard.states.is_empty() && entered.is_empty() {
-        idle(&mut out, &guard);
+        idle(&mut out, &guard, &destructors.makers);
     }
     if objects {
         placed(&mut out, &guard);

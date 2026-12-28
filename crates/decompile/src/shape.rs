@@ -203,7 +203,7 @@ const CHOSEN: u32 = 1 | 8 | 64 | 128;
 
 /// The registers of a [`Proto::chosen`], in the order its parameters are written.
 pub fn chosen_in(set: u32) -> impl Iterator<Item = Register> {
-    [Register::EAX, Register::ECX, Register::EDX, Register::EBX, Register::ESI, Register::EDI].into_iter().filter(move |r| set & bit(*r) != 0)
+    [Register::EAX, Register::EDX, Register::ECX, Register::EBX, Register::ESI, Register::EDI].into_iter().filter(move |r| set & bit(*r) != 0)
 }
 
 impl Proto {

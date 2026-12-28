@@ -325,6 +325,18 @@ pub struct Thing {
     pub code: Option<Arc<Source>>,
     /// It's made in the one statement of its scope.
     pub inline: bool,
+    /// It's an array ([`crate::many`]).
+    pub many: Option<Many>,
+}
+
+/// An array of objects: how big one is, how many there are, and the constructor and destructor of
+/// one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Many {
+    pub size: u32,
+    pub count: u32,
+    pub make: u32,
+    pub end: u32,
 }
 
 /// The state of the object a function hands back.

@@ -44,6 +44,9 @@ pub struct Guard {
     pub tries: usize,
     /// For each state, the first one that looks after the same object ([`Self::merge`]).
     pub same: Vec<usize>,
+    /// The states that look after an array, whose clean-up calls a helper with these after the
+    /// place: how big one is, how many there are, and the destructor of one.
+    pub arrays: BTreeMap<usize, [u32; 3]>,
 }
 
 impl Guard {
@@ -62,7 +65,14 @@ impl Guard {
         let states = table.unwind.iter().map(|(to, at)| (*to, if *at == 0 { None } else { Some(act(p, *at, state + 4)) })).collect();
         let states: Vec<(i32, Option<Act>)> = states;
         let same = (0..states.len()).collect();
-        Some(Self { state, states, tries: table.tries.len(), same })
+        let mut out = Self { state, states, tries: table.tries.len(), same, arrays: BTreeMap::new() };
+        for (k, (_, at)) in table.unwind.iter().enumerate().filter(|(_, u)| u.1 != 0 && p.visual && !p.object) {
+            if let Some((a, rest)) = array(p, *at, state + 4) {
+                out.states[k].1 = Some(a);
+                out.arrays.insert(k, rest);
+            }
+        }
+        Some(out)
     }
 
     /// The states from `s` outwards whose objects are looked at.
@@ -148,6 +158,33 @@ impl Guard {
         }
         out
     }
+}
+
+/// A clean-up that destroys an array: `push destructor; push count; push size; push place; call helper`.
+fn array(p: &Program, at: u32, ebp: i32) -> Option<(Act, [u32; 3])> {
+    let bytes = p.image.from(at)?;
+    let code: Vec<_> = decode(bytes.get(..bytes.len().min(32)).unwrap_or(bytes), at).into_iter().take(8).collect();
+    let number = |i: &iced_x86::Instruction| {
+        (i.mnemonic() == Mnemonic::Push && i.op0_kind() != OpKind::Register && i.op0_kind() != OpKind::Memory).then(|| i.immediate(0) as u32)
+    };
+    let [a, b, c, place, rest @ ..] = &code[..] else { return None };
+    let given = [number(c)?, number(b)?, number(a)?];
+    if place.op0_register() != Register::EAX || place.memory_base() != Register::EBP {
+        return None;
+    }
+    let slot = ebp + place.memory_displacement32() as i32;
+    let (more, rest) = match rest {
+        [i, rest @ ..] if i.mnemonic() == Mnemonic::Add && i.op0_register() == Register::EAX => (i.immediate(1) as i32, rest),
+        rest => (0, rest),
+    };
+    let [push, call, ..] = rest else { return None };
+    let place = match place.mnemonic() {
+        Mnemonic::Lea if more == 0 => Place::Stack(slot),
+        Mnemonic::Mov => Place::Held(slot, more),
+        _ => return None,
+    };
+    let whole = push.mnemonic() == Mnemonic::Push && push.op0_register() == Register::EAX && call.is_call_near();
+    whole.then(|| (Act::Destroy(place, call.near_branch32()), given))
 }
 
 /// What a clean-up routine does; `ebp` is where the frame register points in it.

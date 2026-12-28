@@ -169,6 +169,10 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     if p.visual && matches!(gives, Some(Ty::Int(1 | 2, _))) {
         s.settle();
     }
+    if p.visual && !p.object {
+        let own = moved_on(&s);
+        s.variables.extend(own);
+    }
     let live = s.live();
     let n = s.nodes.len();
     let mut r = Raise {
@@ -257,8 +261,8 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         blocks,
         edges,
         early,
-        picks: s.code.is_empty() || p.object && !p.kept,
-        takes: choices.habits.takes,
+        picks: s.code.is_empty() || !p.kept,
+        takes: choices.habits.takes || p.visual && !p.object,
         together: false,
         shares: false,
         plain: false,
@@ -288,6 +292,39 @@ pub const UNSET: &str = "nothing has set this";
 
 /// What asks whether something was thrown: the other way is a `try`'s body.
 pub const CAUGHT: &str = "something was thrown";
+
+/// Arguments of calls that were variables: a word loaded over the register its address was in,
+/// and moved on there. As part of the call the compiler puts it in another register.
+fn moved_on(s: &Ssa) -> Vec<Id> {
+    use iced_x86::Mnemonic;
+    let live = s.live();
+    let mut uses: HashMap<Id, (u32, bool)> = HashMap::new();
+    for n in s.nodes.iter().enumerate().filter(|(k, _)| live[*k] && s.resolve(*k as Id) == *k as Id).map(|n| n.1) {
+        for i in &n.ins {
+            let u = uses.entry(s.resolve(*i)).or_insert((0, true));
+            u.0 += 1;
+            // The object a member works on is in ecx anyway.
+            u.1 &= matches!(&n.kind, Kind::Call(c) if c.proto.convention != Convention::This || n.ins.get(1) != Some(i));
+        }
+    }
+    let at = |a: u32| s.code.get(s.code.partition_point(|i| i.ip32() < a)).filter(|i| i.ip32() == a);
+    let on = |id: &Id| {
+        let n = s.node(*id);
+        if n.kind != Kind::Op(OpCode::Int(IntOp::Add)) || s.constant(n.ins[1]).is_none() || s.node(n.ins[0]).kind != Kind::Load {
+            return false;
+        }
+        let from = s.node(n.ins[0]);
+        let (Some(add), Some(load)) = (at(n.addr), at(from.addr)) else { return false };
+        let r = load.op0_register();
+        add.mnemonic() == Mnemonic::Add
+            && add.op1_kind() != OpKind::Memory
+            && add.op0_register() == r
+            && load.mnemonic() == Mnemonic::Mov
+            && load.op1_kind() == OpKind::Memory
+            && load.memory_base() == r
+    };
+    uses.iter().filter(|(_, u)| **u == (1, true)).map(|u| *u.0).filter(on).collect()
+}
 
 /// Decide what the function gives back, and drop what it doesn't.
 pub fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
@@ -1389,6 +1426,16 @@ impl<'a> Raise<'a> {
             })
     }
 
+    /// Whether more is taken off after this, or was before it.
+    fn taken_more(&self, id: Id) -> bool {
+        let takes = |k: Id| {
+            let n = self.node(k);
+            matches!(n.kind, Kind::Op(OpCode::Int(IntOp::Add | IntOp::Subtract))) && self.s.constant(n.ins[1]).is_some()
+        };
+        let before = self.s.resolve(self.node(id).ins[0]);
+        takes(before) && self.only_tested(before, 0) || self.users[id as usize].iter().any(|u| matches!(u, User::Node(k) if takes(*k)))
+    }
+
     /// Whether a value is only the address of what one instruction loads, changes and stores.
     fn in_place(&self, id: Id) -> bool {
         let mut at = None;
@@ -1426,6 +1473,7 @@ impl<'a> Raise<'a> {
             OpCode::Int(IntOp::Extension(_)) if self.p.visual && self.loaded_wide(n) => false,
             OpCode::Int(IntOp::Extension(_)) | OpCode::Subpiece | OpCode::Copy | OpCode::Float(FloatOp::FloatToFloat) => true,
             OpCode::Int(IntOp::Add | IntOp::Subtract) if plain(1) && self.p.object && self.only_tested(id, 0) => true,
+            OpCode::Int(IntOp::Add | IntOp::Subtract) if plain(1) && self.p.visual && self.only_tested(id, 0) && self.taken_more(id) => true,
             // Each time an address is needed it's worked out in the load itself; a number that's
             // used twice was kept.
             OpCode::Int(IntOp::Add) if plain(1) && self.s.apart && self.picks(id) => true,
@@ -3946,7 +3994,7 @@ impl<'a> Raise<'a> {
                 place => part_of_this(self.s, *place).map(Where::Member),
             };
             if let Some(at) = at {
-                out.insert(k, Thing { at, by: *by, code: None, inline: false });
+                out.insert(k, Thing { at, by: *by, code: None, inline: false, many: None });
             }
         }
         out

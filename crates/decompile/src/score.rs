@@ -174,6 +174,11 @@ pub fn address_in(name: &str) -> Option<u32> {
     if let Some(k) = name.find("sub_").filter(|k| name.starts_with("_Z") || name.get(k + 12..k + 14) == Some("__")) {
         return u32::from_str_radix(name.get(k + 4..k + 12)?, 16).ok();
     }
+    // One of an array's objects has the addresses of its constructor and its destructor.
+    if let Some((which, two)) = name.strip_prefix("??").and_then(|n| n.split_once("A_")).filter(|n| matches!(n.0, "0" | "1")) {
+        let (make, end) = two.split('@').next()?.split_once('_')?;
+        return u32::from_str_radix(if which == "0" { make } else { end }, 16).ok();
+    }
     let mut n = name;
     if let Some(r) = n.strip_prefix('?') {
         n = r.trim_start_matches(['?', '0', '1']).split('@').next()?;
