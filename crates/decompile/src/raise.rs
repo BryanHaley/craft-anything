@@ -222,6 +222,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     let (anew, kept) = crate::short::stores(&s, &p.image);
     let source = Source {
         gathered: false,
+        idle: false,
         entry: s.entry,
         top: s.top,
         buffer: r.objects.iter().find(|o| Some(o.0) == s.buffer).map(|o| o.2),
@@ -1589,10 +1590,30 @@ impl<'a> Raise<'a> {
             })
     }
 
+    /// Whether an address is in a local, and the other what the function was given or a global's.
+    fn outside(&self, other: Id, local: Id) -> bool {
+        let root = |i: Id| {
+            let mut i = self.s.resolve(i);
+            for _ in 0..8 {
+                let x = &self.s.nodes[i as usize];
+                if x.kind != Kind::Op(OpCode::Int(IntOp::Add)) {
+                    break;
+                }
+                i = self.s.resolve(x.ins[0]);
+            }
+            &self.s.nodes[i as usize].kind
+        };
+        matches!(root(local), Kind::Stack(_)) && matches!(root(other), Kind::Entry(_) | Kind::Const(_))
+    }
+
     /// Whether what's stored at a point can't be what a load reads: another place from the same
     /// pointer, or a number of another size where that's told apart.
     fn apart_from(&self, load: Id, at: u32, block: u32) -> bool {
         let n = &self.s.nodes[load as usize];
+        if self.p.visual && !self.p.object && n.kind == Kind::Load {
+            let store = self.s.blocks[block as usize].effects.iter().map(|e| &self.s.nodes[*e as usize]).find(|e| e.at == at);
+            return store.is_some_and(|e| e.kind == Kind::Store && self.outside(n.ins[0], e.ins[0]));
+        }
         if !self.s.code.is_empty() || n.kind != Kind::Load {
             return false;
         }
@@ -1813,6 +1834,9 @@ impl<'a> Raise<'a> {
                 Kind::Load | Kind::State(_) | Kind::Mark(_, true) => false,
                 Kind::Store => {
                     let (base, at) = place_of(self.s, x.ins[0]);
+                    if self.p.visual && !self.p.object && self.outside(n.ins[0], x.ins[0]) {
+                        return false;
+                    }
                     base != from || at < low + i64::from(n.size) && low < at + i64::from(x.size)
                 }
                 // A call it's worked out for comes after it, wherever that is written.
@@ -2670,6 +2694,16 @@ impl<'a> Raise<'a> {
         fraction(if size == 8 && self.p.upper_first { bits.rotate_left(32) } else { bits }, size)
     }
 
+    /// Whether a number an instruction stores by itself would be a likely fraction. A whole number
+    /// that's needed more than once goes in a register first; a fraction never does.
+    fn looks_real(&self, c: u64, addr: u32) -> bool {
+        let code = &self.s.code;
+        let i = code.get(code.partition_point(|i| i.ip32() < addr));
+        let itself = i.is_some_and(|i| i.mnemonic() == Mnemonic::Mov && i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Immediate32);
+        let size = f32::from_bits(c as u32).abs();
+        itself && (c == 0 || (1e-7..1e12).contains(&size))
+    }
+
     /// A floating-point number that's worked on as the whole number its bits are.
     fn bits(&self, e: Expr) -> Expr {
         let whole = Ty::Int(8, true);
@@ -3403,6 +3437,16 @@ impl<'a> Raise<'a> {
                         // Put there as a fraction is.
                         let real = match self.node(v).kind {
                             Kind::Const(c) if self.s.apart && self.s.fractions.contains(&n.addr) && matches!(e, Expr::Num(..)) => fraction(c, n.size),
+                            Kind::Const(c)
+                                if self.p.visual
+                                    && !self.p.object
+                                    && n.size == 4
+                                    && matches!(e, Expr::Num(..))
+                                    && !matches!(self.node(n.ins[0]).kind, Kind::Const(_))
+                                    && self.looks_real(c, n.addr) =>
+                            {
+                                fraction(c, 4)
+                            }
                             _ => None,
                         };
                         let e = real.map_or(e, |x| Expr::Real(x, n.size));

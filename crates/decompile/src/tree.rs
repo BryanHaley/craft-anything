@@ -312,6 +312,8 @@ pub enum Where {
     Param(Var),
     /// A part of `this`, so far in.
     Member(i32),
+    /// Made where a pointer says (`new (p) T`), and not ended here.
+    Placed(Var),
 }
 
 /// An object with a destructor, by the state that looks after it.
@@ -387,6 +389,8 @@ pub struct Source {
     pub stdcall: bool,
     /// Its compiler chose the registers some arguments come in, as it does for a `static` function.
     pub chosen: bool,
+    /// It's ready for something thrown, which no code left in it does.
+    pub idle: bool,
     /// The arguments are the words of one structure.
     pub gathered: bool,
     /// Every argument in order: its type, and the variable that is it when it's used.

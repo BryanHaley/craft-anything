@@ -47,6 +47,30 @@ impl Code {
         self
     }
 
+    fn jump(&mut self, to: u32) -> &mut Self {
+        self.bytes.push(0xe9);
+        let next = AT + self.bytes.len() as u32 + 4;
+        self.bytes.extend_from_slice(&to.wrapping_sub(next).to_le_bytes());
+        self
+    }
+
+    /// Code that's no function by itself, as what cleans up is.
+    fn apart(&mut self, bytes: &[u8]) -> u32 {
+        let at = self.function();
+        self.starts.remove(&at);
+        self.put(bytes);
+        at
+    }
+
+    /// A function with a frame for exceptions, twelve bytes of the stack, and what cleans up.
+    fn framed(&mut self, unwind: Vec<(i32, u32)>) -> u32 {
+        let f = self.function();
+        self.guards.insert(f, ExceptionTable { unwind, ..ExceptionTable::default() });
+        // push -1; push f; mov eax, fs:[0]; push eax; mov fs:[0], esp
+        self.put(&[0x6a, 0xff, 0x68]).put(&f.to_le_bytes()).put(&[0x64, 0xa1, 0, 0, 0, 0, 0x50, 0x64, 0x89, 0x25, 0, 0, 0, 0]);
+        f
+    }
+
     /// `name` from a library file, at the start of the data.
     fn import(&mut self, name: &str) {
         self.imports.insert(DATA, Import { library: "Engine.dll".into(), name: name.into() });
@@ -706,4 +730,217 @@ fn a_number_at_an_odd_place_is_in_the_object_before_it() {
     c.put(&[0x83, 0xc4, 0x10, 0xc3]);
     let s = c.source(f);
     assert!(!s.contains("o1") && s.contains("o0"), "{s}");
+}
+
+/// A stub that moves `this` on is for a member, also when that isn't one of the program's own.
+#[test]
+fn a_stub_moves_this_on_for_a_function_outside() {
+    let mut c = Code::default();
+    // mov eax, [ecx]; ret
+    let outside = c.apart(&[0x8b, 0x01, 0xc3]);
+    let f = c.function();
+    // add ecx, 0x20; jmp outside
+    c.put(&[0x83, 0xc1, 0x20]).jump(outside);
+    let s = c.source(f);
+    assert!(s.contains("this + 32"), "{s}");
+}
+
+/// `or eax, -1` puts a number in the register; it doesn't take what a call gave.
+#[test]
+fn a_number_made_with_or_is_not_what_a_call_gave() {
+    let mut c = Code::default();
+    let callee = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    c.function();
+    // call callee; or eax, -1; ret
+    c.call(callee).put(&[0x83, 0xc8, 0xff, 0xc3]);
+    let s = c.source(callee);
+    assert!(head(&s, callee).starts_with("void "), "{s}");
+}
+
+/// A number stored by the instruction itself, each time again, is a fraction's when it looks it.
+#[test]
+fn a_likely_fraction_is_stored_as_one() {
+    let mut c = Code::default();
+    let f = c.function();
+    // mov dword [ecx], -24.0; mov dword [ecx+4], -24.0; mov dword [ecx+8], 7; ret
+    c.put(&[0xc7, 0x01]).put(&(-24.0f32).to_le_bytes()).put(&[0xc7, 0x41, 4]).put(&(-24.0f32).to_le_bytes()).put(&[0xc7, 0x41, 8, 7, 0, 0, 0, 0xc3]);
+    let s = c.source(f);
+    assert_eq!(s.matches("= -24.0f").count(), 2, "{s}");
+    assert!(s.contains("= 7;"), "{s}");
+}
+
+/// What's stored in a local can't change what's read through a pointer the function was given.
+#[test]
+fn a_store_to_a_local_leaves_what_this_has() {
+    let mut c = Code::default();
+    let f = c.function();
+    // sub esp, 8; mov eax, [ecx]; mov edx, [ecx+4]; mov [esp], eax; mov [esp+4], edx; lea eax, [esp]; mov edx, [ecx+8]; push eax; call [edx+8];
+    c.put(&[0x83, 0xec, 8, 0x8b, 0x01, 0x8b, 0x51, 4, 0x89, 0x04, 0x24, 0x89, 0x54, 0x24, 4, 0x8d, 0x04, 0x24, 0x8b, 0x51, 8, 0x50, 0xff, 0x52, 8]);
+    // add esp, 4; add esp, 8; ret
+    c.put(&[0x83, 0xc4, 4, 0x83, 0xc4, 8, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("o0.field_4 = ") && !s.contains("i1 = "), "{s}");
+}
+
+/// A last call that's a jump puts its arguments where the function's own were, also for a function
+/// that takes any number.
+#[test]
+fn a_jump_to_what_takes_any_number_passes_them() {
+    let mut c = Code::default();
+    let callee = c.function();
+    // mov eax, [esp+4]; lea ecx, [esp+8]; mov [eax], ecx; ret
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x8d, 0x4c, 0x24, 8, 0x89, 0x08, 0xc3]);
+    c.function();
+    // push 1; call; add esp, 4; push 2; push 1; call; add esp, 8; push 3; push 2; push 1; call; add esp, 12; ret
+    c.put(&[0x6a, 1]).call(callee).put(&[0x83, 0xc4, 4, 0x6a, 2, 0x6a, 1]).call(callee).put(&[0x83, 0xc4, 8]);
+    c.put(&[0x6a, 3, 0x6a, 2, 0x6a, 1]).call(callee).put(&[0x83, 0xc4, 12, 0xc3]);
+    let f = c.function();
+    // mov eax, [esp+4]; add eax, [esp+8]; mov dword [esp+4], 77; mov [esp+8], eax; jmp callee
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x03, 0x44, 0x24, 8, 0xc7, 0x44, 0x24, 4, 77, 0, 0, 0, 0x89, 0x44, 0x24, 8]).jump(callee);
+    let s = c.source(f);
+    assert!(s.contains("...)") && s.contains("(77, a"), "{s}");
+}
+
+/// Memory given back with its place as well is of an object made there, when there's anything there.
+#[test]
+fn an_object_made_in_a_place_is_a_new_with_one() {
+    let mut c = Code::default();
+    let gone = plain(&mut c);
+    let make = c.function();
+    // mov eax, [esp+4]; mov [ecx], eax; mov eax, ecx; ret 4
+    c.put(&[0x8b, 0x44, 0x24, 4, 0x89, 0x01, 0x8b, 0xc1, 0xc2, 4, 0]);
+    // mov eax, [ebp+4]; push eax; mov ecx, [ebp-0x10]; push ecx; call gone; add esp, 8; ret
+    let end = c.apart(&[0x8b, 0x45, 4, 0x50, 0x8b, 0x4d, 0xf0, 0x51]);
+    c.call(gone).put(&[0x83, 0xc4, 8, 0xc3]);
+    let f = c.framed(vec![(-1, end)]);
+    // push ecx; mov ecx, [esp+0x14]; mov [esp], ecx; test ecx, ecx; mov dword [esp+0xc], 0; je out; mov eax, [esp+0x18]; push eax; call make;
+    c.put(&[0x51, 0x8b, 0x4c, 0x24, 0x14, 0x89, 0x0c, 0x24, 0x85, 0xc9, 0xc7, 0x44, 0x24, 0x0c, 0, 0, 0, 0, 0x74, 10]);
+    c.put(&[0x8b, 0x44, 0x24, 0x18, 0x50]).call(make);
+    // out: mov ecx, [esp+4]; mov fs:[0], ecx; add esp, 0x10; ret
+    c.put(&[0x8b, 0x4c, 0x24, 4, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("new ((void *)a1) T0(a2);"), "{s}");
+}
+
+/// A frame made ready for what's thrown, though nothing left in the function throws.
+#[test]
+fn a_frame_nothing_uses_was_for_something_taken_out() {
+    let mut c = Code::default();
+    let gone = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    // mov ecx, [ebp-0x10]; jmp gone
+    let end = c.apart(&[0x8b, 0x4d, 0xf0]);
+    c.jump(gone);
+    let f = c.framed(vec![(-1, end)]);
+    // mov dword [ecx+4], 1; mov eax, ecx; mov ecx, [esp]; mov fs:[0], ecx; add esp, 12; ret
+    c.put(&[0xc7, 0x41, 4, 1, 0, 0, 0, 0x8b, 0xc1, 0x8b, 0x0c, 0x24, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 12, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("throw") && s.contains("T0 m0;"), "{s}");
+}
+
+/// The state is stored from a register that's cleared on each of the ways that meet before it.
+#[test]
+fn a_state_stored_from_a_register_is_known_where_ways_meet() {
+    let mut c = Code::default();
+    let gone = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    let work = c.function();
+    // mov dword [ecx+4], 2; ret
+    c.put(&[0xc7, 0x41, 4, 2, 0, 0, 0, 0xc3]);
+    // mov ecx, [ebp-0x10]; jmp gone
+    let end = c.apart(&[0x8b, 0x4d, 0xf0]);
+    c.jump(gone);
+    let f = c.framed(vec![(-1, end)]);
+    // push ecx; push esi; mov esi, ecx; xor eax, eax; cmp [DATA], eax; mov [esp+4], esi; jne on; mov dword [DATA], 1;
+    c.put(&[0x51, 0x56, 0x8b, 0xf1, 0x33, 0xc0, 0x39, 0x05])
+        .put(&DATA.to_le_bytes())
+        .put(&[0x89, 0x74, 0x24, 4, 0x75, 10, 0xc7, 0x05])
+        .put(&DATA.to_le_bytes());
+    // on: mov dword [esi], DATA; mov ecx, esi; mov [esp+0x10], eax; call work;
+    c.put(&[1, 0, 0, 0, 0xc7, 0x06]).put(&DATA.to_le_bytes()).put(&[0x8b, 0xce, 0x89, 0x44, 0x24, 0x10]).call(work);
+    // mov ecx, [esp+8]; mov eax, esi; pop esi; mov fs:[0], ecx; add esp, 0x10; ret
+    c.put(&[0x8b, 0x4c, 0x24, 8, 0x8b, 0xc6, 0x5e, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("T0 m0;"), "{s}");
+}
+
+/// The place of an object that's ended is the same one, though it was worked out on two ways.
+#[test]
+fn an_object_ended_where_ways_meet_is_one() {
+    let mut c = Code::default();
+    let gone = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    let work = c.function();
+    // mov dword [ecx], 3; mov eax, [DATA]; ret
+    c.put(&[0xc7, 0x01, 3, 0, 0, 0, 0xa1]).put(&DATA.to_le_bytes()).put(&[0xc3]);
+    // lea ecx, [ebp-0x10]; jmp gone
+    let end = c.apart(&[0x8d, 0x4d, 0xf0]);
+    c.jump(gone);
+    let f = c.framed(vec![(-1, end)]);
+    // push ecx; lea ecx, [esp]; call work; lea ecx, [esp]; mov dword [esp+0xc], 0; call work; test eax, eax; lea ecx, [esp]; je on;
+    c.put(&[0x51, 0x8d, 0x0c, 0x24]).call(work).put(&[0x8d, 0x0c, 0x24, 0xc7, 0x44, 0x24, 0x0c, 0, 0, 0, 0]).call(work);
+    c.put(&[0x85, 0xc0, 0x8d, 0x0c, 0x24, 0x74, 8]).call(work).put(&[0x8d, 0x0c, 0x24]);
+    // on: mov dword [esp+0xc], -1; call gone; mov ecx, [esp+4]; mov fs:[0], ecx; add esp, 0x10; ret
+    c.put(&[0xc7, 0x44, 0x24, 0x0c, 0xff, 0xff, 0xff, 0xff]).call(gone);
+    c.put(&[0x8b, 0x4c, 0x24, 4, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("T0 o0") && s.matches(&format!("sub_{gone:08x}();")).count() == 2, "{s}");
+}
+
+/// The last part's destructor, put where it ends, leaves the function on each of its ways.
+#[test]
+fn a_last_part_ends_on_every_way_out() {
+    let mut c = Code::default();
+    let free = c.function();
+    // mov dword [ecx], 0; ret
+    c.put(&[0xc7, 0x01, 0, 0, 0, 0, 0xc3]);
+    let gone = c.function();
+    // mov eax, [ecx]; dec dword [eax]; cmp dword [eax], 0; jle l; mov dword [ecx], DATA; ret; l: jmp free
+    c.put(&[0x8b, 0x01, 0xff, 0x08, 0x83, 0x38, 0, 0x7e, 7, 0xc7, 0x01]).put(&DATA.to_le_bytes()).put(&[0xc3]).jump(free);
+    let work = c.function();
+    // mov dword [ecx+4], 2; ret
+    c.put(&[0xc7, 0x41, 4, 2, 0, 0, 0, 0xc3]);
+    // mov ecx, [ebp-0x10]; jmp gone
+    let end = c.apart(&[0x8b, 0x4d, 0xf0]);
+    c.jump(gone);
+    let f = c.framed(vec![(-1, end)]);
+    // push ecx; push esi; mov esi, ecx; mov [esp+4], esi; mov dword [esp+0x10], 0; call work;
+    c.put(&[0x51, 0x56, 0x8b, 0xf1, 0x89, 0x74, 0x24, 4, 0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0]).call(work);
+    // mov eax, [esi]; mov dword [esp+0x10], -1; dec dword [eax]; cmp dword [eax], 0; jle l; mov dword [esi], DATA;
+    c.put(&[0x8b, 0x06, 0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff, 0xff, 0x08, 0x83, 0x38, 0, 0x7e, 22, 0xc7, 0x06]).put(&DATA.to_le_bytes());
+    // pop esi; mov ecx, [esp+4]; mov fs:[0], ecx; add esp, 0x10; ret
+    c.put(&[0x5e, 0x8b, 0x4c, 0x24, 4, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
+    // l: mov ecx, esi; call free; mov ecx, [esp+8]; pop esi; mov fs:[0], ecx; add esp, 0x10; ret
+    c.put(&[0x8b, 0xce]).call(free).put(&[0x8b, 0x4c, 0x24, 8, 0x5e, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("T0 m0;") && s.contains(&format!("C_{f:08x}::~C_{f:08x}()")), "{s}");
+}
+
+/// A class with a table built on one with a destructor and a table of its own.
+#[test]
+fn a_class_with_a_table_is_built_on_its_first_part() {
+    let mut c = Code::default();
+    let gone = c.function();
+    // mov dword [ecx+4], 0; ret
+    c.put(&[0xc7, 0x41, 4, 0, 0, 0, 0, 0xc3]);
+    let work = c.function();
+    // mov dword [ecx+8], 2; ret
+    c.put(&[0xc7, 0x41, 8, 2, 0, 0, 0, 0xc3]);
+    c.data = work.to_le_bytes().to_vec();
+    // mov ecx, [ebp-0x10]; jmp gone
+    let end = c.apart(&[0x8b, 0x4d, 0xf0]);
+    c.jump(gone);
+    let f = c.framed(vec![(-1, end)]);
+    // push ecx; push esi; mov esi, ecx; mov [esp+4], esi; mov dword [esi], DATA; mov dword [esp+0x10], 0; call work;
+    c.put(&[0x51, 0x56, 0x8b, 0xf1, 0x89, 0x74, 0x24, 4, 0xc7, 0x06]).put(&DATA.to_le_bytes()).put(&[0xc7, 0x44, 0x24, 0x10, 0, 0, 0, 0]).call(work);
+    // mov ecx, esi; mov dword [esp+0x10], -1; call gone; mov ecx, [esp+8]; pop esi; mov fs:[0], ecx; add esp, 0x10; ret
+    c.put(&[0x8b, 0xce, 0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff]).call(gone);
+    c.put(&[0x8b, 0x4c, 0x24, 8, 0x5e, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
+    let s = c.source(f);
+    assert!(s.contains("__declspec(novtable) T0") && s.contains(&format!("struct C_{f:08x} : T0")), "{s}");
 }

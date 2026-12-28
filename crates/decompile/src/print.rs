@@ -947,19 +947,33 @@ impl<'a> Printer<'a> {
             self.out.push_str("};\n");
         }
         let offsets: Vec<i32> = s.things.values().filter_map(|t| if let Where::Member(o) = t.at { Some(o) } else { None }).collect();
+        if s.things.values().any(|t| matches!(t.at, Where::Placed(_))) {
+            self.out.push_str("inline void *operator new(unsigned int, void *p) { return p; }\ninline void operator delete(void *, void *) {}\n");
+        }
         for (k, t) in &s.things {
             let bytes = match t.at {
                 Where::Local(_) if !makes.contains_key(k) => continue,
                 Where::Local(_) => self.bytes(t),
-                Where::Param(_) => 4,
+                Where::Param(_) | Where::Placed(_) => 4,
                 Where::Member(o) => offsets.iter().filter(|x| **x > o).min().map_or(4, |n| (n - o) as u32),
             };
-            let _ = writeln!(self.out, "struct T{k} {{\n    int w[{}];", bytes.div_ceil(4).max(1));
+            if s.table.is_some() && t.at == Where::Member(0) {
+                // The class it's built on has a table too, which the compiler needn't give it.
+                let _ = writeln!(self.out, "struct __declspec(novtable) T{k} {{\n    virtual void slot_0();");
+                if bytes > 4 {
+                    let _ = writeln!(self.out, "    int w[{}];", bytes / 4 - 1);
+                }
+            } else {
+                let _ = writeln!(self.out, "struct T{k} {{\n    int w[{}];", bytes.div_ceil(4).max(1));
+            }
             if let Some(make) = makes.get(k) {
                 let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
                 let _ = writeln!(self.out, "    __forceinline T{k}({}) {{", takes.join(", "));
                 self.making = true;
                 self.variables(&assigned(make));
+                if matches!(t.at, Where::Placed(_)) {
+                    self.idle(true);
+                }
                 self.body(make, 2);
                 self.making = false;
                 self.line(1, "}");
@@ -967,7 +981,9 @@ impl<'a> Printer<'a> {
             if t.inline {
                 self.line(1, "int at() { return (int)this; }");
             }
-            self.destructor(&format!("T{k}"), t);
+            if !matches!(t.at, Where::Placed(_)) {
+                self.destructor(&format!("T{k}"), t);
+            }
             self.out.push_str("};\n");
         }
     }
@@ -1195,7 +1211,8 @@ impl<'a> Printer<'a> {
                 let types = self.args.get(&(*k, self.arity(c))).cloned().unwrap_or_default();
                 let _ = writeln!(self.out, "\nstruct C_{k:08x} {{\n    virtual void slot_0();\n    C_{k:08x}({});\n}};", self.takes(*k, &types, 1, false));
             }
-            let on = base.as_ref().map_or(String::new(), |b| format!(" : C_{:08x}", b.1));
+            let below = s.things.iter().find(|t| s.table.is_some() && t.1.at == Where::Member(0)).map(|t| *t.0);
+            let on = base.as_ref().map(|b| format!(" : C_{:08x}", b.1)).or(below.map(|k| format!(" : T{k}"))).unwrap_or_default();
             let _ = writeln!(self.out, "\nstruct {class}{on} {{");
             let mut parts: Vec<(i32, usize)> = s.things.iter().filter_map(|(k, t)| if let Where::Member(o) = t.at { Some((o, *k)) } else { None }).collect();
             parts.sort_unstable();
@@ -1205,7 +1222,7 @@ impl<'a> Printer<'a> {
                 let mut seen = self.outside.clone();
                 for (k, f) in crate::types::slots(self.p, t).into_iter().enumerate() {
                     // The first one takes the place of the base class's.
-                    let _ = if !(k == 0 && base.is_some()) && seen.insert(f) {
+                    let _ = if !(k == 0 && !on.is_empty()) && seen.insert(f) {
                         writeln!(self.out, "    virtual void {}();", function_name(f))
                     } else {
                         // One function for several, as those with the same code are.
@@ -1218,14 +1235,21 @@ impl<'a> Printer<'a> {
                 if *o > at {
                     let _ = writeln!(self.out, "    int x{at}[{}];", (o - at) / 4);
                 }
-                let _ = writeln!(self.out, "    T{k} m{k};");
+                if below != Some(*k) {
+                    let _ = writeln!(self.out, "    T{k} m{k};");
+                }
                 at = parts.get(n + 1).map_or(o + 4, |p| p.0);
             }
             if let Whole::Constructor(made) = &s.whole {
                 let first = base.as_ref().map(|(c, k)| format!("C_{k:08x}({})", self.passed(c, false, 1)));
                 let list: Vec<String> = first
                     .into_iter()
-                    .chain(made.iter().map(|(k, m)| (k, self.pass(m))).filter(|m| !m.1.is_empty()).map(|(k, m)| format!("m{k}({m})")))
+                    .chain(
+                        made.iter()
+                            .map(|(k, m)| (k, self.pass(m)))
+                            .filter(|m| !m.1.is_empty())
+                            .map(|(k, m)| format!("{}{k}({m})", if below == Some(*k) { "T" } else { "m" })),
+                    )
                     .collect();
                 let _ = writeln!(
                     self.out,
@@ -1237,6 +1261,7 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(self.out, "    ~{class}();\n}};\n\n{class}::~{class}()\n{{");
             }
             self.locals();
+            self.idle(false);
             self.body(&s.body, 1);
             self.out.push_str("}\n");
             return;
@@ -1254,6 +1279,7 @@ impl<'a> Printer<'a> {
             writeln!(self.out, "\n{own}{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
         };
         self.locals();
+        self.idle(false);
         self.body(&s.body, 1);
         self.out.push_str("}\n");
         // Someone else calls it too, with who knows what: seen with one caller alone, an argument
@@ -1299,6 +1325,15 @@ impl<'a> Printer<'a> {
             if s.member { format!("{class}::") } else { String::new() },
             rest.join(", ")
         );
+    }
+
+    /// Something thrown where that never gets: the compiler makes ready for it, and then has no
+    /// code for it. It goes in the object made, where there is one.
+    fn idle(&mut self, inside: bool) {
+        let placed = self.s.things.values().any(|t| matches!(t.at, Where::Placed(_)));
+        if self.s.idle && placed == inside {
+            self.line(1 + usize::from(inside), "if (0) throw 0;");
+        }
     }
 
     fn locals(&mut self) {
@@ -1552,6 +1587,10 @@ impl<'a> Printer<'a> {
             Stmt::Give(make) => {
                 let args = self.pass(make);
                 self.line(depth, &format!("return {}({args});", self.returned()));
+            }
+            Stmt::Scope(k, make, _) if let Some(Where::Placed(v)) = self.s.things.get(k).map(|t| t.at) => {
+                let t = format!("new ((void *){}) T{k}({});", self.var(v), self.pass(make));
+                self.line(depth, &t);
             }
             Stmt::Scope(k, make, body) => {
                 self.line(depth, "{");

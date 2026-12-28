@@ -378,6 +378,21 @@ impl Shapes {
                 s.protos.insert(*e, Proto { name: None, ..to });
             }
         }
+        // A stub that moves `this` on and jumps is for a member, wherever that is.
+        if p.visual && !p.object {
+            for c in code.values() {
+                if let [before @ .., last] = &c[..]
+                    && !before.is_empty()
+                    && before
+                        .iter()
+                        .all(|i| i.op0_register() == Register::ECX && !matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Pop | Mnemonic::Cmp | Mnemonic::Test))
+                    && last.is_jmp_near()
+                    && beyond.contains_key(&last.near_branch32())
+                {
+                    s.protos.entry(last.near_branch32()).or_insert(Proto { ecx: true, returns: true, convention: Convention::This, ..Proto::default() });
+                }
+            }
+        }
         s.pops(p, &code);
         if p.object || p.visual {
             s.find_writes(p, &code);
@@ -1331,7 +1346,15 @@ impl Shapes {
                 let (mut width, mut high) = (0u32, false);
                 let (mut eax, mut edx) = (true, true);
                 for j in c.get(k + 1..).unwrap_or(&[]).iter().take(24) {
-                    let clear = clears(j);
+                    // `or r, -1` and `and r, 0` are numbers put there.
+                    let set = match j.mnemonic() {
+                        Mnemonic::Or => Some(u64::MAX),
+                        Mnemonic::And => Some(0),
+                        _ => None,
+                    };
+                    let number =
+                        p.visual && !p.object && j.op0_kind() == OpKind::Register && j.op0_register().size() == 4 && j.op1_kind() == OpKind::Immediate8to32;
+                    let clear = clears(j) || number && set == Some(j.immediate(1));
                     for r in factory.info(j).used_registers() {
                         let (reads, writes) = match r.access() {
                             OpAccess::Read | OpAccess::CondRead => (true, false),

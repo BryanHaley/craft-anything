@@ -211,6 +211,40 @@ fn news(out: &mut tree::Source, guard: &Guard, entered: &BTreeSet<i32>, left: &m
     }
 }
 
+/// A function that never says which objects it has, as nothing in it throws: the compiler only
+/// took out what did after it had made ready for that. The parts a constructor has are still
+/// known from its clean-ups.
+fn idle(out: &mut tree::Source, guard: &Guard) {
+    out.idle = true;
+    let mut parts: BTreeMap<i32, (usize, u32)> = BTreeMap::new();
+    let mut held = BTreeSet::new();
+    for (k, s) in guard.states.iter().enumerate() {
+        let Some(Act::Destroy(guard::Place::Held(place, off), by)) = s.1 else { continue };
+        held.insert(place);
+        if off < 0 || off % 4 != 0 || parts.insert(off, (k, by)).is_some() {
+            return;
+        }
+    }
+    if held.len() != 1 || out.object || !out.member || !scope::constructs(out) {
+        return;
+    }
+    out.things.extend(parts.into_iter().map(|(off, (k, by))| (k, tree::Thing { at: tree::Where::Member(off), by, code: None, inline: false })));
+    out.whole = tree::Whole::Constructor(Vec::new());
+}
+
+/// An object made where a pointer says, if there is anything there: `new (p) T`.
+fn placed(out: &mut tree::Source, guard: &Guard) {
+    let states: Vec<usize> = guard.states.iter().enumerate().filter(|(_, s)| s.1 == Some(Act::Placed)).map(|k| k.0).collect();
+    let mut body = std::mem::take(&mut out.body);
+    for k in states {
+        if let Some((v, by)) = scope::placement(&mut body, k) {
+            out.things.insert(k, tree::Thing { at: tree::Where::Placed(v), by, code: None, inline: false });
+            out.left.retain(|l| l.0 != k);
+        }
+    }
+    out.body = body;
+}
+
 fn written(s: &Studied, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guard>) -> tree::Source {
     let raised = raise::raise(linked, &s.program, &s.shapes, choices, guard);
     let mut source = raised.source.clone();
@@ -399,6 +433,7 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
         match scope::scopes(&mut out) {
             Ok(()) => {
                 out.left = left;
+                placed(&mut out, &guard);
                 return Some(out);
             }
             Err((k, why)) => {
@@ -417,5 +452,11 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
     }
     out.things.clear();
     out.left = left;
+    if objects && s.program.visual && !s.program.object && !guard.states.is_empty() && entered.is_empty() {
+        idle(&mut out, &guard);
+    }
+    if objects {
+        placed(&mut out, &guard);
+    }
     Some(out)
 }

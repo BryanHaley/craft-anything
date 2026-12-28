@@ -38,7 +38,7 @@ pub fn scopes(s: &mut Source) -> Result<(), Bad> {
     let mut parts = Vec::new();
     for (k, t) in &s.things {
         match t.at {
-            Where::Local(_) => {}
+            Where::Local(_) | Where::Placed(_) => {}
             Where::Param(_) => whole(&mut body, *k, &gotos)?,
             Where::Member(off) => parts.push((*k, off)),
         }
@@ -105,6 +105,17 @@ pub fn scopes(s: &mut Source) -> Result<(), Bad> {
     }
     s.body = body;
     Ok(())
+}
+
+/// Have the function be a constructor, if it only gives back its object.
+pub fn constructs(s: &mut Source) -> bool {
+    let mut wrong = false;
+    each_stmt(&s.body, &mut |x| wrong |= matches!(x, Stmt::Return(Some(e)) if *e != Expr::This));
+    if !wrong {
+        s.gives = None;
+        no_result(&mut s.body);
+    }
+    !wrong
 }
 
 /// Where a branch ends an object that was there before it, and nothing more is done, the source
@@ -201,6 +212,11 @@ pub fn table(s: &mut Source, is: impl Fn(u32) -> bool) {
         each_expr(std::slice::from_ref(x), &mut |x| ok &= !matches!(x, Expr::Call(..) | Expr::Made(..)));
         ok
     };
+    // Built on a class with a destructor, which made its part first.
+    let below = s.things.iter().find(|t| t.1.at == Where::Member(0)).map(|t| *t.0);
+    if let Some(k) = below {
+        return table_over(s, k, is);
+    }
     // The compiler moves what's worked out from other places in front of it.
     let next = |from: usize| s.body.iter().skip(from).position(|x| !(matches!(x, Stmt::Set(..)) && clear(x))).map(|k| from + k);
     let Some(mut at) = next(0) else { return };
@@ -227,7 +243,7 @@ pub fn table(s: &mut Source, is: impl Fn(u32) -> bool) {
     }
     let Some(Stmt::Store(_, Expr::This, Expr::Global(t), _)) = s.body.get(at) else { return };
     let t = *t;
-    if !is(t) || s.things.values().any(|x| x.at == Where::Member(0)) {
+    if !is(t) {
         return;
     }
     if base.is_some() && s.whole == Whole::Destructor {
@@ -257,6 +273,46 @@ pub fn table(s: &mut Source, is: impl Fn(u32) -> bool) {
         s.body.remove(at);
         s.base = Some(c);
     }
+}
+
+/// The same where part `k`, at the start of the object, is of the class it's built on.
+fn table_over(s: &mut Source, k: usize, is: impl Fn(u32) -> bool) {
+    let given = |list: &[Stmt], off: i64| {
+        let at = list.iter().position(|x| !matches!(x, Stmt::Set(..)))?;
+        let mut clear = true;
+        each_expr(&list[..at], &mut |x| clear &= !matches!(x, Expr::Call(..) | Expr::Made(..)));
+        match &list[at] {
+            Stmt::Store(_, to, Expr::Global(t), _) if clear && *to == add(Expr::This, -off) && is(*t) => Some((at, *t)),
+            _ => None,
+        }
+    };
+    let offset = |k: &usize| if let Some(Where::Member(o)) = s.things.get(k).map(|t| t.at) { i64::from(o) } else { 0 };
+    let list = match &s.whole {
+        Whole::Plain => return,
+        Whole::Destructor => None,
+        // It's given right after that part is made.
+        Whole::Constructor(made) if made.is_empty() => None,
+        Whole::Constructor(made) => {
+            if made.first().map(|m| m.0) != Some(k) {
+                return;
+            }
+            made.get(1).map(|m| (offset(&m.0), m.1.clone()))
+        }
+    };
+    let found = match &list {
+        Some((off, list)) => given(list, *off),
+        None => given(&s.body, 0),
+    };
+    let Some((at, t)) = found else { return };
+    match &mut s.whole {
+        Whole::Constructor(made) if list.is_some() => {
+            made[1].1.remove(at);
+        }
+        _ => {
+            s.body.remove(at);
+        }
+    }
+    s.table = Some(t);
 }
 
 /// Memory asked for, and an object made in it when there is any, is a `new`: only where a state
@@ -343,6 +399,39 @@ fn allocation(b: &mut Vec<Stmt>, i: usize, tested: &dyn Fn(&Expr) -> Option<Var>
         b.remove(k);
     }
     Some(())
+}
+
+/// The work done on an object only where its place isn't nothing, as `new` with a place does: that
+/// becomes the object's constructor. The variable with the place.
+pub fn placement(body: &mut Vec<Stmt>, k: usize) -> Option<(Var, u32)> {
+    let mut found = None;
+    each_body_mut(body, &mut |b| {
+        for i in 0..b.len() {
+            if found.is_some() {
+                return;
+            }
+            let Stmt::If(Expr::Bin(Bin::Ne, p, z), make, none) = &b[i] else { continue };
+            let p = if let Expr::Cast(_, x) = &**p { x } else { p };
+            let (Expr::Var(v), true, true) = (&**p, matches!(**z, Expr::Num(0, _)), none.is_empty()) else { continue };
+            let v = *v;
+            let (mut own, mut away) = (false, false);
+            each_expr(make, &mut |e| own |= *e == Expr::This || matches!(e, Expr::Local(..)));
+            each_stmt(make, &mut |x| away |= leaves(x) || matches!(x, Stmt::Mark(..) | Stmt::Label(_) | Stmt::Scope(..)));
+            let set = assigned(make);
+            if own || away || set.contains(&v) || set.iter().any(|x| uses(&b[i + 1..], *x) || uses(&b[..i], *x)) || !uses(make, v) {
+                continue;
+            }
+            let mut make = make.clone();
+            each_expr_mut(&mut make, &mut |e| {
+                if *e == Expr::Var(v) {
+                    *e = Expr::This;
+                }
+            });
+            b[i] = Stmt::Scope(k, make, Vec::new());
+            found = Some((v, 0));
+        }
+    });
+    found
 }
 
 fn no_result(body: &mut Vec<Stmt>) {

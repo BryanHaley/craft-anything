@@ -28,6 +28,8 @@ pub enum Act {
     /// Give back the memory of an object whose constructor didn't finish; the slot its address
     /// is kept in.
     Free(i32),
+    /// The same of one made in memory there was already: nothing is done, but it's called.
+    Placed,
     /// Destroy the object being handed back if it's there already: the slot that says so.
     Flag(i32),
     Other,
@@ -182,6 +184,16 @@ fn act(p: &Program, at: u32, ebp: i32) -> Act {
         }
         (Mnemonic::Mov, Register::EAX) if code.get(1).is_some_and(|i| i.mnemonic() == Mnemonic::And && i.op0_register() == Register::EAX) => Act::Flag(place),
         (Mnemonic::Mov, Register::EAX) if code.len() == 5 && code[2].is_call_near() => Act::Free(place),
+        // `operator delete(object, place)`
+        (Mnemonic::Mov, Register::EAX)
+            if code.len() == 7
+                && code[1].mnemonic() == Mnemonic::Push
+                && slot(&code[2]).is_some()
+                && code[3].mnemonic() == Mnemonic::Push
+                && code[4].is_call_near() =>
+        {
+            Act::Placed
+        }
         _ => Act::Other,
     }
 }
@@ -213,6 +225,10 @@ struct Found {
     join: Option<usize>,
     /// The blocks that go on to `join`.
     from: BTreeSet<usize>,
+    /// Other places it goes on to that, like `join`, only return.
+    others: BTreeSet<usize>,
+    /// A block of it that returns itself.
+    own: Option<usize>,
 }
 
 fn distance(s: &Ssa, id: Id, from: impl Fn(Id) -> bool) -> Option<i32> {
@@ -235,6 +251,12 @@ fn reaches(s: &Ssa, base: Base, id: Id) -> Option<i32> {
     match base {
         Base::Stack(k) => match s.node(id).kind {
             Kind::Stack(j) => Some(j - k),
+            // The same place by every way here.
+            Kind::Phi => {
+                let mut ways = s.node(id).ins.iter().map(|i| if let Kind::Stack(j) = s.node(*i).kind { Some(j - k) } else { None });
+                let one = ways.next().flatten()?;
+                ways.all(|w| w == Some(one)).then_some(one)
+            }
             _ => None,
         },
         Base::At(p, k) => distance(s, id, |i| i == s.resolve(p)).map(|d| d - k),
@@ -353,7 +375,15 @@ impl Matcher<'_> {
             if start {
                 return true;
             }
-            k == ours.len() && matches!(self.s.blocks[cb].end, End::To(j) if self.leaf(f, cb, j))
+            k == ours.len()
+                && match self.s.blocks[cb].end {
+                    End::To(j) => self.leaf(f, cb, j),
+                    End::Return { .. } => {
+                        f.own.get_or_insert(cb);
+                        true
+                    }
+                    _ => false,
+                }
         };
         match (&self.d.blocks[db].end, &self.s.blocks[cb].end) {
             (End::Return { .. } | End::Tail(_), _) => end(f),
@@ -366,6 +396,7 @@ impl Matcher<'_> {
                 self.opposite(f, *cond, *c) && self.edge(f, *yes, cb, *n) && self.edge(f, *no, cb, *y)
             }
             (End::To(t), End::To(u)) => self.edge(f, *t, cb, *u),
+            (End::To(t), End::Return { .. }) => self.idle(*t) && end(f),
             (End::Stop, End::Stop) => true,
             _ => false,
         }
@@ -390,7 +421,18 @@ impl Matcher<'_> {
 
     fn leaf(&self, f: &mut Found, from: usize, join: usize) -> bool {
         f.from.insert(from);
-        *f.join.get_or_insert(join) == join
+        if *f.join.get_or_insert(join) == join {
+            return true;
+        }
+        let more = self.only_returns(join) && f.join.is_some_and(|j| self.only_returns(j));
+        if more {
+            f.others.insert(join);
+        }
+        more
+    }
+
+    fn only_returns(&self, b: usize) -> bool {
+        matches!(self.s.blocks[b].end, End::Return { .. }) && Self::matters(self.s, b, 0).next().is_none()
     }
 
     /// Whether the destructor only does what can be left out from a block on.
@@ -496,7 +538,7 @@ fn destroyed(s: &mut Ssa, b: usize, from: usize, place: Place, by: u32, destruct
     let Some(d) = destructors.get(&by) else { return Err("its destructor is not called and cannot be inlined") };
     let mut f = Found::default();
     let m = Matcher { d, s, base, first: b };
-    if !m.block(&mut f, 0, b, from) {
+    if !m.block(&mut f, 0, b, from) || f.own.is_some() && f.join.is_some_and(|j| !m.only_returns(j)) {
         return Err("its destructor is not where it ends");
     }
     let before = s.clone();
@@ -513,11 +555,25 @@ fn collapse(s: &mut Ssa, first: usize, f: &Found) -> bool {
     for (b, e) in &f.gone {
         s.blocks[*b].effects.retain(|x| x != e);
     }
-    let Some(join) = f.join else { return !used(s, &BTreeSet::new(), &f.gone) };
-    let region: BTreeSet<usize> = f.blocks.values().copied().filter(|b| *b != first).collect();
+    for o in &f.others {
+        let gone: Vec<usize> = (0..s.blocks[*o].preds.len()).filter(|k| f.from.contains(&s.blocks[*o].preds[*k])).collect();
+        without(s, *o, &gone);
+    }
+    let join = match (f.join, f.own) {
+        (Some(j), _) => j,
+        // It returns on every way out.
+        (None, Some(own)) if own != first => {
+            s.blocks[own].effects.clear();
+            own
+        }
+        _ => return !used(s, &BTreeSet::new(), &f.gone),
+    };
+    let own = f.join.is_none();
+    let region: BTreeSet<usize> = f.blocks.values().copied().filter(|b| *b != first && *b != join).collect();
     let live = s.live();
     let preds = s.blocks[join].preds.clone();
     let ours: Vec<usize> = (0..preds.len()).filter(|k| f.from.contains(&preds[*k])).collect();
+    let ours = if own { (0..preds.len()).collect() } else { ours };
     let Some(keep) = ours.first().copied() else { return false };
     for phi in s.blocks[join].phis.clone() {
         let n = &s.nodes[phi as usize];
@@ -547,6 +603,27 @@ fn collapse(s: &mut Ssa, first: usize, f: &Found) -> bool {
         b.end = End::Stop;
     }
     !used(s, &region, &f.gone)
+}
+
+/// Take some of the ways into a block away.
+fn without(s: &mut Ssa, b: usize, gone: &[usize]) {
+    let n = s.blocks[b].preds.len();
+    for phi in s.blocks[b].phis.clone() {
+        let extra = s.nodes[phi as usize].ins.len().saturating_sub(n);
+        for k in gone.iter().rev() {
+            if k + extra < s.nodes[phi as usize].ins.len() {
+                s.nodes[phi as usize].ins.remove(k + extra);
+            }
+        }
+    }
+    for k in gone.iter().rev() {
+        s.blocks[b].preds.remove(*k);
+    }
+    if s.blocks[b].preds.is_empty() {
+        s.blocks[b].effects.clear();
+        s.blocks[b].phis.clear();
+        s.blocks[b].end = End::Stop;
+    }
 }
 
 /// Whether something that's left needs a value from what was taken out.

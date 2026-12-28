@@ -26,6 +26,7 @@ fn main() {
         "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
         "beside" => run_beside(&split, arg(2), arg(3), arg(4)),
         "show" => show(&split, arg(2), arg(3)),
+        "shows" => shows(&split, arg(2), arg(3)),
         "write" => write(&split, Path::new(arg(2)), arg(3)),
         "search" => look(&split, Path::new(arg(2)), arg(3), arg(4)),
         "first" => {
@@ -182,8 +183,38 @@ fn report(s: &Split, want: &[u32], res: &BTreeMap<u32, Result<score::Score, Stri
 }
 
 fn show(s: &Split, entry: &str, file: &str) {
-    use iced_x86::{Formatter, IntelFormatter};
     let Ok(e) = u32::from_str_radix(entry, 16) else { return };
+    let units: Vec<Unit> = if file.is_empty() { Vec::new() } else { vec![read(file)] };
+    print!("{}", listing(s, e, s.compiler.compile(&units).pop()));
+}
+
+fn read(file: &str) -> Unit {
+    Unit { text: std::fs::read_to_string(file).unwrap_or_default(), cpp: !file.ends_with(".c") }
+}
+
+/// The same for every source in a folder, into files in another.
+fn shows(s: &Split, from: &str, to: &str) {
+    let files: Vec<(u32, String)> = std::fs::read_dir(from)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| {
+            let p = f.path();
+            let e = u32::from_str_radix(p.file_stem()?.to_str()?, 16).ok()?;
+            s.program.functions.contains_key(&e).then(|| (e, p.to_string_lossy().into_owned()))
+        })
+        .collect();
+    let _ = std::fs::create_dir_all(to);
+    for some in files.chunks(64) {
+        let units: Vec<Unit> = some.iter().map(|f| read(&f.1)).collect();
+        for ((e, _), r) in some.iter().zip(s.compiler.compile(&units)) {
+            let _ = std::fs::write(Path::new(to).join(format!("{e:08x}.txt")), listing(s, *e, Some(r)));
+        }
+    }
+}
+
+fn listing(s: &Split, e: u32, made: Option<Result<craft_anything_decompile::object::Object, craft_anything_decompile::compiler::Failure>>) -> String {
+    use iced_x86::{Formatter, IntelFormatter};
     let text = |i: &iced_x86::Instruction| {
         let mut f = IntelFormatter::new();
         f.options_mut().set_hex_prefix("0x");
@@ -195,24 +226,22 @@ fn show(s: &Split, entry: &str, file: &str) {
     };
     let a: Vec<(u32, String)> = s.target(e).tokens.iter().map(|t| (t.at, text(&t.text))).collect();
     let mut b = Vec::new();
-    if !file.is_empty() {
-        let unit = Unit { text: std::fs::read_to_string(file).unwrap_or_default(), cpp: !file.ends_with(".c") };
-        match s.compiler.compile(&[unit]).pop() {
-            Some(Ok(o)) => {
-                if let Some(c) = s.compiled(e, &o) {
-                    b = score::compiled_tokens(&c).iter().map(|t| (t.at, text(&t.text))).collect();
-                }
-                println!("{:?}", s.score(e, &o));
+    let mut out = String::new();
+    match made {
+        Some(Ok(o)) => {
+            if let Some(c) = s.compiled(e, &o) {
+                b = score::compiled_tokens(&c).iter().map(|t| (t.at, text(&t.text))).collect();
             }
-            Some(Err(f)) => println!("{:?}", f.errors),
-            None => {}
+            out += &format!("{:?}\n", s.score(e, &o));
         }
+        Some(Err(f)) => out += &format!("{:?}\n", f.errors),
+        None => {}
     }
     for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i), b.get(i));
         let line = |x: Option<&(u32, String)>| x.map(|x| format!("{:4x} {}", x.0, x.1)).unwrap_or_default();
-        println!("{:<58}{}", line(x), line(y));
+        out += &format!("{:<58}{}\n", line(a.get(i)), line(b.get(i)));
     }
+    out
 }
 
 fn pcode(s: &Split, entry: &str) {

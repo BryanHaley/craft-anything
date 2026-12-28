@@ -421,6 +421,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
         };
         b.run();
         b.s.settle();
+        b.later_states();
         late.extend(b.found_late());
         b.find_escapes();
         b.escapes.extend(&late);
@@ -462,6 +463,9 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
     }
     None
 }
+
+/// A state that isn't known yet.
+const LATER: i32 = i32::MIN;
 
 /// The function's blocks in address order; only those reached from the entry.
 fn blocks(p: &Program, f: &Function, code: &[Instruction]) -> Vec<Block> {
@@ -1918,6 +1922,11 @@ impl Build<'_> {
                     self.effect(Kind::State(n), Vec::new(), 0, addr);
                     return;
                 }
+                // Where ways meet, what a register has is only known when all of them are.
+                if k == g.state && self.p.visual && !self.p.object && self.s.nodes[v as usize].kind == Kind::Phi {
+                    self.effect(Kind::State(LATER), vec![v], 0, addr);
+                    return;
+                }
                 if size == 4 && !room {
                     self.s.kept.entry(k).or_default().push(v);
                 }
@@ -2384,7 +2393,12 @@ impl Build<'_> {
         if proto.varargs {
             let n = self.shape.waiting.get(&addr).copied().unwrap_or(0);
             let k = self.s.code.partition_point(|c| c.ip32() <= addr);
-            proto.stack = crate::shape::cleaned(self.s.code.get(k..).unwrap_or(&[])).map_or(n, |c| c.min(n));
+            proto.stack = if tail {
+                // Where this function's own were is all there can be for it.
+                self.shapes.protos.get(&self.f.entry).map_or(0, |p| p.stack)
+            } else {
+                crate::shape::cleaned(self.s.code.get(k..).unwrap_or(&[])).map_or(n, |c| c.min(n))
+            };
         }
         // The caller takes off fewer than the callee looks at: the last ones have defaults it
         // tests for, or were never passed.
@@ -2632,6 +2646,24 @@ impl Build<'_> {
             }
         }
         out
+    }
+
+    /// Say which states those are that weren't known where they were stored.
+    fn later_states(&mut self) {
+        let s = &mut self.weave.s;
+        for id in 0..s.nodes.len() {
+            if s.nodes[id].kind == Kind::State(LATER) {
+                let v = s.nodes[id].ins.first().copied().and_then(|v| Some((s.constant(v)?, s.node(v).size)));
+                s.nodes[id].ins.clear();
+                match v {
+                    Some((c, size)) => s.nodes[id].kind = Kind::State(if size == 4 { c as u32 as i32 } else { c as i32 }),
+                    None => {
+                        let b = s.nodes[id].block as usize;
+                        s.blocks[b].effects.retain(|e| *e as usize != id);
+                    }
+                }
+            }
+        }
     }
 
     /// How far before a pointer that's stepped along something is read or written.
