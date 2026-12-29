@@ -21,6 +21,21 @@ const LAST: u32 = u32::MAX;
 /// Where the variables the next block expects are set.
 const COPIES: u32 = u32::MAX - 1;
 
+/// A form: whatever is checked and then read is, through a function that does both.
+pub const ACCESSORS: u32 = 1;
+/// A form: whatever was read into a register to be compared is kept in a variable.
+pub const COMPARED: u32 = 2;
+/// A form: so is what has a call's object in it, whatever was pushed before.
+pub const APART: u32 = 4;
+/// A form: an address worked out once is written wherever it's used ([`Choices::pointers`]).
+pub const REPEATED: u32 = 8;
+/// A form: whatever is read into the register it's read through is kept in a variable.
+pub const SAME: u32 = 16;
+/// A form: what a call takes is read before the call is written ([`Choices::before`]).
+pub const BEFORE: u32 = 32;
+/// All of them: each is tried alone, and then with those that did some good.
+pub const FORMS: [u32; 6] = [BEFORE, ACCESSORS, COMPARED, APART, REPEATED, SAME];
+
 /// How the raising can go either way; the search tries them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Choices {
@@ -38,7 +53,19 @@ pub struct Choices {
     pub table: bool,
     /// Read what a call takes before the call is written, not among its arguments.
     pub before: bool,
+    /// Which of the forms that fit some functions and not others to write ([`ACCESSORS`] and on).
+    pub forms: u32,
     pub habits: Habits,
+}
+
+impl Choices {
+    fn early(&self) -> bool {
+        self.before || self.forms & BEFORE != 0
+    }
+
+    fn point(&self) -> bool {
+        self.pointers && self.forms & REPEATED == 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +254,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     let source = Source {
         gathered: false,
         idle: false,
+        turned: s.turned,
         entry: s.entry,
         top: s.top,
         buffer: r.objects.iter().find(|o| Some(o.0) == s.buffer).map(|o| o.2),
@@ -1221,7 +1249,7 @@ impl<'a> Raise<'a> {
                 User::Node(n) => {
                     let node = &self.s.nodes[n as usize];
                     // What a call is given is worked out before it, wherever its result is written.
-                    let given = (self.p.visual && !self.choices.before || self.p.wide || self.choices.habits.rooms) && matches!(node.kind, Kind::Call(_));
+                    let given = (self.p.visual && !self.choices.early() || self.p.wide || self.choices.habits.rooms) && matches!(node.kind, Kind::Call(_));
                     if self.stands(n) || given { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
                 }
             }
@@ -1298,6 +1326,9 @@ impl<'a> Raise<'a> {
             Kind::Load if self.choices.habits.rooms && self.before_whom(id) => true,
             Kind::Load | Kind::Gave(_) if self.p.visual && self.before_pushes(id) => true,
             Kind::Op(OpCode::Int(IntOp::Add)) if self.p.visual && !self.p.object && self.part_of_result(id) && self.before_pushes(id) => true,
+            Kind::Load if self.p.visual && !self.p.object && self.object_apart(id) => true,
+            Kind::Load if self.p.visual && !self.p.object && self.compared_apart(id) => true,
+            Kind::Load if self.choices.forms & SAME != 0 && self.through_itself(id) => true,
             Kind::Load if self.p.visual && self.divides_a_constant(id) => true,
             Kind::Load if self.choices.habits.rooms && self.read_both_ways(id) => false,
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) if self.choices.habits.rooms && self.signed_for_nothing(id) => true,
@@ -1348,7 +1379,7 @@ impl<'a> Raise<'a> {
             {
                 true
             }
-            Kind::Op(OpCode::Int(IntOp::Add)) if self.p.visual && self.choices.pointers && self.pointer_apart(id) => true,
+            Kind::Op(OpCode::Int(IntOp::Add)) if self.p.visual && self.choices.point() && self.pointer_apart(id) => true,
             Kind::Op(OpCode::Int(IntOp::Add)) if self.p.visual && !self.p.object && self.over_a_call(id, &points) => true,
             Kind::Op(OpCode::Int(IntOp::Add)) if self.choices.habits.elses_first && points.iter().any(|p| self.held_over(id, *p)) => true,
             Kind::Op(_) if self.p.object && self.on_the_way(id) => true,
@@ -1594,7 +1625,7 @@ impl<'a> Raise<'a> {
             }),
             // One that a loop's test looks at after the variable it's worked out from moved on.
             OpCode::Int(IntOp::Add) if plain(1) && self.s.flags && self.outrun(id) => false,
-            OpCode::Int(IntOp::Add) if plain(1) => !self.choices.pointers || !self.s.pointed(id),
+            OpCode::Int(IntOp::Add) if plain(1) => !self.choices.point() || !self.s.pointed(id),
             OpCode::Int(IntOp::Multiply | IntOp::ShiftLeft) if plain(1) && self.choices.habits.scales && self.places_only(id, 0) => true,
             _ if self.choices.repeat => true,
             OpCode::Bool(BoolOp::Negate) => true,
@@ -1640,6 +1671,55 @@ impl<'a> Raise<'a> {
                 let x = &self.s.nodes[*i as usize];
                 x.kind == Kind::Load && x.block == n.block && n.addr < x.addr && self.users[*i as usize].len() == 1 && self.early(*i, u, c)
             })
+    }
+
+    /// Whether something was read into a register only to be compared with another or with a number:
+    /// written in the comparison, that's done where it is.
+    fn compared_apart(&self, id: Id) -> bool {
+        let n = self.node(id);
+        let Ok(k) = self.s.code.binary_search_by_key(&n.addr, Instruction::ip32) else { return false };
+        let read = &self.s.code[k];
+        let Some(compare) = self.s.code[k + 1..].iter().take(3).find(|i| i.mnemonic() == Mnemonic::Cmp) else { return false };
+        self.users[id as usize].len() == 1
+            && read.mnemonic() == Mnemonic::Mov
+            && read.op0_kind() == OpKind::Register
+            && compare.op0_kind() == OpKind::Register
+            && compare.op0_register() == read.op0_register()
+            && (compare.op1_kind() == OpKind::Register || self.choices.forms & COMPARED != 0 && compare.op1_kind() != OpKind::Memory)
+    }
+
+    /// Whether something was read into the register that had what it's read through.
+    fn through_itself(&self, id: Id) -> bool {
+        let Ok(k) = self.s.code.binary_search_by_key(&self.node(id).addr, Instruction::ip32) else { return false };
+        let i = &self.s.code[k];
+        i.mnemonic() == Mnemonic::Mov
+            && i.op0_kind() == OpKind::Register
+            && i.op1_kind() == OpKind::Memory
+            && i.op0_register().size() == 4
+            && i.op0_register() == i.memory_base()
+    }
+
+    /// Whether a pointer to what has a call's object in it was read into a register of its own, before
+    /// anything was pushed for the call: written in the call, it's read into the one for the object.
+    fn object_apart(&self, id: Id) -> bool {
+        let [User::Node(sum)] = self.users[id as usize][..] else { return false };
+        let [User::Node(call)] = self.users[sum as usize][..] else { return false };
+        let (n, sum_of, u) = (self.node(id), &self.s.nodes[sum as usize], &self.s.nodes[call as usize]);
+        let Kind::Call(c) = &u.kind else { return false };
+        let here = |at: u32| self.s.code.partition_point(|i| i.ip32() < at);
+        let Some(lea) = self.s.code.get(here(sum_of.addr)) else { return false };
+        c.proto.ecx
+            && u.ins.get(1).is_some_and(|i| self.s.resolve(*i) == sum)
+            && n.block == u.block
+            && sum_of.kind == Kind::Op(OpCode::Int(IntOp::Add))
+            && self.s.constant(sum_of.ins[1]).is_some()
+            && lea.mnemonic() == Mnemonic::Lea
+            && lea.op0_register() == Register::ECX
+            && lea.memory_base() != Register::ECX
+            && self.s.code.get(here(n.addr)..here(sum_of.addr)).unwrap_or(&[]).iter().any(|i| i.mnemonic() == Mnemonic::Push)
+            // What's pushed before it was read is worked out in the call.
+            && (self.choices.forms & APART != 0
+                || self.s.code.get(here(n.addr)..here(u.addr)).unwrap_or(&[]).iter().filter(|i| i.mnemonic() == Mnemonic::Push).count() as u32 == c.proto.stack)
     }
 
     /// Whether a value is so far from where what a call gives points, and nothing else is.

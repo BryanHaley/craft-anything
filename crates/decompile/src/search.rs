@@ -10,7 +10,7 @@
 use crate::compiler::Unit;
 use crate::moves::{self, Done, Move};
 use crate::program::Program;
-use crate::raise::Choices;
+use crate::raise::{ACCESSORS, Choices, FORMS, REPEATED, SAME};
 use crate::rewrite::{Near, Rng, Step, Version, Walk};
 use crate::score::Score;
 use crate::seen::with_callees;
@@ -405,6 +405,9 @@ fn puts_last(code: &[Instruction]) -> bool {
         })
 }
 
+/// How often forms are added to, or taken from, the best so far without time to search.
+const ROUNDS: u32 = 1;
+
 /// Turns with nothing better anywhere before a search ends early.
 const TURNS: u32 = 4;
 
@@ -440,11 +443,12 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         if limits.time.is_zero() {
             // With no time, each function is written the two likeliest ways only, and as one that
             // gives back what its last call does, which nothing in it may show.
-            ways.truncate(2);
+            ways.truncate(1);
+            ways.extend(FORMS.iter().chain([&(ACCESSORS | REPEATED), &(SAME | REPEATED)]).map(|forms| (Choices { forms: *forms, ..CHOICES }, true)));
             ways.push((Choices { gives: Some(true), ..CHOICES }, true));
         }
         for (c, objects) in ways {
-            if limits.time.is_zero() && c.gives.is_some() && all.first().is_some_and(|(_, x): &(String, Source)| x.gives.is_some()) {
+            if limits.time.is_zero() && c.gives.is_some() && all.first().is_some_and(|(_, x, _): &(String, Source, Choices)| x.gives.is_some()) {
                 break;
             }
             let Some(x) = crate::source(s, e, l, &destructors, c, objects) else { continue };
@@ -453,7 +457,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             for x in has.then_some(given).into_iter().chain([x]) {
                 let text = print::print(&s.program, &types, &x);
                 if seen.insert(hash(&text)) {
-                    all.push((text, x));
+                    all.push((text, x, c));
                 }
             }
         }
@@ -461,13 +465,16 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
     });
     let (inner, deep, known) = callees(s, entries, &destructors, &types);
     let (mut jobs, mut tries, mut sources) = (Vec::new(), Vec::new(), Vec::new());
+    // How the best of each was read.
+    let mut chosen: Vec<Choices> = Vec::new();
     for (e, all, seen) in drafts {
-        let Some((text, here)) = all.first().cloned() else { continue };
+        let Some((text, here, _)) = all.first().cloned() else { continue };
         let found =
             Found { entry: e, text, score: None, error: String::new(), first: None, tries: 0, moves: Vec::new(), rewrites: Vec::new(), after: Vec::new() };
-        for (text, x) in all {
+        chosen.push(CHOICES);
+        for (text, x, c) in all {
             tries.push(Try { job: jobs.len(), text, moves: Vec::new(), after: Vec::new(), version: None });
-            sources.push(x);
+            sources.push((x, c));
         }
         jobs.push(Job {
             found,
@@ -489,26 +496,58 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             deep: deep.get(&e).cloned().unwrap_or_default(),
         });
     }
-    let mut compiled = tries.len();
-    let written: Vec<(usize, String)> = if limits.time.is_zero() { tries.iter().map(|t| (t.job, t.text.clone())).collect() } else { Vec::new() };
-    let results = measure(s, &jobs, &tries);
-    for ((t, r), x) in tries.into_iter().zip(results).zip(sources) {
-        let j = &mut jobs[t.job];
-        j.found.tries += 1;
-        match r {
-            Ok((n, code)) => {
-                if j.found.tries == 1 {
-                    j.found.first = Some(n.clone());
-                }
-                if worth(Some(&n)) > j.found.worth() {
-                    j.stands = Some(n.clone());
-                    j.plain.0.clone_from(&t.text);
-                    (j.found.score, j.found.text, j.code) = (Some(n), t.text, code);
-                    (j.best, j.draft, j.here) = (x.clone(), x.clone(), x);
+    let mut compiled = 0;
+    let mut written: Vec<(usize, String)> = Vec::new();
+    for round in 0..=ROUNDS {
+        if round > 0 {
+            let open: Vec<u32> = (0..jobs.len()).filter(|j| limits.time.is_zero() && !jobs[*j].found.exact()).map(|j| j as u32).collect();
+            let more = in_parallel(&open, |j, l| {
+                let e = jobs[j as usize].found.entry;
+                let made = FORMS.iter().filter_map(|f| {
+                    let c = Choices { forms: chosen[j as usize].forms ^ f, ..chosen[j as usize] };
+                    let mut x = crate::source(s, e, l, &destructors, c, true)?;
+                    crate::handed::apply(&mut x, &types.handed);
+                    Some((print::print(&s.program, &types, &x), x, c))
+                });
+                Some((j as usize, made.collect::<Vec<_>>()))
+            });
+            (tries, sources) = (Vec::new(), Vec::new());
+            for (job, all) in more {
+                for (text, x, c) in all {
+                    if jobs[job].seen.insert(hash(&text)) {
+                        tries.push(Try { job, text, moves: Vec::new(), after: Vec::new(), version: None });
+                        sources.push((x, c));
+                    }
                 }
             }
-            Err(m) if j.found.tries == 1 => j.found.error = m,
-            Err(_) => {}
+        }
+        if tries.is_empty() {
+            break;
+        }
+        compiled += tries.len();
+        if limits.time.is_zero() {
+            written.extend(tries.iter().map(|t| (t.job, t.text.clone())));
+        }
+        let results = measure(s, &jobs, &tries);
+        for ((t, r), (x, c)) in std::mem::take(&mut tries).into_iter().zip(results).zip(std::mem::take(&mut sources)) {
+            let j = &mut jobs[t.job];
+            j.found.tries += 1;
+            match r {
+                Ok((n, code)) => {
+                    if j.found.tries == 1 {
+                        j.found.first = Some(n.clone());
+                    }
+                    if worth(Some(&n)) > j.found.worth() {
+                        j.stands = Some(n.clone());
+                        j.plain.0.clone_from(&t.text);
+                        (j.found.score, j.found.text, j.code) = (Some(n), t.text, code);
+                        (j.best, j.draft, j.here) = (x.clone(), x.clone(), x);
+                        chosen[t.job] = c;
+                    }
+                }
+                Err(m) if j.found.tries == 1 => j.found.error = m,
+                Err(_) => {}
+            }
         }
     }
     if limits.time.is_zero() {

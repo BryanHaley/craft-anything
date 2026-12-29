@@ -1079,6 +1079,18 @@ impl<'a> Printer<'a> {
                 if rest > 0 {
                     let _ = writeln!(self.out, "    int z[{rest}];");
                 }
+            } else if let Some(off) = ended_part(t).filter(|o| *o < bytes && self.l.visual && !self.p.object && !makes.contains_key(k)) {
+                // All its end does is end a part of it, which has that end itself.
+                let _ = writeln!(self.out, "struct E{k} {{\n    int w[1];");
+                let from = self.out.len();
+                self.destructor(&format!("E{k}"), t);
+                let own = self.out.split_off(from).replace("(int)this", &format!("((int)this - {off})"));
+                let _ = writeln!(self.out, "{own}}};\nstruct T{k} {{\n    int w[{}];\n    E{k} e;", off / 4);
+                if bytes / 4 > off / 4 + 1 {
+                    let _ = writeln!(self.out, "    int z[{}];", bytes / 4 - off / 4 - 1);
+                }
+                self.out.push_str("};\n");
+                continue;
             } else {
                 let _ = writeln!(self.out, "struct T{k} {{\n    int w[{}];", bytes.div_ceil(4).max(1));
             }
@@ -1397,6 +1409,25 @@ impl<'a> Printer<'a> {
             self.idle(false);
             self.body(&s.body, 1);
             self.out.push_str("}\n");
+            return;
+        }
+        if s.turned > 0 && gives != "void" {
+            let gives = self.l.name(Ty::Int(s.turned, true));
+            let passed: Vec<String> = (1..=s.params.len()).map(|k| format!("a{k}")).collect();
+            let passed = passed.join(", ");
+            let (of, class) = if s.member { (format!(" : {}", self.class(s.entry)), self.class(s.entry)) } else { Default::default() };
+            let (within, on) = if s.member { (format!("{class}::"), "this") } else { (String::new(), "0") };
+            if s.member {
+                self.members.entry(class.clone()).or_default().push_str(&format!("bool {name}({params}); "));
+            }
+            let _ = writeln!(self.out, "\nstruct I_{name}{of} {{\n    __forceinline {gives} in({params}) {{");
+            self.locals();
+            self.body(&s.body, 2);
+            let _ = writeln!(
+                self.out,
+                "    }}\n}};\n\nbool {}{within}{name}({params})\n{{\n    return !(char)((I_{name} *){on})->in({passed});\n}}",
+                how(s.fast, s.stdcall)
+            );
             return;
         }
         let _ = if s.member {
@@ -2252,6 +2283,24 @@ impl<'a> Printer<'a> {
             }
         }
     }
+}
+
+/// How far into an object the part starts that's all its destructor looks at.
+fn ended_part(t: &Thing) -> Option<u32> {
+    let d = t.code.as_ref().filter(|_| !t.inline)?;
+    let (mut all, mut whole) = (Vec::new(), 0);
+    each_expr(&d.body, &mut |e| match e {
+        Expr::This => whole += 1,
+        Expr::Bin(Bin::Add, x, n) if **x == Expr::This => {
+            if let Expr::Num(n, _) = **n {
+                all.push(n);
+            }
+        }
+        _ => {}
+    });
+    let first = *all.iter().min()?;
+    // Each `this` is one of those.
+    (all.len() == whole && first > 0 && first % 4 == 0).then(|| u32::try_from(first).ok())?
 }
 
 /// The variables a list needs declared: those a constructor in it has for itself aren't.

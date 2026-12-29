@@ -880,6 +880,7 @@ impl Front {
                 step: if self.abi.short { 2 } else { 1 },
                 fractions: code.fractions.clone(),
                 helped: BTreeSet::new(),
+                turned: 0,
             };
             let (w, word, sp) = (Rc::clone(&widths), self.abi.word, self.base());
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);

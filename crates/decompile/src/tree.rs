@@ -422,6 +422,9 @@ pub struct Source {
     pub chosen: bool,
     /// It's ready for something thrown, which no code left in it does.
     pub idle: bool,
+    /// It gives back whether what its code gives, written in one put into it, is nothing:
+    /// how wide that is, or 0.
+    pub turned: u32,
     /// The arguments are the words of one structure.
     pub gathered: bool,
     /// Every argument in order: its type, and the variable that is it when it's used.

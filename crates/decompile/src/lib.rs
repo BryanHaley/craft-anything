@@ -108,10 +108,15 @@ pub struct Studied {
 
 /// Write each function's source, in one pass with no search.
 pub fn decompile(s: &Studied, entries: &[u32]) -> Vec<(u32, String)> {
+    decompile_as(s, entries, 0)
+}
+
+/// The same with some of the forms that fit only some functions ([`raise::Choices::forms`]).
+pub fn decompile_as(s: &Studied, entries: &[u32], forms: u32) -> Vec<(u32, String)> {
     let destructors = Destructors::of(s);
     let types = types_of(s, &destructors);
     in_parallel(entries, |e, l| {
-        let mut x = source(s, e, l, &destructors, CHOICES, true)?;
+        let mut x = source(s, e, l, &destructors, Choices { forms, ..CHOICES }, true)?;
         handed::apply(&mut x, &types.handed);
         Some((e, print::print(&s.program, &types, &x)))
     })
@@ -219,8 +224,17 @@ impl Destructors {
 
 use raise::Choices;
 
-const CHOICES: Choices =
-    Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true, before: false, habits: language::PLAIN.habits };
+const CHOICES: Choices = Choices {
+    gives: None,
+    repeat: false,
+    pointers: true,
+    structures: true,
+    object: true,
+    table: true,
+    before: false,
+    forms: 0,
+    habits: language::PLAIN.habits,
+};
 
 const LEAKS: &str = "memory given back when a constructor fails";
 
@@ -461,7 +475,8 @@ fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destruc
     let vars = out.vars.clone();
     tree::each_expr_mut(&mut out.body, &mut |e| as_whole(e, &vars));
     if deep {
-        checked::reads(&mut out);
+        checked::only_this(&mut out);
+        checked::reads(&mut out, choices.forms & raise::ACCESSORS != 0);
     }
     Some(out)
 }

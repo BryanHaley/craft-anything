@@ -27,7 +27,7 @@ fn main() {
         "beside" => run_beside(&split, arg(2), arg(3), arg(4)),
         "show" => show(&split, arg(2), arg(3)),
         "shows" => shows(&split, arg(2), arg(3)),
-        "write" => write(&split, Path::new(arg(2)), arg(3)),
+        "write" => write(&split, Path::new(arg(2)), arg(3), arg(4).parse().unwrap_or(0)),
         "search" => look(&split, Path::new(arg(2)), arg(3), arg(4)),
         "first" => {
             let mut split = split;
@@ -284,11 +284,11 @@ fn shapes(s: &Split) {
 }
 
 /// Decompile and score, leaving each function's source in a folder.
-fn write(s: &Split, dir: &Path, file: &str) {
+fn write(s: &Split, dir: &Path, file: &str, forms: u32) {
     let want = if let Some(one) = file.strip_prefix('=') { vec![u32::from_str_radix(one, 16).unwrap_or(0)] } else { entries(s, file) };
     let _ = std::fs::create_dir_all(dir);
     let start = std::time::Instant::now();
-    let made = craft_anything_decompile::decompile(s, &want);
+    let made = craft_anything_decompile::decompile_as(s, &want, forms);
     eprintln!("written in {:.1}s", start.elapsed().as_secs_f32());
     for (e, t) in &made {
         let _ = std::fs::write(dir.join(format!("{e:08x}.cpp")), t);

@@ -199,6 +199,8 @@ pub struct Ssa {
     pub step: i32,
     /// For the same: instructions that load or store a fraction, and calls that did arithmetic.
     pub fractions: BTreeSet<u32>,
+    /// What it gives back is turned round on every way out: how wide it was ([`turned_round`]), or 0.
+    pub turned: u32,
     pub helped: BTreeSet<u32>,
 }
 
@@ -346,12 +348,53 @@ fn width(regs: &Regs, r: u32) -> u32 {
 }
 
 /// Build a function's linked P-code.
+/// A function that gives back whether what one written into it gives is nothing: each way out turns
+/// that round, also where it's a constant. The instructions that do, and how wide that is.
+fn turned_round(code: &[Instruction]) -> (BTreeSet<u32>, u32) {
+    let mut out = BTreeSet::new();
+    let mut any = 0;
+    for (k, _) in code.iter().enumerate().filter(|(_, i)| i.flow_control() == FlowControl::Return) {
+        let ends = |i: &Instruction| match i.mnemonic() {
+            Mnemonic::Pop => true,
+            Mnemonic::Add => i.op0_register() == Register::ESP,
+            _ => false,
+        };
+        let Some(last) = (0..k).rev().find(|j| !ends(&code[*j])) else { return Default::default() };
+        let is = |j: usize, m: Mnemonic, a: Register, b: Register| {
+            let i = &code[j];
+            i.mnemonic() == m && i.op0_register() == a && (i.op_count() < 2 || i.op_count() == 2 && i.op1_register() == b)
+        };
+        if last < 4
+            || !is(last, Mnemonic::Mov, Register::AL, Register::CL)
+            || !is(last - 1, Mnemonic::Sete, Register::CL, Register::None)
+            || !is(last - 2, Mnemonic::Test, Register::AL, Register::AL)
+        {
+            return Default::default();
+        }
+        let Some(clear) = (last - 4..last - 2).rev().find(|j| is(*j, Mnemonic::Xor, Register::ECX, Register::ECX)) else { return Default::default() };
+        let set = (last - 4..last - 2).find(|j| {
+            code[*j].op0_register().full_register32() == Register::EAX
+                && (crate::shape::clears(&code[*j])
+                    || code[*j].mnemonic() == Mnemonic::Mov && matches!(code[*j].op1_kind(), OpKind::Immediate8 | OpKind::Immediate32))
+        });
+        any = any.max(set.map_or(0, |j| if code[j].op0_register() == Register::EAX { 4 } else { 1 }));
+        out.extend([clear, last - 2, last - 1, last].map(|j| code[j].ip32()));
+    }
+    // One that isn't known beforehand could be turned round anywhere.
+    if any > 0 { (out, any) } else { Default::default() }
+}
+
 pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard: Option<&Guard>) -> Option<Ssa> {
     let shape = shapes.shapes.get(&f.entry)?;
     let regs = Regs::new(lifter)?;
     let code = p.instructions(f);
     let mut lifted = Vec::new();
+    let (turned, inner) = if p.visual && !p.object { turned_round(&code) } else { Default::default() };
     for i in &code {
+        if turned.contains(&i.ip32()) {
+            lifted.push(Default::default());
+            continue;
+        }
         let bytes = p.image.from(i.ip32()).unwrap_or(&[]);
         lifted.push(lifter.lift(bytes, i.ip()).map(|l| l.0).unwrap_or_default());
     }
@@ -398,6 +441,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             fractions: BTreeSet::new(),
             soft: 0,
             helped: BTreeSet::new(),
+            turned: inner,
         };
         let mut b = Build {
             p,
