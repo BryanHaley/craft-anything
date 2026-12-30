@@ -121,7 +121,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         pr.arrays = short::arrays(s);
     }
     pr.arrays.extend(s.buffer.map(|v| (v, Ty::Int(1, true))));
-    if l.habits.places != Places::Unknown || l.short {
+    if l.habits.places != Places::Unknown || l.short || pr.linked() {
         pr.scalars = scalars(p, s);
     }
     pr.file();
@@ -743,8 +743,22 @@ impl<'a> Printer<'a> {
         (self.s.whole == Whole::Plain || self.is_of(self.s.entry).is_some()) && self.s.member && !self.s.object && !self.inside && !self.making && !self.ending
     }
 
+    /// What type something that's a pointer as it's written has.
+    fn pointer_type(&self, e: &Expr) -> Option<String> {
+        match e {
+            Expr::Var(v) => self.declared(*v).map(|l| self.star(l)),
+            Expr::At(_, a) => self.lvalue(a)?.2.map(|l| self.star(l)),
+            Expr::This if self.plain() => self.t.class(self.s.entry).map(|l| self.star(l)),
+            _ => None,
+        }
+    }
+
     /// An expression as a pointer to a structure.
     fn ptr(&self, e: &Expr, l: usize, rank: u8) -> String {
+        if self.linked() && self.layout(l).is_some_and(|l| l.plain == Some(Ty::Void)) && !matches!(e, Expr::Num(0, _)) && !self.ty(e).is_float() {
+            let s = self.any_pointer(e);
+            return if rank > 11 && s.starts_with('(') { format!("({s})") } else { s };
+        }
         match e {
             Expr::Num(0, _) if rank < 12 => return "0".to_string(),
             // What it was given last is given on.
@@ -763,7 +777,7 @@ impl<'a> Printer<'a> {
                     if to == l {
                         return s;
                     }
-                    let s = if self.l.visual { format!("({})((int){s})", self.star(l)) } else { format!("({}){s}", self.star(l)) };
+                    let s = format!("({}){s}", self.star(l));
                     return if rank > 11 { format!("({s})") } else { s };
                 }
             }
@@ -790,7 +804,7 @@ impl<'a> Printer<'a> {
             Expr::Global(a) => format!("({})DAT_{a:08x}", self.star(l)),
             Expr::Var(v) if !self.inside => format!("({}){}", self.star(l), self.var(*v)),
             _ if self.l.wide => format!("({}){}", self.star(l), self.away(e).unwrap_or_else(|| self.tight(e))),
-            _ => format!("({}){}", self.star(l), self.tight(e)),
+            _ => format!("({}){}", self.star(l), self.loose(e)),
         };
         if rank > 11 { format!("({s})") } else { s }
     }
@@ -835,7 +849,7 @@ impl<'a> Printer<'a> {
         let (vars, more) = self.vars.get(&self.s.entry)?;
         let (l, k) = self.t.within(a, self.s, vars, more)?;
         let layout = self.layout(l)?;
-        let f = self.t.field(l, more, k)?;
+        let f = self.t.field(l, more, k).filter(|_| layout.plain != Some(Ty::Void))?;
         if layout.plain.is_some() {
             return (from == a).then(|| (format!("*{}", self.ptr(from, l, 11)), f.ty, None));
         }
@@ -1262,9 +1276,14 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// A whole program of 32-bit Visual C++'s, whose every pointer has its type written.
+    fn linked(&self) -> bool {
+        self.l.visual && self.p.visual && !self.p.object
+    }
+
     /// What a function gives a pointer to, where that's written.
     fn gives(&self, at: u32, t: Ty) -> Option<usize> {
-        self.t.given(at).filter(|_| self.l.wide && t.size() == self.l.word().size() && !t.is_float())
+        self.t.given(at).filter(|_| (self.l.wide || self.linked()) && t.size() == self.l.word().size() && !t.is_float() && !matches!(t, Ty::Class(..)))
     }
 
     fn given(&self, at: u32, t: Ty) -> String {
@@ -1664,11 +1683,11 @@ impl<'a> Printer<'a> {
             }
             Stmt::CopySteps(k, n, a, b) => {
                 let c = if *k == 1 { 'B' } else { 'D' };
-                let t = format!("*({c}{n} *){} = *({c}{n} *){};", self.tight(a), self.tight(b));
+                let t = format!("*({c}{n} *){} = *({c}{n} *){};", self.loose(a), self.loose(b));
                 self.line(depth, &t);
             }
             Stmt::CopyAll(n, a, b) => {
-                let t = format!("*(S{n} *){} = *(S{n} *){};", self.tight(a), self.tight(b));
+                let t = format!("*(S{n} *){} = *(S{n} *){};", self.loose(a), self.loose(b));
                 self.line(depth, &t);
             }
             Stmt::Do(e) => {
@@ -1756,7 +1775,7 @@ impl<'a> Printer<'a> {
                 while let (Expr::Cast(Ty::Int(1, _), x), true) = (e, self.t.bools.contains(&self.s.entry)) {
                     e = x;
                 }
-                let value = self.gives(self.s.entry, gives).map_or_else(|| self.as_type(e, gives), |l| self.ptr(e, l, 0));
+                let value = self.gives(self.s.entry, gives).filter(|_| !self.making).map_or_else(|| self.as_type(e, gives), |l| self.ptr(e, l, 0));
                 let t = format!("return {value};");
                 self.line(depth, &t);
             }
@@ -1867,6 +1886,20 @@ impl<'a> Printer<'a> {
         self.e(e, 12)
     }
 
+    /// The same where a pointer is as good as a number: just before another cast, or beside nothing.
+    fn loose(&self, e: &Expr) -> String {
+        let s = self.tight(e);
+        self.pointer_in(e, &s).map_or(s.clone(), str::to_string)
+    }
+
+    /// The pointer that an expression, as it's written, makes a number of.
+    fn pointer_in<'s>(&self, e: &Expr, s: &'s str) -> Option<&'s str> {
+        // A fraction made a whole number is no pointer.
+        let whole = |x: &Expr| !self.ty(x).is_float() && !matches!(self.ty(x), Ty::Int(8, _));
+        let fits = self.l.visual && whole(e) && !matches!(e, Expr::Cast(_, x) if !whole(x));
+        without_int(s).filter(|_| fits)
+    }
+
     fn is_param(&self, v: usize) -> bool {
         self.s.vars.get(v).is_some_and(|s| matches!(s.role, Role::Param(_)))
     }
@@ -1895,7 +1928,7 @@ impl<'a> Printer<'a> {
             Some((s, own, None)) if own == t => s,
             Some((s, ..)) => format!("*({} *)&{s}", self.l.name(t)),
             None if self.l.short => self.at_short(t, a),
-            None if !self.l.wide => format!("*({} *){}", self.l.name(t), self.tight(a)),
+            None if !self.l.wide => format!("*({} *){}", self.l.name(t), self.loose(a)),
             None => format!("*({} *){}", self.l.name(t), self.away(a).unwrap_or_else(|| self.tight(a))),
         }
     }
@@ -2078,6 +2111,17 @@ impl<'a> Printer<'a> {
                 if self.l.short && matches!(o, Bin::Shl | Bin::Shr) && ta.size() == 8 && **b == Expr::num(32) {
                     return wrap(format!("{} {} 16", self.e(a, r), o.text()), r);
                 }
+                if self.l.visual && matches!(o, Bin::Eq | Bin::Ne) {
+                    let (x, y) = (self.tight(a), self.tight(b));
+                    match (self.pointer_in(a, &x), self.pointer_in(b, &y)) {
+                        (Some(x), None) if y == "0" => return wrap(format!("{x} {} 0", o.text()), r),
+                        (Some(x), Some(y)) => {
+                            let same = self.pointer_type(a).is_some_and(|t| Some(t) == self.pointer_type(b));
+                            return wrap(format!("{x} {} {}{y}", o.text(), if same { "" } else { "(void *)" }), r);
+                        }
+                        _ => {}
+                    }
+                }
                 wrap(format!("{} {} {}", side(a, ta, tb, r), o.text(), side(b, tb, ta, r + 1)), r)
             }
             // It only says what the type is.
@@ -2193,13 +2237,27 @@ impl<'a> Printer<'a> {
             }
             match &c.who {
                 Who::Virtual(_) | Who::Pointer { .. } => self.as_type(a, self.arg_type(a)),
-                Who::Named("strlen" | "strcmp" | "strcpy" | "strcat") => format!("(char *){}", self.tight(a)),
-                Who::Named("memcpy" | "memcmp") if k < 2 => format!("(void *){}", self.tight(a)),
-                Who::Named("memset") if k == 0 => format!("(void *){}", self.tight(a)),
+                Who::Named("strlen" | "strcmp" | "strcpy" | "strcat") => match a {
+                    Expr::Text(s, _) if self.l.visual => quoted(s, self.l.returns),
+                    a if self.l.visual && self.points(a).is_some_and(|l| self.star(l) == "char*") => self.ptr(a, self.points(a).unwrap_or(0), 0),
+                    a => format!("(char *){}", self.loose(a)),
+                },
+                Who::Named("memcpy" | "memcmp") if k < 2 => self.any_pointer(a),
+                Who::Named("memset") if k == 0 => self.any_pointer(a),
                 _ => self.e(a, 0),
             }
         };
         c.args.iter().enumerate().skip(from).map(|(k, a)| one(k, a)).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Where a pointer to anything is wanted.
+    fn any_pointer(&self, a: &Expr) -> String {
+        let s = self.tight(a);
+        // One that's already a pointer needs no word on it.
+        match self.pointer_in(a, &s) {
+            Some(x) => x.to_string(),
+            None => format!("(void *){s}"),
+        }
     }
 
     fn calling(&self, c: &Call, made: bool) -> String {
@@ -2212,7 +2270,7 @@ impl<'a> Printer<'a> {
             Some(Expr::This) if class == format!("C_{:08x}", self.s.entry) && self.s.member && !self.inside && !self.making && self.s.whole == Whole::Plain => {
                 String::new()
             }
-            Some(o) => format!("(({class} *){})->", self.tight(o)),
+            Some(o) => format!("(({class} *){})->", self.loose(o)),
             None => String::new(),
         };
         match &c.who {
@@ -2336,6 +2394,24 @@ fn outside(list: &[Stmt], out: &mut BTreeSet<Var>) {
             outside(b, out);
         }
     }
+}
+
+/// What `((int)x)` makes a number of; none for anything else.
+fn without_int(s: &str) -> Option<&str> {
+    let x = s.strip_prefix("((int)")?.strip_suffix(')')?;
+    // Nothing in it binds less than the number did: an operator has spaces around it.
+    let (mut depth, mut text, mut after) = (0, false, false);
+    let whole = x.chars().all(|c| {
+        if text {
+            text = after || c != '"';
+            after = !after && c == '\\';
+            return true;
+        }
+        text = c == '"';
+        depth += i32::from(c == '(' || c == '[') - i32::from(c == ')' || c == ']');
+        depth > 0 || depth == 0 && c != ' '
+    });
+    whole.then_some(x)
 }
 
 fn how(fast: bool, stdcall: bool) -> &'static str {

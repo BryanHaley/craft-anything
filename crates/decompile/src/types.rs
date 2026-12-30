@@ -553,12 +553,71 @@ impl Types {
         if !p.plain {
             out.plain.clear();
         }
+        if p.visual && !p.object {
+            out.passed(sources);
+        }
         if given.values().any(|g| *g) {
             let l = out.layouts.len();
             out.layouts.push(Layout::bytes());
             out.args.extend(given.into_iter().filter(|g| g.1).map(|(k, _)| (k, l)));
         }
         out
+    }
+
+    /// Arguments that calls give addresses, where nothing says of what: any address will do, or
+    /// one of characters where some call gives it a text.
+    fn passed(&mut self, sources: &[Source]) {
+        #[derive(Default)]
+        struct Given {
+            text: bool,
+            address: bool,
+            number: bool,
+        }
+        let mut all: BTreeMap<(u32, u32), Given> = BTreeMap::new();
+        for s in sources {
+            let (vars, more) = self.locals(s);
+            each_expr(&s.body, &mut |e| {
+                let Expr::Call(c) = e else { return };
+                let at = match c.who {
+                    Who::At { at, .. } | Who::Import { at, .. } if !c.varargs => at,
+                    _ => return,
+                };
+                for (k, a) in c.args.iter().enumerate() {
+                    let g = all.entry((at, k as u32)).or_default();
+                    match a {
+                        Expr::Num(0, _) => {}
+                        Expr::Text(..) => g.text = true,
+                        a if a.is_address() || *a == Expr::This || self.points(a, s, &vars, &more).is_some() => g.address = true,
+                        Expr::Bin(Bin::Add, x, _) if self.points(x, s, &vars, &more).is_some() || x.is_address() || **x == Expr::This => g.address = true,
+                        a if a.ty(&s.vars) != Ty::Int(4, true) || !matches!(a, Expr::Var(_) | Expr::At(..) | Expr::Call(_)) => g.number = true,
+                        _ => {}
+                    }
+                }
+            });
+        }
+        // What a function counts with it wouldn't be written so.
+        for s in sources {
+            each_expr(&s.body, &mut |e| {
+                if let Expr::Bin(o, a, b) = e
+                    && !matches!(o, Bin::Eq | Bin::Ne)
+                {
+                    for x in [a, b] {
+                        if let Expr::Var(v) = **x
+                            && let Some(k) = s.params.iter().position(|p| p.1 == Some(v))
+                        {
+                            all.entry((s.entry, k as u32 + first(s))).or_default().number = true;
+                        }
+                    }
+                }
+            });
+        }
+        let any = self.layouts.len();
+        for ty in [Ty::Void, Ty::Int(1, true)] {
+            self.layouts.push(Layout { plain: Some(ty), ..Layout::bytes() });
+        }
+        for (k, g) in all.into_iter().filter(|(_, g)| (g.text || g.address) && !g.number) {
+            self.args.entry(k).or_insert(any + usize::from(g.text));
+        }
     }
 
     /// `addresses`: what's as wide as an address and never counted with is taken to be one.
