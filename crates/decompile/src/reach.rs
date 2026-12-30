@@ -22,6 +22,9 @@ const FAR: i32 = 0x4000;
 /// By function or import slot, how many bytes from each argument are looked at or written.
 pub type Reach = BTreeMap<u32, BTreeMap<Place, i32>>;
 
+/// By function, the arguments it reads something behind; the others it only puts something there.
+pub type Reads = BTreeMap<u32, BTreeSet<Place>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Value {
     /// An argument and so many bytes.
@@ -82,6 +85,7 @@ impl Now {
 #[derive(Default)]
 struct Found {
     given: BTreeMap<Place, i32>,
+    reads: BTreeSet<Place>,
     rooms: BTreeMap<i32, i32>,
 }
 
@@ -103,6 +107,7 @@ struct Walk<'a> {
     p: &'a Program,
     shape: &'a Shape,
     reach: &'a Reach,
+    reads: &'a Reads,
     info: InstructionInfoFactory,
     found: Found,
 }
@@ -137,6 +142,11 @@ impl Walk<'_> {
                 k => now.slot(at + k),
             };
             self.found.note(v, *bytes);
+            if let Some(Value::Given(p, _)) = v
+                && self.reads.get(&to).is_none_or(|r| r.contains(place))
+            {
+                self.found.reads.insert(p);
+            }
         }
     }
 
@@ -162,12 +172,22 @@ impl Walk<'_> {
             for k in i.op_kinds() {
                 match k {
                     OpKind::MemoryESEDI => self.found.note(now.get(Register::EDI), bytes.saturating_mul(times)),
-                    OpKind::MemorySegESI => self.found.note(now.get(Register::ESI), bytes.saturating_mul(times)),
+                    OpKind::MemorySegESI => {
+                        let v = now.get(Register::ESI);
+                        self.found.note(v, bytes.saturating_mul(times));
+                        self.found.reads.extend(if let Some(Value::Given(p, _)) = v { Some(p) } else { None });
+                    }
                     _ => {}
                 }
             }
         } else if at.is_some_and(|v| matches!(v, Value::Given(..))) && i.mnemonic() != Mnemonic::Lea {
             self.found.note(at, bytes);
+            let writes = |m: &iced_x86::UsedMemory| matches!(m.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::NoMemAccess);
+            if let Some(Value::Given(p, _)) = at
+                && !self.info.info(i).used_memory().iter().all(writes)
+            {
+                self.found.reads.insert(p);
+            }
         }
         let from = |k: u32, now: &Now| match i.op_kind(k) {
             OpKind::Register if i.op_register(k) == Register::ESP => depth.map(Value::Frame),
@@ -349,16 +369,17 @@ pub fn copied(code: &[Instruction], shape: &Shape) -> BTreeMap<i32, i32> {
 
 /// Every function's reach, and the room behind the addresses in each one's frame, with what is known
 /// of the functions outside.
-pub fn find(p: &Program, shapes: &Shapes, outside: &Reach) -> (Reach, BTreeMap<u32, BTreeMap<i32, i32>>) {
+pub fn find(p: &Program, shapes: &Shapes, outside: &Reach) -> (Reach, Reads, BTreeMap<u32, BTreeMap<i32, i32>>) {
     let code: Vec<(&Function, Vec<Instruction>)> = p.functions.values().map(|f| (f, p.instructions(f))).collect();
     let (mut reach, mut rooms) = (outside.clone(), BTreeMap::new());
+    let mut reads: Reads = p.functions.keys().map(|e| (*e, BTreeSet::new())).collect();
     for _ in 0..8 {
         let mut changed = false;
         for (f, c) in &code {
             let Some(shape) = shapes.shapes.get(&f.entry) else { continue };
-            let mut w = Walk { p, shape, reach: &reach, info: InstructionInfoFactory::new(), found: Found::default() };
+            let mut w = Walk { p, shape, reach: &reach, reads: &reads, info: InstructionInfoFactory::new(), found: Found::default() };
             w.run(f, c);
-            let Found { mut given, rooms: r } = w.found;
+            let Found { mut given, reads: own, rooms: r } = w.found;
             if let Some(pr) = shapes.protos.get(&f.entry) {
                 given.retain(|k, _| match *k {
                     ECX => pr.ecx || pr.chosen & 2 != 0,
@@ -367,6 +388,10 @@ pub fn find(p: &Program, shapes: &Shapes, outside: &Reach) -> (Reach, BTreeMap<u
                 });
             }
             rooms.insert(f.entry, r);
+            if reads.get(&f.entry) != Some(&own) {
+                changed = true;
+                reads.insert(f.entry, own);
+            }
             if reach.get(&f.entry) != Some(&given) {
                 changed = true;
                 reach.insert(f.entry, given);
@@ -376,7 +401,7 @@ pub fn find(p: &Program, shapes: &Shapes, outside: &Reach) -> (Reach, BTreeMap<u
             break;
         }
     }
-    (reach, rooms)
+    (reach, reads, rooms)
 }
 
 /// A library file that comes with the program, read for what it exports.

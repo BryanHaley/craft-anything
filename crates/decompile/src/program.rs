@@ -151,7 +151,10 @@ impl Program {
                 let table = p.starts_table(&tables, next) || f.tables.range(..=next).next_back().is_some_and(|(t, n)| next < t + 4 * n);
                 let aligned = next.is_multiple_of(16) && p.image.read(next - 1, 1).is_some_and(|b| matches!(b[0], 0x90 | 0xcc | 0xc3));
                 let into = p.jumps_past(&f, limit).is_some_and(|t| t > next || !aligned);
-                if own || !(table || into || handlers.contains(&next)) {
+                // Code that runs on into it, as into the start of a loop that was put at a round address.
+                let goes_on = |i: &Instruction| matches!(i.flow_control(), FlowControl::Next | FlowControl::ConditionalBranch);
+                let falls = f.end == next && p.instructions(&f).last().is_some_and(goes_on);
+                if own || !(table || into || falls || handlers.contains(&next)) {
                     break;
                 }
                 k += 1;

@@ -2,11 +2,14 @@
 //! object goes in a new part of the program, and the original's function starts with a jump there.
 //! So everything written runs, whether it came out the same or not, and what it does can be compared.
 
+use crate::shape::{Gives, Proto};
 use crate::image::{text_at, u16_at, u32_at};
 use crate::score::address_in;
 use crate::split::Split;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+
+use iced_x86::Register;
 
 /// A program with functions of ours in it.
 #[derive(Debug, Default)]
@@ -14,6 +17,9 @@ pub struct Joined {
     pub program: Vec<u8>,
     /// Each function of ours, by the original's: where it starts, and where its object is.
     pub places: BTreeMap<u32, (u32, Range<u32>)>,
+    /// Where functions whose arguments go in registers of their compiler's choosing are called with
+    /// all of them on the stack, and which each is.
+    pub doors: BTreeMap<u32, u32>,
     /// Why others are still the original's.
     pub left: BTreeMap<u32, String>,
 }
@@ -42,6 +48,72 @@ struct Symbol {
     name: String,
     value: u32,
     section: i16,
+}
+
+fn number(r: Register) -> u8 {
+    r.number() as u8
+}
+
+/// `push [esp + n]` as often as there are words: each push brings the next one there.
+fn again(b: &mut Vec<u8>, words: u32, before: u32) {
+    for _ in 0..words {
+        b.extend([0xff, 0x74, 0x24, (4 * (before + words)) as u8]);
+    }
+}
+
+/// A call from `at`, where the code so far ends up.
+fn call(b: &mut Vec<u8>, at: u32, to: u32) {
+    let from = at + b.len() as u32 + 5;
+    b.push(0xe8);
+    b.extend(to.wrapping_sub(from).to_le_bytes());
+}
+
+fn back(b: &mut Vec<u8>, pops: u32) {
+    if pops == 0 {
+        b.push(0xc3);
+    } else {
+        b.push(0xc2);
+        b.extend((pops as u16).to_le_bytes());
+    }
+}
+
+/// Code at `at` that calls a function with its arguments in the registers it wants, having got all of
+/// them on the stack; `pops` when it takes them off.
+fn to_registers(p: &Proto, at: u32, to: u32, pops: bool) -> Vec<u8> {
+    let kept = [Register::EBX, Register::ESI, Register::EDI, Register::EBP];
+    let registers = p.chosen_registers();
+    let mut b: Vec<u8> = kept.iter().map(|r| 0x50 + number(*r)).collect();
+    let (saved, k) = (kept.len() as u32, registers.len() as u32);
+    again(&mut b, p.stack, saved + k);
+    for (j, r) in registers.iter().enumerate() {
+        b.extend([0x8b, 0x44 | number(*r) << 3, 0x24, (4 * (p.stack + saved + 1 + j as u32)) as u8]);
+    }
+    call(&mut b, at, to);
+    if p.pops == 0 && p.stack > 0 {
+        b.extend([0x83, 0xc4, (4 * p.stack) as u8]);
+    }
+    b.extend(kept.iter().rev().map(|r| 0x58 + number(*r)));
+    back(&mut b, if pops { 4 * (p.stack + k) } else { 0 });
+    b
+}
+
+/// Code at `at` that calls a function with all its arguments on the stack, having got some in
+/// registers. Those that call it may know which others it leaves alone.
+fn to_stack(p: &Proto, at: u32, to: u32, pops: bool) -> Vec<u8> {
+    let mut kept = vec![Register::ECX];
+    kept.extend((p.gives != Gives::Long).then_some(Register::EDX));
+    kept.extend((p.gives == Gives::Nothing).then_some(Register::EAX));
+    let registers = p.chosen_registers();
+    let mut b: Vec<u8> = kept.iter().map(|r| 0x50 + number(*r)).collect();
+    again(&mut b, p.stack, kept.len() as u32);
+    b.extend(registers.iter().rev().map(|r| 0x50 + number(*r)));
+    call(&mut b, at, to);
+    if !pops {
+        b.extend([0x83, 0xc4, (4 * (p.stack + registers.len() as u32)) as u8]);
+    }
+    b.extend(kept.iter().rev().map(|r| 0x58 + number(*r)));
+    back(&mut b, p.pops);
+    b
 }
 
 /// One object file, as it's put in the program.
@@ -84,6 +156,8 @@ impl<'a> Whole<'a> {
 /// The program's own names, turned round.
 struct Names {
     known: HashMap<String, u32>,
+    /// By function, where it's called with all its arguments on the stack.
+    doors: BTreeMap<u32, u32>,
 }
 
 impl Names {
@@ -97,7 +171,7 @@ impl Names {
             known.entry(n.clone()).or_insert(*at);
             known.entry(format!("_{n}")).or_insert(*at);
         }
-        Self { known }
+        Self { known, doors: BTreeMap::new() }
     }
 
     /// Where a name is, by what's known of the function that uses it first.
@@ -113,7 +187,8 @@ impl Names {
             let (plain, takes) = name.rsplit_once('@')?;
             takes.bytes().all(|c| c.is_ascii_digit()).then(|| self.known.get(plain).copied())?
         };
-        address_in(name).or_else(|| own.get(name).copied()).or_else(|| self.known.get(name).copied()).or_else(short)
+        let at = address_in(name).or_else(|| own.get(name).copied()).or_else(|| self.known.get(name).copied()).or_else(short)?;
+        Some(self.doors.get(&at).copied().unwrap_or(at))
     }
 }
 
@@ -131,14 +206,28 @@ pub fn join(s: &Split, file: &[u8], objects: &[(u32, Vec<u8>)]) -> Option<Joined
     }
     let end = s.program.image.sections.iter().map(|x| x.va + x.size.max(x.raw)).max()?;
     let start = end.next_multiple_of(step);
-    let names = Names::of(s);
+    let mut names = Names::of(s);
     let (mut new, mut left, mut jumps) = (Vec::new(), BTreeMap::new(), Vec::new());
+    let own = |e: &u32| s.shapes.protos.get(e).filter(|p| p.chosen != 0 && s.program.functions.contains_key(e));
+    for e in s.program.functions.keys() {
+        if let Some(p) = own(e) {
+            let at = start + new.len() as u32;
+            new.extend(to_registers(p, at, *e, p.pops > 0));
+            names.doors.insert(*e, at);
+        }
+    }
     for (entry, bytes) in objects {
         match put(s, &names, *entry, bytes, start + new.len() as u32) {
             Ok((more, to)) => {
                 let from = start + new.len() as u32;
                 new.extend(more);
-                jumps.push((*entry, to, from..start + new.len() as u32));
+                let object = from..start + new.len() as u32;
+                let mut enter = to;
+                if let Some(p) = own(entry) {
+                    enter = object.end;
+                    new.extend(to_stack(p, enter, to, p.pops > 0));
+                }
+                jumps.push((*entry, enter, to, object));
             }
             Err(why) => _ = left.insert(*entry, why),
         }
@@ -149,13 +238,13 @@ pub fn join(s: &Split, file: &[u8], objects: &[(u32, Vec<u8>)]) -> Option<Joined
     let at_file = |va: u32| s.program.image.sections.iter().find(|x| va >= x.va && va < x.va + x.raw).map(|x| (x.offset + va - x.va) as usize);
     let starts: BTreeSet<u32> = s.program.functions.keys().copied().collect();
     let mut places = BTreeMap::new();
-    for (entry, to, object) in jumps {
+    for (entry, enter, to, object) in jumps {
         let room = starts.range(entry + 1..).next().map_or(JUMP as u32, |n| n - entry);
         match at_file(entry).filter(|_| room >= JUMP as u32) {
             Some(o) => {
                 places.insert(entry, (to, object));
                 out[o] = 0xe9;
-                out[o + 1..o + JUMP].copy_from_slice(&to.wrapping_sub(entry + JUMP as u32).to_le_bytes());
+                out[o + 1..o + JUMP].copy_from_slice(&enter.wrapping_sub(entry + JUMP as u32).to_le_bytes());
             }
             None => _ = left.insert(entry, "no room for a jump".into()),
         }
@@ -178,7 +267,8 @@ pub fn join(s: &Split, file: &[u8], objects: &[(u32, Vec<u8>)]) -> Option<Joined
     out[header..header + 8].copy_from_slice(b".ours\0\0\0");
     out[pe + 6..pe + 8].copy_from_slice(&(count + 1).to_le_bytes());
     out.extend(new);
-    Some(Joined { program: out, places, left })
+    let doors = names.doors.iter().map(|(e, d)| (*d, *e)).collect();
+    Some(Joined { program: out, places, doors, left })
 }
 
 /// One object at an address: its bytes there, and where its function is.
@@ -228,7 +318,10 @@ fn put(s: &Split, names: &Names, entry: u32, bytes: &[u8], at: u32) -> Result<(V
             out[i..i + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
-    let y = o.symbols.values().find(|y| y.name == own_name && y.section > 0).ok_or("no function")?;
+    // One whose arguments are in registers is called by another, that has them all on the stack.
+    let mut all = o.symbols.values().filter(|y| y.section > 0 && y.name != own_name);
+    let calls = all.find(|y| y.name.contains("craft_calls_") && s.shapes.protos.get(&entry).is_some_and(|p| p.chosen != 0));
+    let y = calls.or_else(|| o.symbols.values().find(|y| y.name == own_name && y.section > 0)).ok_or("no function")?;
     let to = where_.get(&y.section).ok_or("the function is left out")? + y.value;
     Ok((out, to))
 }

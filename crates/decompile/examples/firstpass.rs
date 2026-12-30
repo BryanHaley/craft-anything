@@ -81,13 +81,17 @@ fn run_beside(s: &Split, program: &str, places: &str, file: &str) {
     let Some(image) = std::fs::read(program).ok().and_then(craft_anything_decompile::image::Image::pe) else { return eprintln!("{program} isn't a program") };
     let Some(own) = image.sections.last() else { return };
     let bytes = image.data.get(own.offset as usize..(own.offset + own.raw) as usize).unwrap_or_default().to_vec();
-    let known = std::sync::Arc::new(beside::Known::new(s, (own.va, bytes)));
-    let want: std::collections::BTreeSet<u32> = entries(s, file).into_iter().collect();
-    let made: Vec<beside::Made> = std::fs::read_to_string(places)
+    let lines: Vec<Vec<u32>> = std::fs::read_to_string(places)
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| {
-            let n: Vec<u32> = l.split_whitespace().filter_map(|w| u32::from_str_radix(w, 16).ok()).collect();
+        .map(|l| l.split_whitespace().filter_map(|w| u32::from_str_radix(w, 16).ok()).collect())
+        .collect();
+    let doors = lines.iter().filter_map(|l| if let [at, e] = l[..] { Some((at, e)) } else { None }).collect();
+    let known = std::sync::Arc::new(beside::Known::new(s, (own.va, bytes), doors));
+    let want: std::collections::BTreeSet<u32> = entries(s, file).into_iter().collect();
+    let made: Vec<beside::Made> = lines
+        .iter()
+        .filter_map(|n| {
             let [entry, at, from, to] = n[..] else { return None };
             want.contains(&entry).then_some(beside::Made { entry, at, object: from..to })
         })
@@ -318,7 +322,7 @@ fn behave(s: &Split, sources: &[(u32, String)]) -> BTreeMap<u32, (beside::Verdic
     let Some(image) = craft_anything_decompile::image::Image::pe(j.program) else { return BTreeMap::new() };
     let Some(own) = image.sections.last() else { return BTreeMap::new() };
     let bytes = image.data.get(own.offset as usize..(own.offset + own.raw) as usize).unwrap_or_default().to_vec();
-    let known = std::sync::Arc::new(beside::Known::new(s, (own.va, bytes)));
+    let known = std::sync::Arc::new(beside::Known::new(s, (own.va, bytes), j.doors));
     j.places
         .into_par_iter()
         .map(|(entry, (at, object))| {
@@ -371,7 +375,8 @@ fn join(s: &Split, dir: &Path, out: &Path, file: &str) {
         println!("{e:08x} {why}");
     }
     println!("{} of {} functions are ours", made.places.len(), s.own().len());
-    let places: String = made.places.iter().map(|(e, (at, o))| format!("{e:x} {at:x} {:x} {:x}\n", o.start, o.end)).collect();
+    let mut places: String = made.places.iter().map(|(e, (at, o))| format!("{e:x} {at:x} {:x} {:x}\n", o.start, o.end)).collect();
+    places.extend(made.doors.iter().map(|(at, e)| format!("{at:x} {e:x}\n")));
     if let Err(e) = std::fs::write(out, &made.program).and_then(|()| std::fs::write(out.with_extension("places"), places)) {
         eprintln!("{e}");
     }

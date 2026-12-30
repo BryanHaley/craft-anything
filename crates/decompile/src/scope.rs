@@ -1219,13 +1219,26 @@ fn apart(list: &mut [Stmt], k: usize, old: Var, new: Var) {
     }
     let to = list.iter().rposition(|s| *s == Stmt::Mark(k, false)).filter(|t| *t > up).unwrap_or(list.len());
     let mut part = list[from..to].to_vec();
-    each_expr_mut(&mut part, &mut |e| {
-        if let Expr::Local(v, _) = e
-            && *v == old
-        {
-            *v = new;
-        }
-    });
+    // Until something is put in the object, what's read there is still the argument.
+    let mut first = true;
+    for s in &mut part {
+        let puts = first && (hands_on(s, old) || matches!(s, Stmt::Store(_, Expr::Local(v, _), ..) if *v == old) || !s.bodies().is_empty());
+        let keeps = first && s.bodies().is_empty();
+        let mut one = vec![std::mem::replace(s, Stmt::Break)];
+        each_expr_mut(&mut one, &mut |e| match e {
+            Expr::Local(v, _) if *v == old => *v = new,
+            Expr::At(_, a) if keeps => {
+                if let Expr::Local(v, _) = &mut **a
+                    && *v == new
+                {
+                    *v = old;
+                }
+            }
+            _ => {}
+        });
+        *s = one.swap_remove(0);
+        first &= !puts;
+    }
     list[from..to].clone_from_slice(&part);
 }
 

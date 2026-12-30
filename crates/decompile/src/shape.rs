@@ -123,6 +123,8 @@ pub struct Shapes {
     pub bytes: BTreeSet<u32>,
     /// How far each function goes into what it's given ([`crate::reach`]).
     pub reach: crate::reach::Reach,
+    /// Which of its arguments each function reads something behind.
+    pub reads: crate::reach::Reads,
     /// The bytes there are at least from each place in each function's frame that a callee goes into.
     pub rooms: BTreeMap<u32, BTreeMap<i32, i32>>,
 }
@@ -534,7 +536,7 @@ impl Shapes {
             s.order(&code);
         }
         if p.visual && !p.object {
-            (s.reach, s.rooms) = crate::reach::find(p, &s, &outside);
+            (s.reach, s.reads, s.rooms) = crate::reach::find(p, &s, &outside);
         }
         s
     }

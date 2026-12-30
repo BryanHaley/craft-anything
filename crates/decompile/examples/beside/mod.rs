@@ -3,9 +3,9 @@
 //! noted, and gives back a number that depends only on how many there were. What each called, what
 //! it passed, what it left in memory and what it gave back is compared.
 
-use craft_anything_decompile::shape::{Gives, Proto, chosen_in, float_taken};
+use craft_anything_decompile::shape::{Gives, Proto, float_taken};
 use craft_anything_decompile::split::Split;
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
@@ -30,7 +30,9 @@ const STUB: u32 = END + 0x100;
 const HOLD: u32 = END + 0x800;
 /// What a call leaves in ecx.
 const LEFT: u32 = 0x5151_5151;
-const STEPS: usize = 30_000;
+const STEPS: usize = 60_000;
+/// The most instructions a function has that's run where it's called.
+const SMALL: usize = 24;
 pub const TRIALS: u32 = 12;
 
 /// How a call is made: words on the stack, bytes the callee takes off, ecx and edx used, the
@@ -52,12 +54,16 @@ struct Called {
     how: How,
     given: Vec<u32>,
     ecx: u32,
+    /// What each of `given` points at, as far as the function called goes into it, for those on the stack.
+    behind: Vec<Vec<u32>>,
 }
 
 struct State {
     own: Vec<Range<u32>>,
     /// The function, and where it is here.
     itself: (u32, u32),
+    /// Whether a call of itself is run: a compiler may have made a loop of the last one.
+    again: bool,
     split: Arc<Known>,
     /// The original's calls, where this is the other run.
     before: Option<Vec<Called>>,
@@ -80,11 +86,19 @@ pub struct Known {
     /// Words and callee's pops, and whether a fraction is taken, for calls through pointers.
     indirect: BTreeMap<u32, (u32, bool, bool)>,
     imports: BTreeSet<u32>,
+    /// How far each function goes into what it's given.
+    reach: craft_anything_decompile::reach::Reach,
+    reads: craft_anything_decompile::reach::Reads,
     /// Library code small enough to just run.
     runs: BTreeSet<u32>,
     functions: BTreeSet<u32>,
+    /// Functions of the program's own that are run as part of what calls them, and where they end: a
+    /// compiler may well have put one in place of the call.
+    small: BTreeMap<u32, u32>,
     sections: Vec<(u32, u32, Vec<u8>, bool)>,
     made: (u32, Vec<u8>),
+    /// Other places functions are called at.
+    doors: BTreeMap<u32, u32>,
 }
 
 /// Library functions that do sums or copy memory: whether one is called or put in place is for the compiler.
@@ -112,7 +126,7 @@ const PLAIN: &[&str] = &[
 ];
 
 impl Known {
-    pub fn new(s: &Split, made: (u32, Vec<u8>)) -> Self {
+    pub fn new(s: &Split, made: (u32, Vec<u8>), doors: BTreeMap<u32, u32>) -> Self {
         let p = &s.program;
         let mut indirect = BTreeMap::new();
         for f in p.functions.values() {
@@ -125,7 +139,14 @@ impl Known {
             }
         }
         let bare = |n: &str| n.trim_start_matches(['_', '@']).split('@').next().unwrap_or_default().to_string();
-        let runs = p.names.iter().filter(|(_, n)| PLAIN.iter().any(|w| bare(n).starts_with(w))).map(|(a, _)| *a).collect();
+        let mut runs: BTreeSet<u32> = p.names.iter().filter(|(_, n)| PLAIN.iter().any(|w| bare(n).starts_with(w))).map(|(a, _)| *a).collect();
+        // `cmp ecx, [cookie]; jne; ret`: an array of another type isn't looked after.
+        runs.extend(p.functions.values().filter(|f| {
+            let c = p.instructions(f);
+            c.len() < 6 && c.first().is_some_and(|i| i.mnemonic() == Mnemonic::Cmp && i.op0_register() == Register::ECX && i.memory_base() == Register::None && i.op1_kind() == OpKind::Memory)
+        }).map(|f| f.entry));
+        let short = |f: &&craft_anything_decompile::program::Function| p.instructions(f).len() <= SMALL && !p.never.contains(&f.entry) && !p.names.contains_key(&f.entry);
+        let small = p.functions.values().filter(short).map(|f| (f.entry, f.end)).collect();
         let image = &p.image;
         let sections = image
             .sections
@@ -134,6 +155,8 @@ impl Known {
             .collect();
         Self {
             protos: s.shapes.protos.clone(),
+            reach: s.shapes.reach.clone(),
+            reads: s.shapes.reads.clone(),
             writes: s.shapes.writes.clone(),
             sizes: s
                 .shapes
@@ -144,9 +167,11 @@ impl Known {
             indirect,
             imports: image.imports.keys().copied().collect(),
             runs,
+            small,
             functions: p.functions.keys().copied().collect(),
             sections,
             made,
+            doors,
         }
     }
 }
@@ -193,8 +218,8 @@ fn word(uc: &Emulator<'_>, at: u32) -> u32 {
     u32::from_le_bytes(b)
 }
 
-fn register(uc: &Emulator<'_>, r: Register) -> u32 {
-    let x = match r.full_register32() {
+fn number(r: Register) -> Option<X> {
+    Some(match r.full_register32() {
         Register::EAX => X::EAX,
         Register::ECX => X::ECX,
         Register::EDX => X::EDX,
@@ -203,9 +228,12 @@ fn register(uc: &Emulator<'_>, r: Register) -> u32 {
         Register::EBP => X::EBP,
         Register::ESI => X::ESI,
         Register::EDI => X::EDI,
-        _ => return 0,
-    };
-    uc.reg_read(x).unwrap_or(0) as u32
+        _ => return None,
+    })
+}
+
+fn register(uc: &Emulator<'_>, r: Register) -> u32 {
+    number(r).and_then(|x| uc.reg_read(x).ok()).unwrap_or(0) as u32
 }
 
 fn held(uc: &Emulator<'_>, i: &Instruction) -> u32 {
@@ -220,11 +248,34 @@ fn held(uc: &Emulator<'_>, i: &Instruction) -> u32 {
     }
 }
 
+/// The thread's list of handlers: nothing is ever on it, and what's put there is forgotten. Its address
+/// is no address here.
+fn thread(uc: &mut Emulator<'_>, i: &Instruction) {
+    let esp = register(uc, Register::ESP);
+    match i.mnemonic() {
+        Mnemonic::Mov => {
+            if let Some(r) = number(i.op0_register()).filter(|_| i.op0_kind() == OpKind::Register) {
+                let _ = uc.reg_write(r, 0);
+            }
+        }
+        Mnemonic::Push => {
+            let _ = uc.mem_write(u64::from(esp - 4), &[0; 4]);
+            let _ = uc.reg_write(X::ESP, u64::from(esp - 4));
+        }
+        Mnemonic::Pop => {
+            let _ = uc.reg_write(X::ESP, u64::from(esp + 4));
+        }
+        _ => return,
+    }
+    let _ = uc.reg_write(X::EIP, u64::from(i.next_ip32()));
+}
+
 /// Each instruction: one that leaves the function's own code for another's is a call.
 fn step(uc: &mut Emulator<'_>, at: u32) {
     let d = uc.get_data_mut();
     d.steps += 1;
-    if d.over || !d.own.iter().any(|r| r.contains(&at)) {
+    let within = |a: u32| d.split.small.range(..=a).next_back().is_some_and(|(_, end)| a < *end);
+    if d.over || !d.own.iter().any(|r| r.contains(&at)) && !within(at) {
         return;
     }
     let i = if let Some(i) = d.code.get(&at) {
@@ -236,6 +287,9 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
         uc.get_data_mut().code.insert(at, i);
         i
     };
+    if i.memory_segment() == Register::FS && i.op_kinds().any(|k| k == OpKind::Memory) {
+        return thread(uc, &i);
+    }
     let call = matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
     let jump = matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::ConditionalBranch);
     if !call && !jump {
@@ -243,14 +297,21 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
     }
     let to = held(uc, &i);
     let d = uc.get_data();
-    if d.own.iter().any(|r| r.contains(&to)) && !(call && d.itself.1 == to) || d.split.runs.contains(&to) {
+    if d.own.iter().any(|r| r.contains(&to)) && !(call && !d.again && d.itself.1 == to) || d.split.runs.contains(&to) {
         return;
     }
     if i.flow_control() == FlowControl::ConditionalBranch {
         // Taken out of the function, it's as good as a call; where it isn't, nothing happens here.
         return;
     }
-    let to = if to == d.itself.1 { d.itself.0 } else { to };
+    let small = |to: u32| {
+        let to = d.split.doors.get(&to).copied().unwrap_or(to);
+        d.split.small.contains_key(&to) && to != d.itself.0
+    };
+    if small(to) || d.split.small.range(..=at).next_back().is_some_and(|(from, end)| (*from..*end).contains(&at) && (*from..*end).contains(&to)) {
+        return;
+    }
+    let to = if to == d.itself.1 { d.itself.0 } else { d.split.doors.get(&to).copied().unwrap_or(to) };
     let known = d.split.clone();
     let k = d.calls.len();
     let trial = d.fill.trial;
@@ -260,7 +321,7 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
     let d = uc.get_data();
     let mut how = match known.protos.get(&to).filter(|_| known.imports.contains(&to) || known.functions.contains(&to)) {
         Some(p) => {
-            let mut registers: Vec<Register> = if p.chosen != 0 { chosen_in(p.chosen).collect() } else { Vec::new() };
+            let mut registers: Vec<Register> = p.chosen_registers();
             registers.extend(
                 [(p.ecx, Register::ECX), (p.edx, Register::EDX)].into_iter().filter(|r| r.0 && !registers.contains(&r.1)).map(|r| r.1).collect::<Vec<_>>(),
             );
@@ -283,12 +344,44 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
             }
         }
     }
-    let mut given: Vec<u32> = (0..how.words).map(|n| word(uc, args + 4 * n)).collect();
-    given.extend(how.registers.iter().map(|r| register(uc, *r)));
+    // What's made has no registers of its compiler's own choosing: those come first on the stack.
+    let own = known.protos.get(&to).filter(|p| d.before.is_some() && p.chosen != 0).map_or(0, |p| p.chosen_registers().len() as u32);
+    let mut given: Vec<u32> = (own..own + how.words).map(|n| word(uc, args + 4 * n)).collect();
+    if own > 0 {
+        given.extend((0..own).map(|n| word(uc, args + 4 * n)));
+    } else {
+        given.extend(how.registers.iter().map(|r| register(uc, *r)));
+    }
     let (pops, float, ends) = (how.pops, how.float, how.ends);
+    let (reach, reads) = (known.reach.get(&to), known.reads.get(&to));
+    let far = |n: usize| {
+        let place = if n < how.words as usize {
+            4 * n as i32 + 4
+        } else if how.registers[n - how.words as usize] == Register::ECX {
+            craft_anything_decompile::reach::ECX
+        } else {
+            craft_anything_decompile::reach::EDX
+        };
+        if reads.is_some_and(|r| !r.contains(&place)) {
+            return 0;
+        }
+        reach.and_then(|r| r.get(&place)).copied().unwrap_or(4).clamp(4, 256) as u32
+    };
+    // What it only puts something in has something then, the same in both.
+    for (n, a) in given.iter().enumerate().filter(|(_, a)| STACK.contains(a)) {
+        let place = if n < how.words as usize { Some(4 * n as i32 + 4) } else { None };
+        let Some(place) = place.or_else(|| (how.registers[n - how.words as usize] == Register::ECX).then_some(craft_anything_decompile::reach::ECX)) else { continue };
+        if reads.is_some_and(|r| !r.contains(&place))
+            && let Some(bytes) = reach.and_then(|r| r.get(&place))
+        {
+            let words = (0..*bytes as u32 / 4).flat_map(|o| Fill { trial }.word(0x7000_0000 + 0x400 * k as u32 + 4 * o).to_le_bytes()).collect::<Vec<_>>();
+            let _ = uc.mem_write(u64::from(*a), &words);
+        }
+    }
+    let behind = given.iter().enumerate().map(|(n, a)| if STACK.contains(a) { (0..far(n) / 4).map(|k| word(uc, a + 4 * k)).collect() } else { Vec::new() }).collect();
     let ecx = register(uc, Register::ECX);
     let d = uc.get_data_mut();
-    d.calls.push(Called { to, how, given, ecx });
+    d.calls.push(Called { to, how: how.clone(), given: given.clone(), ecx, behind });
     if ends || d.calls.len() > 400 {
         d.over = true;
         let _ = uc.emu_stop();
@@ -300,6 +393,9 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
         2 => SCRATCH + SIZE / 2 + 64 * (k as u32 % 16),
         _ => 7,
     };
+    // One that puts something where its first argument says and doesn't look there gives that place back.
+    let room = given.first().copied().filter(|a| how.words > 0 && STACK.contains(a) && if reach.is_some() { reads.is_some_and(|r| !r.contains(&4)) } else { how.loose });
+    let gives = room.unwrap_or(gives);
     let _ = uc.reg_write(X::EAX, u64::from(gives));
     // One that's looked into leaves what it doesn't use alone.
     let writes = known.writes.get(&to).copied().unwrap_or(u32::MAX);
@@ -320,6 +416,11 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
     }
 }
 
+/// What a local nobody set holds.
+fn unset(trial: u32) -> u32 {
+    [0, SCRATCH + SIZE / 2, 1, 0x4000_0000][trial as usize % 4]
+}
+
 struct Outcome {
     finished: bool,
     stopped: String,
@@ -335,10 +436,11 @@ struct Outcome {
     pages: BTreeMap<u32, Vec<u8>>,
 }
 
-fn run(known: &Arc<Known>, (entry, start): (u32, u32), own: Vec<Range<u32>>, fill: Fill, before: Option<Vec<Called>>) -> Option<Outcome> {
+fn run(known: &Arc<Known>, (entry, start, again): (u32, u32, bool), own: Vec<Range<u32>>, fill: Fill, before: Option<Vec<Called>>) -> Option<Outcome> {
     let state = State {
         own,
         itself: (entry, start),
+        again,
         split: known.clone(),
         before,
         calls: Vec::new(),
@@ -377,7 +479,7 @@ fn run(known: &Arc<Known>, (entry, start): (u32, u32), own: Vec<Range<u32>>, fil
     }
     uc.mem_map(u64::from(STACK.start), u64::from(STACK.end - STACK.start), Prot::ALL).ok()?;
     // A local nobody set reads the same wherever it is.
-    let unset = [0, SCRATCH + SIZE / 2, 1, 0x4000_0000][t as usize % 4];
+    let unset = unset(t);
     uc.mem_write(u64::from(STACK.start), &unset.to_le_bytes().repeat((TOP - STACK.start) as usize / 4)).ok()?;
     uc.mem_map(u64::from(END), u64::from(PAGE), Prot::ALL).ok()?;
     let mut stub = vec![0xd9, 0x05];
@@ -401,6 +503,21 @@ fn run(known: &Arc<Known>, (entry, start): (u32, u32), own: Vec<Range<u32>>, fil
     let mine = SCRATCH + SIZE / 4;
     for (k, r) in [X::ECX, X::EDX, X::EAX, X::EBX, X::ESI, X::EDI, X::EBP].into_iter().enumerate() {
         uc.reg_write(r, u64::from(if k == 0 { mine } else { argument(32 + k as u32) })).ok()?;
+    }
+    if let Some(p) = known.protos.get(&entry).filter(|p| p.chosen != 0) {
+        // The same in the original's registers, and first on the stack of what's made.
+        let own = p.chosen_registers();
+        for (k, r) in own.iter().enumerate() {
+            let v = argument(24 + k as u32);
+            if start == entry {
+                uc.reg_write(number(*r)?, u64::from(v)).ok()?;
+            } else {
+                uc.mem_write(u64::from(TOP + 4 * (k as u32 + 1)), &v.to_le_bytes()).ok()?;
+            }
+        }
+        for k in (0..16).filter(|_| start != entry) {
+            uc.mem_write(u64::from(TOP + 4 * (own.len() as u32 + k + 1)), &argument(k).to_le_bytes()).ok()?;
+        }
     }
     uc.reg_write(X::ESP, u64::from(TOP)).ok()?;
     let saved = |uc: &Emulator<'_>| [Register::EBX, Register::ESI, Register::EDI, Register::EBP].map(|r| register(uc, r));
@@ -487,19 +604,42 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
     let Some(f) = s.program.functions.get(&m.entry) else { return (Verdict::Unknown, 0, String::new()) };
     let gives = s.shapes.protos.get(&m.entry).map_or(Gives::Nothing, |p| p.gives);
     let whole = f.entry..f.end;
+    let first = s.program.instructions(f).iter().filter(|i| i.is_call_near() && i.near_branch32() == m.entry).count();
+    let code = known.made.1.get((m.at - known.made.0) as usize..(m.object.end - known.made.0) as usize).unwrap_or_default();
+    let second = Decoder::with_ip(32, code, u64::from(m.at), DecoderOptions::NONE).into_iter().filter(|i| i.is_call_near() && i.near_branch32() == m.at).count();
+    let again = first != second;
     let (mut doubt, mut ran) = (None, 0);
     for trial in 0..TRIALS {
         let fill = Fill { trial };
-        let Some(x) = run(known, (m.entry, m.entry), Vec::from([whole.clone()]), fill, None) else { continue };
-        let Some(y) = run(known, (m.entry, m.at), vec![m.at..m.object.end, m.object.start..m.at], fill, Some(x.calls.clone())) else { continue };
+        let Some(x) = run(known, (m.entry, m.entry, again), Vec::from([whole.clone()]), fill, None) else { continue };
+        let Some(y) = run(known, (m.entry, m.at, again), vec![m.at..m.object.end, m.object.start..m.at], fill, Some(x.calls.clone())) else { continue };
         let mut places = BTreeMap::new();
-        let bad = |w: String| (Verdict::Different, trial, format!("trial {trial}: {w}"));
+        let list = |c: &[Called]| -> String {
+            let one = |c: &Called| format!("{:x}({})", c.to, c.given.iter().map(|g| format!("{g:x}")).collect::<Vec<_>>().join(","));
+            c.iter().map(one).collect::<Vec<_>>().join(" ")
+        };
+        let calls = if std::env::var_os("CALLS").is_some() { format!("\n  was  {}\n  made {}", list(&x.calls), list(&y.calls)) } else { String::new() };
+        let bad = |w: String| (Verdict::Different, trial, format!("trial {trial}: {w}{calls}"));
         // What's called, and with what, as far as both got.
         for (k, (a, b)) in x.calls.iter().zip(&y.calls).enumerate() {
             for (n, (p, q)) in a.given.iter().zip(&b.given).enumerate() {
                 // What the last call left in a register is nobody's argument.
                 let left = [LEFT, LEFT & 0xff, LEFT & 0xffff].contains(p) || p >> 8 == LEFT >> 8;
                 // What's above a small argument is whatever was there.
+                let (p, q) = (*p, *q);
+                if STACK.contains(&p) && STACK.contains(&q) {
+                    let unset = unset(trial);
+                    let same = a.behind[n].iter().zip(&b.behind[n]).all(|(x, y)| x == y || floats(*x, *y) || STACK.contains(x) && STACK.contains(y) || like(known, &mut BTreeMap::new(), *x, *y));
+                    if like(known, &mut places, p, q) || same {
+                        // What's there and wasn't put there here may be left from something else.
+                        if !same && a.behind[n].iter().zip(&b.behind[n]).any(|(x, y)| x != y && *x != unset && *y == unset) {
+                            doubt.get_or_insert(format!("call {k} of {:x}: what argument {n} is the address of isn't set", a.to));
+                        }
+                        places.insert(p, q);
+                        continue;
+                    }
+                }
+                let (p, q) = (&p, &q);
                 let small = known.sizes.get(&(a.to, n as u32)).filter(|_| (n as u32) < a.how.words).map_or(u32::MAX, |b| (1 << (8 * b)) - 1);
                 if !left && *p & small != *q & small && !like(known, &mut places, *p, *q) {
                     let what = format!("call {k} of {:x}: argument {n} is {q:x} for {p:x}", a.to);

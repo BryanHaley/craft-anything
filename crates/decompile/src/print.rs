@@ -1391,7 +1391,8 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(self.out, "struct E{k} {{\n    int w[1];");
                 let from = self.out.len();
                 self.destructor(&format!("E{k}"), t);
-                let own = self.out.split_off(from).replace("(int)this", &format!("((int)this - {off})"));
+                let whole = format!("((int)this - {off})");
+                let own = self.out.split_off(from).replace("(int)this", &whole).replace("*)this)", &format!("*){whole})"));
                 let _ = writeln!(self.out, "{own}}};\nstruct T{k} {{\n    int w[{}];\n    E{k} e;", off / 4);
                 if bytes / 4 > off / 4 + 1 {
                     let _ = writeln!(self.out, "    int z[{}];", bytes / 4 - off / 4 - 1);
@@ -2133,7 +2134,14 @@ impl<'a> Printer<'a> {
                     self.body(body, depth + 1);
                     let text = self.out.split_off(from);
                     let name = format!("&{object}");
-                    let whole = |i: &usize| !text[i + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric());
+                    let whole = |i: &usize| !text[i + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.');
+                    // By its address, or a member of it.
+                    let (alone, after) = (|c: char| c.is_ascii_alphanumeric() || c == '_', format!("{object}."));
+                    if let Some(i) = text.match_indices(&after).map(|m| m.0).find(|i| !text[..*i].ends_with(alone)) {
+                        self.out.push_str(&format!("{}T{k}({args}){}", &text[..i], &text[i + object.len()..]));
+                        self.line(depth, "}");
+                        return;
+                    }
                     if let Some(i) = text.match_indices(&name).map(|m| m.0).find(whole) {
                         self.out.push_str(&format!("{}T{k}({args}).at(){}", &text[..i], &text[i + name.len()..]));
                         self.line(depth, "}");

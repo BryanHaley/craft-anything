@@ -1333,6 +1333,8 @@ impl<'a> Raise<'a> {
             Kind::Load if self.choices.habits.rooms && self.read_both_ways(id) => false,
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) if self.choices.habits.rooms && self.signed_for_nothing(id) => true,
             Kind::Gave(_) if self.s.step > 1 && self.s.variables.contains(&id) => true,
+            // Both halves of a long number are wanted, each by itself: it's kept whole.
+            Kind::Gave(l) if self.other_half(id).is_some() => *l == Loc::Reg(self.s.regs.eax),
             // A number read into a whole register was one in the source.
             Kind::Load if points.len() < 2 && self.widened(id).is_some() => false,
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) if points.len() < 2 && self.widened(self.s.resolve(n.ins[0])) == Some(id) => {
@@ -2565,6 +2567,9 @@ impl<'a> Raise<'a> {
     }
 
     fn var_type(&self, all: &[Id]) -> Ty {
+        if all.iter().any(|m| matches!(self.s.nodes[*m as usize].kind, Kind::Gave(_)) && self.other_half(*m).is_some()) {
+            return Ty::Int(8, true);
+        }
         let size = all.first().map_or(4, |m| self.s.nodes[*m as usize].size);
         if all.iter().any(|m| self.floats.contains(m)) {
             if size == 8 {
@@ -2847,7 +2852,8 @@ impl<'a> Raise<'a> {
                 .memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, !self.unsigned.contains(&id) && !self.above_is_zero(n)) }),
             Kind::Gave(l) => {
                 let c = self.node(n.ins[0]);
-                let e = self.call(c);
+                let whole = self.other_half(id).and_then(|o| self.named[o as usize]).filter(|_| *l == Loc::Reg(self.s.regs.edx));
+                let e = whole.map_or_else(|| self.call(c), Expr::Var);
                 if *l == Loc::Reg(self.s.regs.edx) { Expr::bin(Bin::Shr, e, Expr::num(32)) } else { e }
             }
             Kind::Call(_) => self.call(n),
@@ -4063,6 +4069,20 @@ impl<'a> Raise<'a> {
         !loads(false).is_disjoint(&loads(true))
     }
 
+    /// Of a call that gives a long number whose halves are each put somewhere by themselves, the half
+    /// that isn't this.
+    fn other_half(&self, id: Id) -> Option<Id> {
+        let n = self.node(id);
+        let Kind::Call(c) = &self.node(*n.ins.first()?).kind else { return None };
+        if !self.p.visual || self.p.object || c.proto.gives != Gives::Long {
+            return None;
+        }
+        let half = |k: &usize| self.live[*k] && matches!(self.s.nodes[*k].kind, Kind::Gave(_)) && self.s.nodes[*k].ins == n.ins && *k as Id != id;
+        let other = (0..self.s.nodes.len()).find(half)?;
+        let stored = |k: usize| self.users[k].iter().any(|u| matches!(u, User::Node(s) if self.node(*s).kind == Kind::Store));
+        (stored(other) && stored(id as usize)).then_some(other as Id)
+    }
+
     fn long(&self, eax: Id, edx: Id) -> Expr {
         let (lo, hi) = (self.node(eax), self.node(edx));
         if lo.size == 8 {
@@ -4094,7 +4114,7 @@ impl<'a> Raise<'a> {
                 self.live[p] && self.named[p] == Some(v) && n.ins.get(k + extra).is_some_and(|i| self.named[*i as usize] == Some(v))
             })
         };
-        if self.s.apart && self.s.blocks[b].succs.iter().any(|s| *s != to && stays(s)) {
+        if self.s.blocks[b].succs.iter().any(|s| *s != to && stays(s)) {
             return true;
         }
         self.named.iter().enumerate().any(|(id, n)| {
