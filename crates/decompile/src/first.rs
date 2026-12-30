@@ -159,6 +159,7 @@ pub fn first_pass(
     keep_flags: bool,
     tell: &dyn Fn(usize, usize, usize) -> bool,
 ) -> Result<Report, String> {
+    s.studied.know_objects();
     let start = Instant::now();
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let flags = if keep_flags { Vec::new() } else { probe(s) };

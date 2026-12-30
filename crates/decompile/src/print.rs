@@ -63,6 +63,8 @@ struct Printer<'a> {
     scalars: BTreeMap<u32, Ty>,
     /// The constructor of a class between the function's and its parent, and where its members end.
     unseen: Option<(String, i32)>,
+    /// Library functions called here with fewer arguments than they take.
+    unlike: BTreeSet<u32>,
     /// The structure that the class being written is built on.
     built: Option<usize>,
     /// Where the destructors are of classes nobody knows, for a `delete` of one.
@@ -113,10 +115,21 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         scalars: BTreeMap::new(),
         unseen: None,
         built: None,
+        unlike: BTreeSet::new(),
         ended: RefCell::default(),
     };
     for s in pr.sources() {
         pr.vars.insert(s.entry, t.locals(s));
+        if pr.linked() {
+            each_expr(&s.body, &mut |e| {
+                if let Expr::Call(c) = e
+                    && let Who::At { at, .. } = &c.who
+                    && p.known.get(at).is_some_and(|k| c.args.len() < k.takes(4).len())
+                {
+                    pr.unlike.insert(*at);
+                }
+            });
+        }
     }
     if l.short {
         pr.strides = if !l.far { short::strides(s, t, &pr.vars) } else { BTreeMap::new() };
@@ -470,11 +483,16 @@ impl<'a> Printer<'a> {
         for a in &apart {
             let _ = writeln!(o, "{a}");
         }
-        for k in decls.keys().map(|d| d.0).chain(code.iter().copied()).collect::<BTreeSet<_>>().iter().filter_map(|a| self.p.known.get(a)) {
+        for k in decls.keys().map(|d| d.0).chain(code.iter().copied()).collect::<BTreeSet<_>>().iter().filter_map(|a| self.known(a)) {
             if !KNOWN.iter().any(|n| n.0 == k.name && named.contains(n.0)) {
                 // One that never comes back has to say so where the compiler doesn't know it.
-                let never = decls.iter().any(|d| !d.1.returns && self.p.known.get(&d.0.0) == Some(k));
+                let never = decls.iter().any(|d| !d.1.returns && self.known(&d.0.0) == Some(k));
                 let (before, after) = if never { self.l.never } else { ("", "") };
+                if self.linked() {
+                    // The library is C's, and says the same of what's thrown as a function of the program's.
+                    o.push_str(self.l.linkage());
+                    o.push_str(self.quiet());
+                }
                 let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, self.l.attributes));
             }
         }
@@ -491,7 +509,8 @@ impl<'a> Printer<'a> {
             self.tables.retain(|t| cast.contains(t));
         }
         let several = |k: u32| decls.keys().filter(|d| d.0 == k).count() > 1;
-        for (key, c) in decls.iter().filter(|d| d.0.0 != self.s.entry && !self.p.known.contains_key(&d.0.0)) {
+        let library: BTreeSet<u32> = decls.keys().map(|d| d.0).filter(|a| self.known(a).is_some()).collect();
+        for (key, c) in decls.iter().filter(|d| d.0.0 != self.s.entry && !library.contains(&d.0.0)) {
             let k = &key.0;
             if let Some(prefix) = self.l.habits.bare.filter(|_| several(*k)) {
                 let types = self.args.get(key).cloned().unwrap_or_default();
@@ -554,7 +573,7 @@ impl<'a> Printer<'a> {
             members.push_str(making.get(own).filter(|_| !self.made.values().any(|m| m.2 == *own)).map_or("", |m| m));
         }
         let plain = |f: u32| decls.iter().any(|d| d.0.0 == f && matches!(d.1, Call { who: Who::At { member: false, .. } | Who::Import { .. }, .. }));
-        for f in code.iter().filter(|f| !plain(**f) && **f != self.s.entry && !self.p.known.contains_key(f)) {
+        for f in code.iter().filter(|f| !plain(**f) && **f != self.s.entry && self.known(f).is_none()) {
             let ours = if self.p.near.contains(f) { self.l.ours } else { "" };
             let _ = writeln!(o, "{}{}void {}({}){ours};", self.linkage(*f), self.owned(*f), function_name(*f), if self.l.plus { "..." } else { "" });
         }
@@ -647,7 +666,7 @@ impl<'a> Printer<'a> {
 
     /// What a function is called in the source.
     fn name_of(&self, a: u32) -> String {
-        self.p.known.get(&a).map_or_else(|| function_name(a), |k| k.name.to_string())
+        self.known(&a).map_or_else(|| function_name(a), |k| k.name.to_string())
     }
 
     /// Whether only `static` gives a function the convention it has.
@@ -656,6 +675,11 @@ impl<'a> Printer<'a> {
     }
 
     /// What's written before a function for the registers it takes arguments in.
+    /// What's known of a library function, unless it's called here in a way that can't be.
+    fn known(&self, a: &u32) -> Option<&crate::library::Known> {
+        self.p.known.get(a).filter(|_| !self.unlike.contains(a))
+    }
+
     fn owned(&self, a: u32) -> String {
         self.p.own.get(&a).map_or_else(String::new, |o| self.l.owned(o.0, o.1))
     }
@@ -694,7 +718,7 @@ impl<'a> Printer<'a> {
         let k = self.points(&Expr::Local(v, 0))?;
         let l = self.layout(k)?;
         // One of a class declared as such would be made and ended by the compiler too.
-        if self.making || b % self.l.int() != 0 || l.plain.is_some() || l.class.is_some() || self.thing(v).is_some() {
+        if self.making && !self.within.contains(&v) || b % self.l.int() != 0 || l.plain.is_some() || l.class.is_some() || self.thing(v).is_some() {
             return None;
         }
         if self.strides.get(&k).copied().unwrap_or_else(|| l.size()) == b as i32 {
@@ -758,7 +782,7 @@ impl<'a> Printer<'a> {
         if !self.linked() || t.many.is_some() {
             return None;
         }
-        let fits = |l: &usize| self.layout(*l).is_some_and(|x| x.plain.is_none() && x.size() == bytes as i32 && !x.name.is_empty());
+        let fits = |l: &usize| self.layout(*l).is_some_and(|x| x.plain.is_none() && x.size() <= bytes as i32 && !x.name.is_empty());
         let found = match t.at {
             Where::Local(v) => self.vars.get(&self.s.entry)?.0.get(&v).copied(),
             Where::Member(off) => {
@@ -1171,6 +1195,10 @@ impl<'a> Printer<'a> {
                 self.built = Some(l);
                 let on = self.full(l);
                 let _ = writeln!(self.out, "struct T{k} : {on} {{");
+                let more = bytes as i32 - self.layout(l).map_or(0, Layout::size);
+                if more > 0 {
+                    let _ = writeln!(self.out, "    int w[{}];", more / 4);
+                }
             } else {
                 let _ = writeln!(self.out, "struct T{k} {{\n    int w[{}];", bytes.div_ceil(4).max(1));
             }
@@ -1921,6 +1949,14 @@ impl<'a> Printer<'a> {
         {
             return Some(s);
         }
+        if self.linked()
+            && let Expr::Call(c) = e
+            && let Who::At { at, .. } = &c.who
+            && self.known(at).is_some_and(|k| k.gives(4) == crate::shape::Gives::Nothing)
+        {
+            // What was left where a result goes is nobody's.
+            return Some(self.call(c));
+        }
         let value = self.declared(*v).map_or_else(|| self.as_type(e, t), |l| self.ptr(e, l, 0));
         Some(format!("{} = {value}", self.var(*v)))
     }
@@ -2240,7 +2276,7 @@ impl<'a> Printer<'a> {
                 _ => self.e(x, rank),
             },
             Expr::Call(c) => match &c.who {
-                Who::At { at, .. } if self.p.known.get(at).is_some_and(|k| k.gives_pointer()) || self.gives(*at, c.gives).is_some() => {
+                Who::At { at, .. } if self.known(at).is_some_and(|k| k.gives_pointer()) || self.gives(*at, c.gives).is_some() => {
                     wrap(format!("({word}){}", self.call(c)), 11)
                 }
                 // Used as a number, as everything is here.
@@ -2283,12 +2319,20 @@ impl<'a> Printer<'a> {
         let types = key(&c.who).and_then(|k| if made { self.made.get(&k).map(|m| &m.1) } else { self.args.get(&(k, self.arity(c))) });
         let one = |k: usize, a: &Expr| {
             if let Who::At { at, .. } = &c.who
-                && let Some(known) = self.p.known.get(at)
+                && let Some(known) = self.known(at)
             {
                 // Where addresses are far, near data's become so by themselves.
                 let a = if let (Expr::Cast(Ty::Far, x), true) = (a, self.l.far) { &**x } else { a };
                 return match (known.pointer(k), a) {
                     (Some(_), Expr::Text(s, _)) => quoted(s, self.l.returns),
+                    (Some(p), a) if self.linked() && !self.ty(a).is_float() => {
+                        let own = self.points(a).map(|l| self.star(l));
+                        match (p, own) {
+                            ("void *" | "const void *", _) => self.any_pointer(a),
+                            ("char *" | "const char *", Some(t)) if t == "char*" => self.ptr(a, self.points(a).unwrap_or(0), 0),
+                            _ => format!("({p}){}", self.loose(a)),
+                        }
+                    }
                     (Some(p), a) if self.l.wide && !self.ty(a).is_float() => format!("({p}){}", self.unmade(a)),
                     (Some(p), a) => format!("({p}){}", self.tight(a)),
                     (None, a) => self.as_type(a, known.takes(self.l.word().size()).get(k).copied().unwrap_or_else(|| self.arg_type(a))),

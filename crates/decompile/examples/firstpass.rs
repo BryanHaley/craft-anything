@@ -17,10 +17,13 @@ use std::path::Path;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
-    let split = Split::open(Path::new(arg(0))).unwrap_or_else(|e| {
+    let mut split = Split::open(Path::new(arg(0))).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
+    if matches!(arg(1), "show" | "shows" | "write" | "search" | "ssa" | "fronted" | "hybrid") {
+        split.studied.know_objects();
+    }
     match arg(1) {
         "list" => list(&split),
         "cover" => {

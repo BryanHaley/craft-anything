@@ -203,15 +203,24 @@ impl Graph {
     }
 
     /// Whether one is somewhere inside another.
-    fn has(&self, whole: usize, part: usize, depth: u32) -> bool {
-        let (whole, part) = (self.find(whole), self.find(part));
-        whole == part || depth > 0 && self.nodes[whole].parts.values().any(|x| self.has(*x, part, depth - 1))
+    fn has(&self, whole: usize, part: usize) -> bool {
+        let part = self.find(part);
+        let (mut todo, mut seen) = (vec![self.find(whole)], BTreeSet::new());
+        while let Some(i) = todo.pop() {
+            if i == part {
+                return true;
+            }
+            if seen.insert(i) {
+                todo.extend(self.nodes[i].parts.values().map(|x| self.find(*x)));
+            }
+        }
+        false
     }
 
     /// `part` is in `whole`, so far from its start.
     pub(super) fn put(&mut self, whole: usize, at: i32, part: usize) {
         let (whole, part) = (self.find(whole), self.find(part));
-        if at < 0 || at >= 0x10000 || whole == part || self.has(part, whole, 12) {
+        if at < 0 || at >= 0x10000 || whole == part || self.has(part, whole) {
             return;
         }
         if self.nodes[whole].room.is_some_and(|n| at >= n) {
@@ -219,7 +228,7 @@ impl Graph {
         }
         match self.nodes[whole].parts.get(&at).copied() {
             Some(have) => {
-                if !self.has(have, part, 12) && !self.has(part, have, 12) {
+                if !self.has(have, part) && !self.has(part, have) {
                     self.join(have, part);
                     // The one that has the other at its start is the whole of the two.
                     if self.find(have) != self.find(part) {
@@ -229,7 +238,7 @@ impl Graph {
                             self.nodes[big].parts.insert(0, small);
                         }
                     }
-                } else if self.has(part, have, 12) {
+                } else if self.has(part, have) {
                     self.nodes[whole].parts.insert(at, part);
                 }
             }
@@ -241,19 +250,24 @@ impl Graph {
 
     /// How many bytes one has.
     pub(super) fn size(&self, i: usize) -> i32 {
-        self.size_within(i, 12)
+        self.size_within(self.find(i), &mut HashMap::new())
     }
 
-    fn size_within(&self, i: usize, depth: u32) -> i32 {
-        let n = &self.nodes[self.find(i)];
-        if let Some(room) = n.room {
+    /// `known` has what's worked out already, and nothing for what's being worked out.
+    fn size_within(&self, i: usize, known: &mut HashMap<usize, i32>) -> i32 {
+        let n = &self.nodes[i];
+        if let Some(room) = n.room.or_else(|| known.get(&i).copied()) {
             return room;
         }
-        let parts = if depth == 0 { 0 } else { n.parts.iter().map(|(k, x)| k + self.size_within(*x, depth - 1)).max().unwrap_or(0) };
-        let far = n.uses.keys().map(|(k, t)| k + t.bytes(self.short) as i32).max().unwrap_or(0);
-        let whole = far.max(parts).max(1);
+        known.insert(i, 1);
+        let mut whole = n.uses.keys().map(|(k, t)| k + t.bytes(self.short) as i32).max().unwrap_or(0).max(1);
+        for (k, x) in &n.parts {
+            whole = whole.max(k + self.size_within(self.find(*x), known));
+        }
         // One with a word in it has whole words.
-        if whole >= 4 { (whole + 3) / 4 * 4 } else { whole }
+        let whole = if whole >= 4 { (whole + 3) / 4 * 4 } else { whole };
+        known.insert(i, whole);
+        whole
     }
 
     /// Settle which parts there are: none that reaches into another or past the end of what it's

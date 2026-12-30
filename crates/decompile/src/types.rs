@@ -46,6 +46,8 @@ struct Node {
     room: Option<i32>,
     /// Objects of another class in it, by where.
     parts: BTreeMap<i32, usize>,
+    /// Something is called on it: it's a class, whatever is known of its members.
+    called: bool,
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +142,7 @@ impl Graph {
             self.nodes[a].number |= old.number;
             self.nodes[a].counts |= old.counts;
             self.nodes[a].marks.extend(old.marks);
+            self.nodes[a].called |= old.called;
             self.nodes[a].room = match (self.nodes[a].room, old.room) {
                 (Some(x), Some(y)) => Some(x.min(y)),
                 (x, y) => x.or(y),
@@ -438,6 +441,7 @@ impl Types {
         let mut inner: Vec<(usize, usize, i32)> = Vec::new();
         let linked = p.visual && !p.object;
         let mut callers: HashMap<u32, u32> = HashMap::new();
+        let mut outside: BTreeSet<u32> = BTreeSet::new();
         let mut tables: BTreeSet<u32> = BTreeSet::new();
         for s in sources {
             let mut stores: Vec<(usize, u32)> = Vec::new();
@@ -493,6 +497,9 @@ impl Types {
                 Stmt::Set(v, e) => {
                     let b = g.of(e, s, &own);
                     let a = g.of(&Expr::Var(*v), s, &own);
+                    if let (true, Some((x, 0)), Some((y, off @ 1..))) = (linked, a, b) {
+                        inner.push((x, y, off));
+                    }
                     same(&mut inside, a, b);
                 }
                 Stmt::Store(t, a, e, _) => {
@@ -531,9 +538,17 @@ impl Types {
                 }
                 Expr::Call(c) => {
                     let Some(at) = callee(c) else { return };
+                    if linked && matches!(c.who, Who::At { member: true, .. }) {
+                        let i = g.id(Term::Arg(at, 0));
+                        let i = g.find(i);
+                        g.nodes[i].called = true;
+                        if !own.contains(&at) {
+                            outside.insert(at);
+                        }
+                    }
                     *callers.entry(at).or_default() += 1;
                     for (k, a) in c.args.iter().enumerate() {
-                        if through.contains(&(at, k as u32)) {
+                        if through.contains(&(at, k as u32)) || k == 0 && outside.contains(&at) {
                             let (x, y) = (g.id(Term::Arg(at, k as u32)), g.of(a, s, &own));
                             match y {
                                 Some((y, 0)) => calls.push((at, k, x, y, s.entry)),
@@ -589,7 +604,7 @@ impl Types {
             for (part, whole, at) in inner {
                 let i = g.find(part);
                 // A lone number is a member like any other.
-                if g.nodes[i].uses.len() + g.nodes[i].holds.len() + g.nodes[i].parts.len() > 1 || g.nodes[i].room.is_some() {
+                if g.nodes[i].uses.len() + g.nodes[i].holds.len() + g.nodes[i].parts.len() > 1 || g.nodes[i].room.is_some() || g.nodes[i].called {
                     g.put(whole, at, part);
                 }
             }
@@ -650,13 +665,13 @@ impl Types {
                 });
             }
         }
-        let mut out = Self::frozen(&g, sources, p.wide);
+        let mut out = Self::frozen(&g, sources, p.wide, &outside);
         // The search for 32-bit Visual C++ types a function's own variables by itself.
         if !p.plain {
             out.plain.clear();
         }
         if p.visual && !p.object {
-            out.passed(sources);
+            out.passed(p, sources);
         }
         if given.values().any(|g| *g) {
             let l = out.layouts.len();
@@ -668,7 +683,7 @@ impl Types {
 
     /// Arguments that calls give addresses, where nothing says of what: any address will do, or
     /// one of characters where some call gives it a text.
-    fn passed(&mut self, sources: &[Source]) {
+    fn passed(&mut self, p: &Program, sources: &[Source]) {
         #[derive(Default)]
         struct Given {
             text: bool,
@@ -717,20 +732,32 @@ impl Types {
         for ty in [Ty::Void, Ty::Int(1, true)] {
             self.layouts.push(Layout { plain: Some(ty), ..Layout::bytes() });
         }
-        for (k, g) in all.into_iter().filter(|(_, g)| (g.text || g.address) && !g.number) {
-            self.args.entry(k).or_insert(any + usize::from(g.text));
+        // A library's says itself.
+        let named: BTreeMap<u32, (u32, Vec<Option<bool>>)> = p
+            .names
+            .iter()
+            .filter_map(|(at, n)| Some((*at, (u32::from(crate::mangled::proto(n)?.ecx), crate::mangled::addresses(n)?))))
+            .collect();
+        for (k, g) in all {
+            if let Some((object, takes)) = named.get(&k.0).filter(|n| k.1 >= n.0) {
+                if let Some(Some(text)) = takes.get((k.1 - object) as usize) {
+                    self.args.insert(k, any + usize::from(*text));
+                }
+            } else if (g.text || g.address) && !g.number {
+                self.args.entry(k).or_insert(any + usize::from(g.text));
+            }
         }
     }
 
     /// `addresses`: what's as wide as an address and never counted with is taken to be one.
-    fn frozen(g: &Graph, sources: &[Source], addresses: bool) -> Self {
+    fn frozen(g: &Graph, sources: &[Source], addresses: bool, outside: &BTreeSet<u32>) -> Self {
         let mut out = Self { word: g.word, short: g.short, ..Self::default() };
         // Each class goes by its first member's address, a structure by the first that points to it.
         let mut names: BTreeMap<usize, (bool, u32)> = BTreeMap::new();
-        for s in sources.iter().filter(|s| s.member) {
-            if let Some(i) = g.ids.get(&Term::Arg(s.entry, 0)) {
-                let n = names.entry(g.find(*i)).or_insert((true, s.entry));
-                n.1 = n.1.min(s.entry);
+        for entry in sources.iter().filter(|s| s.member).map(|s| s.entry).chain(outside.iter().copied()) {
+            if let Some(i) = g.ids.get(&Term::Arg(entry, 0)) {
+                let n = names.entry(g.find(*i)).or_insert((true, entry));
+                n.1 = n.1.min(entry);
             }
         }
         let mut order: Vec<(&Term, usize)> = g.ids.iter().map(|(t, i)| (t, g.find(*i))).collect();
@@ -747,7 +774,8 @@ impl Types {
                 index.insert(i, out.layouts.len());
                 out.layouts.push(bytes.clone());
             }
-            if g.find(i) != i || g.nodes[i].uses.is_empty() && g.nodes[i].parts.is_empty() {
+            let known = g.apart && (g.nodes[i].called || names.get(&i).is_some_and(|n| n.0));
+            if g.find(i) != i || g.nodes[i].uses.is_empty() && g.nodes[i].parts.is_empty() && !known {
                 continue;
             }
             let (class, a) = names.get(&i).copied().unwrap_or((false, 0));
@@ -766,7 +794,7 @@ impl Types {
             }
             let mut l = Layout::of(name, &uses, class || g.nodes[i].room.is_some_and(|n| n > 4) || !g.nodes[i].parts.is_empty(), g.short);
             l.room = g.nodes[i].room.or_else(|| (!g.nodes[i].parts.is_empty()).then(|| g.size(i)));
-            if !l.fields.is_empty() || !g.nodes[i].parts.is_empty() {
+            if !l.fields.is_empty() || !g.nodes[i].parts.is_empty() || known {
                 index.insert(i, out.layouts.len());
                 out.layouts.push(l);
             }
@@ -818,6 +846,11 @@ impl Types {
         for s in sources.iter().filter(|s| s.member) {
             if let Some(l) = out.args.get(&(s.entry, 0)) {
                 out.members.insert(s.entry, *l);
+            }
+        }
+        for at in outside {
+            if let Some(l) = out.args.get(&(*at, 0)) {
+                out.members.insert(*at, *l);
             }
         }
         out
@@ -925,6 +958,11 @@ impl Types {
             break;
         }
         out + &format!("field_{at:x}")
+    }
+
+    /// How many bytes an object of a member function's class has, as far as anyone looks at it.
+    pub fn size_of(&self, member: u32) -> i32 {
+        self.members.get(&member).and_then(|l| self.layouts.get(*l)).map_or(0, Layout::size)
     }
 
     /// Whether all of the part a place is in, if it's in one, is among the first so many bytes.

@@ -145,6 +145,42 @@ pub fn types_of(s: &Studied, destructors: &Destructors) -> types::Types {
     out
 }
 
+impl Studied {
+    /// Learn from the whole program how big its objects with destructors are, for each function that
+    /// shows only the start of one: what it does to the rest is then done to that object too.
+    pub fn know_objects(&mut self) {
+        if !self.program.visual || self.program.object {
+            return;
+        }
+        let types = types_of(self, &Destructors::of(self));
+        // Every object there is, by function and place, and the room there is for it.
+        let mut all: BTreeMap<u32, Vec<(u32, i32, i32)>> = BTreeMap::new();
+        for e in &self.list {
+            let (Some(f), Some(shape)) = (self.program.functions.get(e), self.shapes.shapes.get(e)) else { continue };
+            let Some(g) = Guard::read(&self.program, f, shape) else { continue };
+            let here: BTreeSet<(i32, u32)> = g
+                .states
+                .iter()
+                .filter_map(|s| match s.1 {
+                    Some(Act::Destroy(Place::Stack(k), by)) if k < g.state - 8 => Some((k, by)),
+                    _ => None,
+                })
+                .collect();
+            for (k, by) in &here {
+                let next = here.iter().map(|x| x.0).find(|x| x > k).unwrap_or(g.state - 8);
+                all.entry(*by).or_default().push((*e, *k, next.min(g.state - 8) - k));
+            }
+        }
+        for (by, places) in all {
+            let size = types.size_of(by).min(places.iter().map(|p| p.2).min().unwrap_or(0));
+            for (e, k, _) in places.iter().filter(|_| size >= 4 && size % 4 == 0) {
+                let n = self.shapes.rooms.entry(*e).or_default().entry(*k).or_default();
+                *n = size.max(*n);
+            }
+        }
+    }
+}
+
 /// SLEIGH is set up once for each stretch of work: it can't be shared.
 fn in_parallel<T: Send>(entries: &[u32], f: impl Fn(u32, &pcode::Lifter) -> Option<T> + Sync) -> Vec<T> {
     let Some(x86) = pcode::processor("x86") else { return Vec::new() };

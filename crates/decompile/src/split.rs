@@ -83,6 +83,7 @@ impl Split {
             }
             program = Program::new(std::mem::take(&mut program.image), &starts, names.clone());
         }
+        program.known = program.names.iter().filter(|n| !crate::library::in_place(n.1)).filter_map(|(a, n)| Some((*a, crate::library::known(n)?))).collect();
         let library_blocks = blocks(&program, &library);
         // The library files that came with the program, where they're there.
         let modules: Vec<Module> = std::fs::read_dir(folder.join("modules"))

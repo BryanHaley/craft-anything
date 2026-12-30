@@ -29,6 +29,21 @@ enum Passed {
     Float(u32),
     /// By value, of a size its name doesn't say.
     Object,
+    /// An address, and whether it's of characters.
+    Address(bool),
+}
+
+impl Passed {
+    fn plain(self) -> Self {
+        if matches!(self, Self::Address(_)) { Self::Int(4) } else { self }
+    }
+}
+
+/// Which of a function's arguments, the object left out, are addresses by its name, and of those
+/// which are of characters.
+pub fn addresses(name: &str) -> Option<Vec<Option<bool>>> {
+    let (.., list, _) = parts(name)?;
+    Some(list.into_iter().filter(|p| *p != Passed::Nothing).map(|p| if let Passed::Address(text) = p { Some(text) } else { None }).collect())
 }
 
 struct Reader<'a> {
@@ -38,7 +53,9 @@ struct Reader<'a> {
     types: Vec<Passed>,
 }
 
-fn signature(name: &str) -> Option<Proto> {
+/// Whether it's a member, its convention, what it gives and takes, and whether it takes any number
+/// more.
+fn parts(name: &str) -> Option<(bool, Convention, Passed, Vec<Passed>, bool)> {
     let mut r = Reader { text: name.as_bytes(), at: 1, types: Vec::new() };
     let bare = r.name()?;
     let (member, code) = match r.next()? {
@@ -67,6 +84,13 @@ fn signature(name: &str) -> Option<Proto> {
         r.passed()?
     };
     let (list, varargs) = r.arguments()?;
+    Some((member, convention, gives, list, varargs))
+}
+
+fn signature(name: &str) -> Option<Proto> {
+    let (member, convention, gives, list, varargs) = parts(name)?;
+    let gives = gives.plain();
+    let list: Vec<Passed> = list.into_iter().map(Passed::plain).collect();
     let mut words = 0;
     let (mut ecx, mut edx) = (convention == Convention::This, false);
     if gives == Passed::Object {
@@ -80,7 +104,7 @@ fn signature(name: &str) -> Option<Proto> {
         let n = match a {
             Passed::Nothing => continue,
             Passed::Int(n) | Passed::Float(n) => n.div_ceil(4),
-            Passed::Object => return None,
+            Passed::Object | Passed::Address(_) => return None,
         };
         if convention == Convention::Fast && n == 1 && matches!(a, Passed::Int(_)) && !edx {
             if ecx {
@@ -293,7 +317,7 @@ impl Reader<'_> {
             }
             self.arguments()?;
             self.next()?;
-            return Some(Passed::Int(4));
+            return Some(Passed::Address(false));
         }
         self.qualifiers()?;
         if self.eat(b'Y') {
@@ -302,8 +326,9 @@ impl Reader<'_> {
                 self.number()?;
             }
         }
+        let text = matches!(self.peek()?, b'C' | b'D' | b'E');
         self.passed()?;
-        Some(Passed::Int(4))
+        Some(Passed::Address(text))
     }
 }
 
@@ -319,6 +344,7 @@ mod tests {
         assert_eq!(p("??0A@@QAE@ABV0@@Z"), Some((Convention::This, 1, 4, Gives::Int(4))));
         assert_eq!(p("?each@@YAXPAHP6AXH@Z1@Z"), Some((Convention::Cdecl, 3, 0, Gives::Nothing)), "a digit for a type that came before");
         assert_eq!(p("?g@@YAXV?$P@H@@@Z"), None, "a structure of a size nobody says");
+        assert_eq!(addresses("?Set@Thing@@QAEXPBDHPAV1@@Z"), Some(vec![Some(true), None, Some(false)]));
         assert_eq!(p("@h@12"), Some((Convention::Fast, 1, 4, Gives::Nothing)));
         assert_eq!(p("_w@8"), Some((Convention::Stdcall, 2, 8, Gives::Nothing)));
     }
