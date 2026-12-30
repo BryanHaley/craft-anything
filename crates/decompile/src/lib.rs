@@ -32,6 +32,7 @@ pub mod helpers;
 pub mod idioms;
 pub mod image;
 pub mod induction;
+pub mod join;
 pub mod jumps;
 pub mod keeps;
 pub mod laid;
@@ -114,13 +115,33 @@ pub fn decompile(s: &Studied, entries: &[u32]) -> Vec<(u32, String)> {
 
 /// The same with some of the forms that fit only some functions ([`raise::Choices::forms`]).
 pub fn decompile_as(s: &Studied, entries: &[u32], forms: u32) -> Vec<(u32, String)> {
-    let destructors = Destructors::of(s);
-    let types = types_of(s, &destructors);
-    in_parallel(entries, |e, l| {
-        let mut x = source(s, e, l, &destructors, Choices { forms, ..CHOICES }, true)?;
-        handed::apply(&mut x, &types.handed);
-        Some((e, print::print(&s.program, &types, &x)))
-    })
+    Writer::new(s).write(entries, forms, true)
+}
+
+/// Writes functions of one program in one way or another.
+#[derive(Debug)]
+pub struct Writer<'a> {
+    s: &'a Studied,
+    destructors: Destructors,
+    types: types::Types,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(s: &'a Studied) -> Self {
+        let destructors = Destructors::of(s);
+        let types = types_of(s, &destructors);
+        Self { s, destructors, types }
+    }
+
+    /// `objects` when objects with destructors are to be written as such, and not as the calls that
+    /// make and end them.
+    pub fn write(&self, entries: &[u32], forms: u32, objects: bool) -> Vec<(u32, String)> {
+        in_parallel(entries, |e, l| {
+            let mut x = source(self.s, e, l, &self.destructors, Choices { forms, ..CHOICES }, objects)?;
+            handed::apply(&mut x, &self.types.handed);
+            Some((e, print::print(&self.s.program, &self.types, &x)))
+        })
+    }
 }
 
 /// The program's structures, from the first draft of every function.

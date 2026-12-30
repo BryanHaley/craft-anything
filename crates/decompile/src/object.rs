@@ -91,6 +91,11 @@ impl Object {
         Some(Self { sections, symbols, functions, cleanups, bytes })
     }
 
+    /// The file as it was.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn functions(&self) -> impl Iterator<Item = &str> {
         self.functions.keys().map(String::as_str)
     }

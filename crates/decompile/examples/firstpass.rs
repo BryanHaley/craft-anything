@@ -21,7 +21,7 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    if matches!(arg(1), "show" | "shows" | "write" | "search" | "ssa" | "fronted" | "hybrid") {
+    if matches!(arg(1), "show" | "shows" | "write" | "search" | "ssa" | "fronted" | "hybrid" | "mend") {
         split.studied.know_objects();
     }
     match arg(1) {
@@ -34,6 +34,8 @@ fn main() {
             eprintln!("{:?}", craft_anything_decompile::cover::totals(&all));
         }
         "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
+        "join" => join(&split, Path::new(arg(2)), Path::new(arg(3)), arg(4)),
+        "mend" => mend(&split, Path::new(arg(2))),
         "beside" => run_beside(&split, arg(2), arg(3), arg(4)),
         "show" => show(&split, arg(2), arg(3)),
         "shows" => shows(&split, arg(2), arg(3)),
@@ -304,6 +306,75 @@ fn write(s: &Split, dir: &Path, file: &str, forms: u32) {
         let _ = std::fs::write(dir.join(format!("{e:08x}.cpp")), t);
     }
     score_folder(s, dir, file.strip_prefix('=').map_or(file, |_| ""));
+}
+
+/// Whether each source does what the original's function does, once it's in the program: those that
+/// can't be put there are left out.
+fn behave(s: &Split, sources: &[(u32, String)]) -> BTreeMap<u32, (beside::Verdict, String)> {
+    use rayon::prelude::*;
+    let units: Vec<Unit> = sources.iter().map(|x| Unit { text: x.1.clone(), cpp: true }).collect();
+    let made: Vec<(u32, Vec<u8>)> = sources.iter().zip(s.compiler.compile(&units)).filter_map(|(w, m)| Some((w.0, m.ok()?.bytes().to_vec()))).collect();
+    let Some(j) = craft_anything_decompile::join::join(s, &s.program.image.data, &made) else { return BTreeMap::new() };
+    let Some(image) = craft_anything_decompile::image::Image::pe(j.program) else { return BTreeMap::new() };
+    let Some(own) = image.sections.last() else { return BTreeMap::new() };
+    let bytes = image.data.get(own.offset as usize..(own.offset + own.raw) as usize).unwrap_or_default().to_vec();
+    let known = std::sync::Arc::new(beside::Known::new(s, (own.va, bytes)));
+    j.places
+        .into_par_iter()
+        .map(|(entry, (at, object))| {
+            let (v, _, why) = beside::compare(s, &known, &beside::Made { entry, at, object });
+            (entry, (v, why))
+        })
+        .collect()
+}
+
+/// Write again each function of a folder that doesn't do what the original's does, in other ways,
+/// until one does.
+fn mend(s: &Split, dir: &Path) {
+    use craft_anything_decompile::raise::{ACCESSORS, APART, BEFORE, COMPARED, REPEATED, SAME};
+    let all: Vec<(u32, String)> = s.own().into_iter().filter_map(|e| Some((e, std::fs::read_to_string(dir.join(format!("{e:08x}.cpp"))).ok()?))).collect();
+    let now = behave(s, &all);
+    let mut open: Vec<u32> = now.iter().filter(|x| x.1.0 == beside::Verdict::Different).map(|x| *x.0).collect();
+    println!("{} of {} do something else", open.len(), now.len());
+    let w = craft_anything_decompile::Writer::new(s);
+    let forms = [0, BEFORE, REPEATED, ACCESSORS, COMPARED, APART, SAME, BEFORE | REPEATED];
+    for (forms, objects) in forms.iter().map(|f| (*f, true)).skip(1).chain(forms.iter().map(|f| (*f, false))) {
+        let made = w.write(&open, forms, objects);
+        let good = behave(s, &made);
+        for (e, text) in &made {
+            if good.get(e).is_some_and(|g| g.0 == beside::Verdict::Same) {
+                let _ = std::fs::write(dir.join(format!("{e:08x}.cpp")), text);
+                println!("{e:08x} is right with forms {forms}{}", if objects { "" } else { " and its objects as calls" });
+                open.retain(|x| x != e);
+            }
+        }
+    }
+    for e in &open {
+        println!("{e:08x} is still wrong: {}", now[e].1);
+    }
+}
+
+/// The original with every function of a folder of sources in it that can be:
+/// `join <folder> <program to write> [functions to leave as they are]`.
+fn join(s: &Split, dir: &Path, out: &Path, file: &str) {
+    let leave = if file.is_empty() { Vec::new() } else { entries(s, file) };
+    let want: Vec<(u32, Unit)> = s
+        .own()
+        .into_iter()
+        .filter(|e| !leave.contains(e))
+        .filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(dir.join(format!("{e:08x}.cpp"))).ok()?, cpp: true })))
+        .collect();
+    let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
+    let made: Vec<(u32, Vec<u8>)> = want.iter().zip(s.compiler.compile(&texts)).filter_map(|(w, m)| Some((w.0, m.ok()?.bytes().to_vec()))).collect();
+    let Some(made) = craft_anything_decompile::join::join(s, &s.program.image.data, &made) else { return eprintln!("there's no room for a section") };
+    for (e, why) in &made.left {
+        println!("{e:08x} {why}");
+    }
+    println!("{} of {} functions are ours", made.places.len(), s.own().len());
+    let places: String = made.places.iter().map(|(e, (at, o))| format!("{e:x} {at:x} {:x} {:x}\n", o.start, o.end)).collect();
+    if let Err(e) = std::fs::write(out, &made.program).and_then(|()| std::fs::write(out.with_extension("places"), places)) {
+        eprintln!("{e}");
+    }
 }
 
 /// What native_reasm_hybrid takes to build the exact ones of a folder of sources:

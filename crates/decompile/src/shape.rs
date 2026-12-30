@@ -517,6 +517,12 @@ impl Shapes {
                     continue;
                 }
             }
+            // A member takes its own arguments off. One that leaves them only keeps what happened to be
+            // in ecx, in a variable nothing was put in yet.
+            let returns = || code.get(e).is_some_and(|c| c.iter().any(|i| i.flow_control() == FlowControl::Return));
+            if p.visual && !p.object && pr.ecx && !pr.edx && pr.stack > 0 && pr.pops == 0 && !pr.varargs && returns() {
+                pr.ecx = false;
+            }
             pr.convention = match (pr.ecx, pr.edx, pr.pops) {
                 (true, false, _) => Convention::This,
                 (_, true, _) => Convention::Fast,

@@ -1,0 +1,234 @@
+//! The original with its functions replaced by what a compiler made of a source: each function's
+//! object goes in a new part of the program, and the original's function starts with a jump there.
+//! So everything written runs, whether it came out the same or not, and what it does can be compared.
+
+use crate::image::{text_at, u16_at, u32_at};
+use crate::score::address_in;
+use crate::split::Split;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+
+/// A program with functions of ours in it.
+#[derive(Debug, Default)]
+pub struct Joined {
+    pub program: Vec<u8>,
+    /// Each function of ours, by the original's: where it starts, and where its object is.
+    pub places: BTreeMap<u32, (u32, Range<u32>)>,
+    /// Why others are still the original's.
+    pub left: BTreeMap<u32, String>,
+}
+
+const DISCARDED: u32 = 0x0200_0000;
+const REMOVED: u32 = 0x0800;
+const EMPTY: u32 = 0x80;
+/// Read, written and run, with code in it.
+const ALL: u32 = 0xe000_0020;
+/// An address, the same from the program's start, and one from the end of its own place.
+const ADDRESS: u16 = 6;
+const OFFSET: u16 = 7;
+const RELATIVE: u16 = 0x14;
+/// `jmp` and how far.
+const JUMP: usize = 5;
+
+struct Part<'a> {
+    bytes: &'a [u8],
+    size: u32,
+    align: u32,
+    /// Where each place the linker fills in is, its symbol and its kind.
+    places: Vec<(u32, u32, u16)>,
+}
+
+struct Symbol {
+    name: String,
+    value: u32,
+    section: i16,
+}
+
+/// One object file, as it's put in the program.
+struct Whole<'a> {
+    parts: BTreeMap<i16, Part<'a>>,
+    symbols: HashMap<u32, Symbol>,
+}
+
+impl<'a> Whole<'a> {
+    fn read(b: &'a [u8]) -> Option<Self> {
+        let (n, symptr, nsym) = (u16_at(b, 2)?, u32_at(b, 8)? as usize, u32_at(b, 12)?);
+        let strings = symptr + 18 * nsym as usize;
+        let name =
+            |o: usize| -> Option<String> { if u32_at(b, o)? == 0 { Some(text_at(b, strings + u32_at(b, o + 4)? as usize)) } else { Some(text_at(b.get(o..o + 8)?, 0)) } };
+        let mut parts = BTreeMap::new();
+        for i in 0..n as usize {
+            let o = 20 + 40 * i;
+            let flags = u32_at(b, o + 36)?;
+            if flags & (DISCARDED | REMOVED) != 0 {
+                continue;
+            }
+            let (size, raw, rel) = (u32_at(b, o + 16)?, u32_at(b, o + 20)? as usize, u32_at(b, o + 24)? as usize);
+            let bytes = if flags & EMPTY != 0 || raw == 0 { &[][..] } else { b.get(raw..raw + size as usize)? };
+            let places = (0..usize::from(u16_at(b, o + 32)?))
+                .map(|k| Some((u32_at(b, rel + 10 * k)?, u32_at(b, rel + 10 * k + 4)?, u16_at(b, rel + 10 * k + 8)?)))
+                .collect::<Option<Vec<_>>>()?;
+            let align = 1 << ((flags >> 20 & 15).max(1) - 1);
+            parts.insert(i as i16 + 1, Part { bytes, size, align, places });
+        }
+        let (mut symbols, mut i) = (HashMap::new(), 0u32);
+        while i < nsym {
+            let o = symptr + 18 * i as usize;
+            symbols.insert(i, Symbol { name: name(o)?, value: u32_at(b, o + 8)?, section: u16_at(b, o + 12)? as i16 });
+            i += 1 + u32::from(*b.get(o + 17)?);
+        }
+        Some(Self { parts, symbols })
+    }
+}
+
+/// The program's own names, turned round.
+struct Names {
+    known: HashMap<String, u32>,
+}
+
+impl Names {
+    fn of(s: &Split) -> Self {
+        let mut known = HashMap::new();
+        for (at, i) in &s.program.image.imports {
+            known.insert(format!("__imp_{}", i.name), *at);
+            known.insert(format!("__imp__{}", i.name), *at);
+        }
+        for (at, n) in &s.program.names {
+            known.entry(n.clone()).or_insert(*at);
+            known.entry(format!("_{n}")).or_insert(*at);
+        }
+        Self { known }
+    }
+
+    /// Where a name is, by what's known of the function that uses it first.
+    fn find(&self, name: &str, own: &HashMap<String, u32>) -> Option<u32> {
+        if name == "__except_list" {
+            return Some(0);
+        }
+        // Says only that fractions are used.
+        if name == "__fltused" {
+            return Some(0x9875);
+        }
+        let short = || {
+            let (plain, takes) = name.rsplit_once('@')?;
+            takes.bytes().all(|c| c.is_ascii_digit()).then(|| self.known.get(plain).copied())?
+        };
+        address_in(name).or_else(|| own.get(name).copied()).or_else(|| self.known.get(name).copied()).or_else(short)
+    }
+}
+
+/// The original, `file`, with the functions that `objects` has replaced by those.
+pub fn join(s: &Split, file: &[u8], objects: &[(u32, Vec<u8>)]) -> Option<Joined> {
+    let mut out = file.to_vec();
+    let pe = u32_at(file, 0x3c)? as usize;
+    let (count, opt) = (u16_at(file, pe + 6)?, pe + 24);
+    let table = opt + usize::from(u16_at(file, pe + 20)?);
+    let (base, step, unit) = (u32_at(file, opt + 28)?, u32_at(file, opt + 32)?, u32_at(file, opt + 36)?);
+    let header = table + 40 * usize::from(count);
+    // There has to be room for one more section's record.
+    if header + 40 > u32_at(file, opt + 60)? as usize || file.get(header..header + 40)?.iter().any(|b| *b != 0) {
+        return None;
+    }
+    let end = s.program.image.sections.iter().map(|x| x.va + x.size.max(x.raw)).max()?;
+    let start = end.next_multiple_of(step);
+    let names = Names::of(s);
+    let (mut new, mut left, mut jumps) = (Vec::new(), BTreeMap::new(), Vec::new());
+    for (entry, bytes) in objects {
+        match put(s, &names, *entry, bytes, start + new.len() as u32) {
+            Ok((more, to)) => {
+                let from = start + new.len() as u32;
+                new.extend(more);
+                jumps.push((*entry, to, from..start + new.len() as u32));
+            }
+            Err(why) => _ = left.insert(*entry, why),
+        }
+        while new.len() % 16 != 0 {
+            new.push(0xcc);
+        }
+    }
+    let at_file = |va: u32| s.program.image.sections.iter().find(|x| va >= x.va && va < x.va + x.raw).map(|x| (x.offset + va - x.va) as usize);
+    let starts: BTreeSet<u32> = s.program.functions.keys().copied().collect();
+    let mut places = BTreeMap::new();
+    for (entry, to, object) in jumps {
+        let room = starts.range(entry + 1..).next().map_or(JUMP as u32, |n| n - entry);
+        match at_file(entry).filter(|_| room >= JUMP as u32) {
+            Some(o) => {
+                places.insert(entry, (to, object));
+                out[o] = 0xe9;
+                out[o + 1..o + JUMP].copy_from_slice(&to.wrapping_sub(entry + JUMP as u32).to_le_bytes());
+            }
+            None => _ = left.insert(entry, "no room for a jump".into()),
+        }
+    }
+    while out.len() % unit as usize != 0 {
+        out.push(0);
+    }
+    let raw = out.len() as u32;
+    let size = new.len() as u32;
+    new.resize(new.len().next_multiple_of(unit as usize), 0);
+    let mut set = |o: usize, v: u32| out[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    set(opt + 56, (start - base + size).next_multiple_of(step));
+    // Nothing checks this for a program, and the original's is wrong now.
+    set(opt + 64, 0);
+    set(header + 8, size);
+    set(header + 12, start - base);
+    set(header + 16, new.len() as u32);
+    set(header + 20, raw);
+    set(header + 36, ALL);
+    out[header..header + 8].copy_from_slice(b".ours\0\0\0");
+    out[pe + 6..pe + 8].copy_from_slice(&(count + 1).to_le_bytes());
+    out.extend(new);
+    Some(Joined { program: out, places, left })
+}
+
+/// One object at an address: its bytes there, and where its function is.
+fn put(s: &Split, names: &Names, entry: u32, bytes: &[u8], at: u32) -> Result<(Vec<u8>, u32), String> {
+    let o = Whole::read(bytes).ok_or("not an object")?;
+    let read = crate::object::Object::read(bytes.to_vec()).ok_or("not an object")?;
+    let own_name = read.functions().find(|n| address_in(n) == Some(entry)).or_else(|| read.functions().next()).ok_or("no function")?.to_string();
+    let own: HashMap<String, u32> = s.names_used(entry, &read);
+    let mut out: Vec<u8> = Vec::new();
+    let mut where_: BTreeMap<i16, u32> = BTreeMap::new();
+    for (k, p) in &o.parts {
+        while !(at as usize + out.len()).is_multiple_of(p.align.max(4) as usize) {
+            out.push(0xcc);
+        }
+        where_.insert(*k, at + out.len() as u32);
+        out.extend_from_slice(p.bytes);
+        out.resize(out.len() + p.size as usize - p.bytes.len(), 0);
+    }
+    let place = |y: &Symbol| -> Result<u32, String> {
+        // The table of a class whose functions are elsewhere is the original's.
+        if y.section > 0 && !y.name.starts_with("??_7") {
+            return where_.get(&y.section).map(|w| w + y.value).ok_or_else(|| format!("{} is left out", y.name));
+        }
+        if y.name.starts_with("??_7") {
+            return s.table_like(entry, &read.held(&y.name)).ok_or_else(|| format!("no table is like {}", y.name));
+        }
+        names.find(&y.name, &own).ok_or_else(|| format!("where {} is isn't known", y.name))
+    };
+    for (k, p) in &o.parts {
+        let from = where_[k];
+        // The original's own tables are used.
+        if o.symbols.values().any(|y| y.section == *k && y.name.starts_with("??_7")) {
+            continue;
+        }
+        for (off, sym, kind) in &p.places {
+            let y = o.symbols.get(sym).ok_or("a reference to nothing")?;
+            let i = (from - at + off) as usize;
+            let add = u32_at(&out, i).ok_or("a place outside")?;
+            let to = place(y)?.wrapping_add(add);
+            let v = match *kind {
+                ADDRESS => to,
+                RELATIVE => to.wrapping_sub(from + off + 4),
+                OFFSET => to.wrapping_sub(s.program.image.base),
+                0 => continue,
+                k => return Err(format!("a reference of kind {k:#x}")),
+            };
+            out[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let y = o.symbols.values().find(|y| y.name == own_name && y.section > 0).ok_or("no function")?;
+    let to = where_.get(&y.section).ok_or("the function is left out")? + y.value;
+    Ok((out, to))
+}

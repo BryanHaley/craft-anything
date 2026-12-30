@@ -214,6 +214,23 @@ impl Split {
         self.program.image.read(at, c.code.len()).is_some_and(|b| b.iter().zip(&c.code).enumerate().all(|(k, (a, b))| a == b || filled(k as u32)))
     }
 
+    /// The names a function that came out the same uses, by where they are in the original.
+    pub fn names_used(&self, entry: u32, o: &Object) -> std::collections::HashMap<String, u32> {
+        let exact = self.score(entry, o).is_some_and(|s| s.exact);
+        if exact { self.places(entry, o).into_iter().flatten().collect() } else { Default::default() }
+    }
+
+    /// The table of functions the original's function puts in an object, where it has those that are
+    /// known of a compiled one.
+    pub fn table_like(&self, entry: u32, held: &[(u32, String)]) -> Option<u32> {
+        let f = self.program.functions.get(&entry)?;
+        let known: Vec<(u32, u32)> = held.iter().filter_map(|(k, n)| Some((*k, address_in(n)?))).collect();
+        let mut all: Vec<u32> =
+            self.program.instructions(f).iter().filter(|i| i.op_count() == 2).map(iced_x86::Instruction::immediate32).filter(|a| !crate::types::slots(&self.program, *a).is_empty()).collect();
+        all.dedup();
+        all.into_iter().find(|t| !known.is_empty() && known.iter().all(|(k, a)| self.program.image.u32(t + k) == Some(*a)))
+    }
+
     fn places_in(&self, start: u32, c: &Compiled) -> Vec<(String, u32)> {
         let mut out = Vec::new();
         for (at, (r, relative)) in &c.refs {
