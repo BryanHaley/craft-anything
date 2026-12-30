@@ -14,6 +14,7 @@ pub mod classes;
 pub mod compiler;
 pub mod copies;
 mod counted;
+pub mod cover;
 pub mod dated;
 pub mod divide;
 pub mod ecoff;

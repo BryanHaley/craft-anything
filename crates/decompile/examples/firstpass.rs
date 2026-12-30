@@ -23,6 +23,13 @@ fn main() {
     });
     match arg(1) {
         "list" => list(&split),
+        "cover" => {
+            let all = split.cover();
+            for p in &all {
+                println!("{:08x} {:08x} {:?} {:08x}", p.from, p.to, p.what, p.of);
+            }
+            eprintln!("{:?}", craft_anything_decompile::cover::totals(&all));
+        }
         "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
         "beside" => run_beside(&split, arg(2), arg(3), arg(4)),
         "show" => show(&split, arg(2), arg(3)),

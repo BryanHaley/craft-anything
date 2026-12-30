@@ -72,7 +72,17 @@ impl Split {
                 names.insert(e, (*n).to_string());
             }
         }
-        let program = Program::new(image, &starts, names);
+        let mut program = Program::new(image, &starts, names.clone());
+        // What the split missed, and what those lead to.
+        let mut starts = starts;
+        for _ in 0..8 {
+            let before = starts.len();
+            starts.extend(crate::cover::starts(&program));
+            if starts.len() == before {
+                break;
+            }
+            program = Program::new(std::mem::take(&mut program.image), &starts, names.clone());
+        }
         let library_blocks = blocks(&program, &library);
         // The library files that came with the program, where they're there.
         let modules: Vec<Module> = std::fs::read_dir(folder.join("modules"))
@@ -91,8 +101,15 @@ impl Split {
     /// the clean-up code compilers put after everything else.
     pub fn own(&self) -> Vec<u32> {
         let last = self.library_blocks.iter().map(|b| b.0).max().unwrap_or(u32::MAX);
+        let stubs = crate::cover::stubs(&self.program);
         let inside = |e: u32| self.library_blocks.iter().any(|b| e >= b.0 && e <= b.1);
-        self.program.functions.keys().copied().filter(|e| *e < last && !self.library.contains(e) && !inside(*e)).collect()
+        self.program.functions.keys().copied().filter(|e| *e < last && !self.library.contains(e) && !stubs.contains(e) && !inside(*e)).collect()
+    }
+
+    /// What every byte of the program's code is.
+    pub fn cover(&self) -> Vec<crate::cover::Piece> {
+        let own: BTreeSet<u32> = self.own().into_iter().collect();
+        crate::cover::cover(&self.program, &|e| !own.contains(&e))
     }
 
     pub fn target(&self, entry: u32) -> Target {
