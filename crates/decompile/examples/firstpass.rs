@@ -11,7 +11,7 @@ mod beside;
 
 use craft_anything_decompile::split::Split;
 use craft_anything_decompile::{compiler::Unit, score};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 fn main() {
@@ -35,6 +35,8 @@ fn main() {
         }
         "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
         "join" => join(&split, Path::new(arg(2)), Path::new(arg(3)), arg(4)),
+        "check" => check(&split, Path::new(arg(2))),
+        "link" => link(&split, Path::new(arg(2)), Path::new(arg(3))),
         "mend" => mend(&split, Path::new(arg(2))),
         "beside" => run_beside(&split, arg(2), arg(3), arg(4)),
         "show" => show(&split, arg(2), arg(3)),
@@ -378,6 +380,151 @@ fn join(s: &Split, dir: &Path, out: &Path, file: &str) {
     let mut places: String = made.places.iter().map(|(e, (at, o))| format!("{e:x} {at:x} {:x} {:x}\n", o.start, o.end)).collect();
     places.extend(made.doors.iter().map(|(at, e)| format!("{at:x} {e:x}\n")));
     if let Err(e) = std::fs::write(out, &made.program).and_then(|()| std::fs::write(out.with_extension("places"), places)) {
+        eprintln!("{e}");
+    }
+}
+
+/// What a folder of sources names and works out otherwise than the original, over the whole program.
+fn check(s: &Split, dir: &Path) {
+    use craft_anything_decompile::{fractions, things};
+    let want: Vec<(u32, Unit)> = s
+        .own()
+        .into_iter()
+        .filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(dir.join(format!("{e:08x}.cpp"))).ok()?, cpp: true })))
+        .collect();
+    let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
+    let (mut all, mut exact, mut made) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
+    for ((e, _), m) in want.iter().zip(s.compiler.compile(&texts)) {
+        let Ok(o) = m else { continue };
+        let Some(c) = s.compiled(*e, &o) else { continue };
+        if s.score(*e, &o).is_some_and(|n| n.exact) {
+            exact.insert(*e);
+        }
+        all.insert(*e, things::uses(&s.target(*e), &c));
+        made.insert(*e, c);
+    }
+    let (settled, clashes) = things::settle(&all, &exact);
+    println!("{} names, {} of them for several places", settled.len(), clashes.len());
+    for c in &clashes {
+        println!("name {} {:x?}", c.name, c.places);
+    }
+    let theirs = |i: &iced_x86::Instruction| {
+        let at = i.memory_displacement32();
+        let none = i.memory_base() == iced_x86::Register::None && i.memory_index() == iced_x86::Register::None;
+        let fixed = s.program.image.section(at).is_some_and(|s| !s.writable);
+        let b = s.program.image.read(at, i.memory_size().size()).filter(|_| none && fixed)?;
+        if let Ok(b) = b.try_into() { Some(f64::from(f32::from_le_bytes(b))) } else { Some(f64::from_le_bytes(b.try_into().ok()?)) }
+    };
+    let (mut others, mut sums) = (0, 0);
+    for (e, c) in made.iter().filter(|m| !exact.contains(m.0)) {
+        let Some(f) = s.program.functions.get(e) else { continue };
+        let o = things::other(&s.program, f, &s.target(*e), c, &settled);
+        if !o.is_none() {
+            others += 1;
+            println!("uses {e:08x} {o:x?}");
+        }
+        let code: Vec<_> = craft_anything_decompile::score::compiled_tokens(c).iter().map(|t| t.text).collect();
+        let ours = |i: &iced_x86::Instruction| {
+            let at = (i.ip32()..i.next_ip32()).find_map(|o| c.refs.get(&o))?;
+            let craft_anything_decompile::object::Refers::Symbol { content, name, .. } = &at.0 else { return None };
+            let size = i.memory_size().size();
+            let b = match content {
+                Some(b) => b.get(..size)?.to_vec(),
+                None => {
+                    let at = settled.get(name).copied().filter(|a| s.program.image.section(*a).is_some_and(|s| !s.writable))?;
+                    s.program.image.read(at, size)?.to_vec()
+                }
+            };
+            if let Ok(b) = <[u8; 4]>::try_from(&b[..]) { Some(f64::from(f32::from_le_bytes(b))) } else { Some(f64::from_le_bytes(b.try_into().ok()?)) }
+        };
+        let (a, b) = fractions::unlike(&fractions::made(&s.program.instructions(f), &theirs), &fractions::made(&code, &ours));
+        if !a.is_empty() || !b.is_empty() {
+            sums += 1;
+            println!("sums {e:08x} {a:?} {b:?}");
+        }
+    }
+    println!("{others} functions use other things, {sums} work fractions out in another order; {} are the same", exact.len());
+}
+
+/// Put a folder of sources together with the toolchain's own linker, and nothing of the original's:
+/// `link <folder> <program to write>`.
+fn link(s: &Split, dir: &Path, out: &Path) {
+    use craft_anything_decompile::whole;
+    let want: Vec<(u32, Unit)> = s
+        .own()
+        .into_iter()
+        .filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(dir.join(format!("{e:08x}.cpp"))).ok()?, cpp: true })))
+        .collect();
+    let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
+    let made: Vec<(u32, Vec<u8>)> = want.iter().zip(s.compiler.compile(&texts)).filter_map(|(w, m)| Some((w.0, m.ok()?.bytes().to_vec()))).collect();
+    let mut libraries = s.libraries.clone();
+    let mut kit = whole::kit(s, &made, &libraries);
+    // What a library's function is called says what those it calls are.
+    while libraries.look(&s.program, &kit.unnamed, 5) > 0 {
+        kit = whole::kit(s, &made, &libraries);
+    }
+    for (e, why) in &kit.left {
+        println!("{e:08x} {why}");
+    }
+    println!("{} objects; nothing is known of {:?}", kit.objects.len(), kit.nothing);
+    println!("nothing names {:x?}", kit.unnamed);
+    let work = out.with_extension("link");
+    let _ = std::fs::remove_dir_all(&work);
+    if std::fs::create_dir_all(&work).is_err() {
+        return eprintln!("{} can't be made", work.display());
+    }
+    let mut said = format!(
+        "/NOLOGO /OUT:\"{}\" /MAP:\"{}\" /BASE:{:#x} /FIXED /SUBSYSTEM:WINDOWS /OPT:NOREF /OPT:NOICF /NODEFAULTLIB /FORCE:UNRESOLVED\n",
+        out.display(),
+        out.with_extension("map").display(),
+        s.program.image.base
+    );
+    let mut put = |name: String, b: &[u8]| {
+        said.push_str(&format!("{name}\n"));
+        std::fs::write(work.join(name), b)
+    };
+    let mut done = put("rest.obj".into(), &kit.rest);
+    for (e, b) in &kit.objects {
+        done = done.and_then(|()| put(format!("{e:08x}.obj"), b));
+    }
+    for f in &libraries.files {
+        said.push_str(&format!("\"{}\"\n", f.display()));
+    }
+    said.push_str("kernel32.lib user32.lib gdi32.lib advapi32.lib ole32.lib winmm.lib uuid.lib\n");
+    if let Err(e) = done.and_then(|()| std::fs::write(work.join("all.rsp"), said)) {
+        return eprintln!("{e}");
+    }
+    let bin = s.compiler.program.with_file_name("LINK.EXE");
+    let libs: Vec<String> = s.compiler.include.iter().filter_map(|i| Some(i.parent()?.join("lib").display().to_string())).collect();
+    match std::process::Command::new(bin).arg("@all.rsp").current_dir(&work).env("LIB", libs.join(";")).output() {
+        Ok(o) => println!("{}\n{}", o.status, String::from_utf8_lossy(&o.stdout)),
+        Err(e) => eprintln!("{e}"),
+    }
+    // Where everything is now: `original new`, and `c` for a function that has other code.
+    let same: Vec<u32> = made.iter().filter(|m| craft_anything_decompile::object::Object::read(m.1.clone()).is_some_and(|o| s.score(m.0, &o).is_some_and(|n| n.exact))).map(|m| m.0).collect();
+    let text = std::fs::read_to_string(out.with_extension("map")).unwrap_or_default();
+    let mut places: BTreeMap<u32, String> = BTreeMap::new();
+    for l in text.lines() {
+        let p: Vec<&str> = l.split_whitespace().collect();
+        if let [_, name, at, ..] = p[..]
+            && let Some(old) = kit.names.get(name)
+            && at.len() == 8
+        {
+            let other = s.program.functions.contains_key(old) && !same.contains(old) && name.starts_with("_at_");
+            places.insert(*old, format!("{old:x} {at}{}\n", if other { " c" } else { "" }));
+        }
+    }
+    // Calls in a function that has other code are where they were, in it.
+    for (e, b) in made.iter().filter(|m| !same.contains(&m.0) && s.shapes.protos.get(&m.0).is_none_or(|p| p.chosen == 0)) {
+        let new = places.get(e).and_then(|l| u32::from_str_radix(l.split_whitespace().nth(1)?, 16).ok());
+        let (Some(new), Some(f)) = (new, s.program.functions.get(e)) else { continue };
+        let Some(c) = craft_anything_decompile::object::Object::read(b.clone()).and_then(|o| s.compiled(*e, &o)) else { continue };
+        for (was, is) in craft_anything_decompile::things::calls(f, &s.target(*e), &c).into_iter().filter(|c| c.0 > 0) {
+            places.insert(e + was, format!("{:x} {:x}\n", e + was, new + is));
+            places.entry(e + was + 5).or_insert_with(|| format!("{:x} {:x} c\n", e + was + 5, new + is + 5));
+        }
+    }
+    if let Err(e) = std::fs::write(out.with_extension("places"), places.into_values().collect::<String>()) {
         eprintln!("{e}");
     }
 }

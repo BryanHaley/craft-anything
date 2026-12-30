@@ -26,6 +26,10 @@ pub struct Function {
 }
 
 impl Function {
+    pub fn contains(&self, at: u32) -> bool {
+        (self.entry..self.end).contains(&at)
+    }
+
     /// Whether its code goes to an address.
     pub fn holds(&self, a: u32) -> bool {
         (self.entry..self.end).contains(&a) || self.pieces.iter().any(|p| (p.0..p.1).contains(&a))

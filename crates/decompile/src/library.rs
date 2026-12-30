@@ -64,7 +64,7 @@ pub const CLEARS: &str = "__rt_memclr";
 /// Functions Visual C++ may put in place of a call of theirs, so that a call of the library's own
 /// has to go by another name, and one it calls by itself to end objects.
 pub fn in_place(name: &str) -> bool {
-    const ALL: &str = " memcpy memset memcmp memmove strcpy strcat strcmp strlen strset abs labs fabs sin cos tan asin acos atan atan2 sinh cosh tanh exp log log10 pow sqrt fmod ceil floor hypot atexit ";
+    const ALL: &str = " memcpy memset memcmp memmove strcpy strcat strcmp strlen strset abs labs fabs sin cos tan asin acos atan atan2 sinh cosh tanh exp log log10 pow sqrt fmod hypot atexit ";
     ALL.contains(&format!(" {} ", name.trim_start_matches('_').trim_end_matches('f'))) || ALL.contains(&format!(" {} ", name.trim_start_matches('_')))
 }
 

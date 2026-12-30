@@ -16,11 +16,23 @@ pub struct Token {
     /// Its bytes with addresses blanked.
     bytes: Vec<u8>,
     /// The offset in it of each address, what that is, and whether that's a place in the function.
-    refs: Vec<(u8, u32, bool)>,
+    pub refs: Vec<(u8, u32, bool)>,
     /// For a branch inside the function: its kind and the offset it reaches.
     branch: Option<(u32, u32)>,
     pub at: u32,
     pub text: Instruction,
+}
+
+impl Token {
+    /// What it is without what it refers to.
+    pub(crate) fn kind(&self) -> (&[u8], Option<u32>) {
+        (&self.bytes, self.branch.map(|b| b.0))
+    }
+
+    /// What the four bytes at `at` in it say.
+    pub(crate) fn refers_to(&self, at: u8) -> Option<u32> {
+        self.refs.iter().find(|r| r.0 == at).map(|r| r.1).or_else(|| word(&self.bytes, at as usize))
+    }
 }
 
 /// The original's side of a comparison, made once.

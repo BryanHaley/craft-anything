@@ -221,6 +221,10 @@ pub fn library(name: &str) -> Option<Proto> {
         let (stack, pops) = if words > 0 { (words, words * 4) } else { (u32::from(name == "_exit" || name == "__exit"), 0) };
         return Some(Proto { returns: false, stack, pops, ..base });
     }
+    // Written for fractions of its own kind of register, which reading the code doesn't show.
+    if matches!(name, "_floor" | "_ceil") {
+        return Some(Proto { stack: 2, gives: Gives::Float, ..base });
+    }
     None
 }
 

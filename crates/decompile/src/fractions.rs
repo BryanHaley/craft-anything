@@ -1,0 +1,198 @@
+//! How fractions are worked out: what is added to what first, and what is made a `float` on the way.
+//! `a + b + c` and `a + (b + c)` give numbers that differ in their last bit, and so does a sum kept
+//! in a `float` for a moment. Two functions with as many instructions alike can differ in only that.
+//!
+//! Each number that is stored, passed, compared or given back is written as how it was made, from
+//! what was loaded, wherever that was.
+
+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use std::collections::{BTreeMap, HashMap};
+
+/// A number, as how it was made.
+type Made = String;
+
+const DEEP: usize = 400;
+
+fn size(i: &Instruction) -> u32 {
+    i.memory_size().size() as u32
+}
+
+/// Where in memory an instruction looks, as far as it says itself.
+fn place(i: &Instruction) -> (Register, Register, u32) {
+    (i.memory_base(), i.memory_index(), i.memory_displacement32())
+}
+
+/// What an operator is, and whether it's done the other way round.
+fn operator(m: Mnemonic) -> Option<(char, bool)> {
+    Some(match m {
+        Mnemonic::Fadd | Mnemonic::Faddp | Mnemonic::Fiadd => ('+', false),
+        Mnemonic::Fmul | Mnemonic::Fmulp | Mnemonic::Fimul => ('*', false),
+        Mnemonic::Fsub | Mnemonic::Fsubp | Mnemonic::Fisub => ('-', false),
+        Mnemonic::Fsubr | Mnemonic::Fsubrp | Mnemonic::Fisubr => ('-', true),
+        Mnemonic::Fdiv | Mnemonic::Fdivp | Mnemonic::Fidiv => ('/', false),
+        Mnemonic::Fdivr | Mnemonic::Fdivrp | Mnemonic::Fidivr => ('/', true),
+        _ => return None,
+    })
+}
+
+fn joined(op: char, a: Made, b: Made) -> Made {
+    // Which of two is added to which makes no difference; which two does.
+    let (a, b) = if matches!(op, '+' | '*') && b < a { (b, a) } else { (a, b) };
+    if a.len() + b.len() > DEEP { format!("({op}..)") } else { format!("({a}{op}{b})") }
+}
+
+/// Every number a function's code makes from two or more others, with how often. `constant` reads a
+/// number the program has at an address.
+pub fn made(code: &[Instruction], constant: &dyn Fn(&Instruction) -> Option<f64>) -> BTreeMap<Made, i32> {
+    let mut out = BTreeMap::new();
+    let mut stack: Vec<Made> = Vec::new();
+    let mut held: HashMap<(Register, Register, u32), Made> = HashMap::new();
+    let mut keep = |m: &Made| {
+        // One operator is no order.
+        if m.matches(['+', '-', '*', '/']).count() > 1 && !m.contains("..") {
+            *out.entry(m.clone()).or_default() += 1;
+        }
+    };
+    for i in code {
+        let memory = (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory);
+        let looked = |held: &HashMap<_, Made>| -> Made {
+            let whole = matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fiadd | Mnemonic::Fisub | Mnemonic::Fisubr | Mnemonic::Fimul | Mnemonic::Fidiv | Mnemonic::Fidivr);
+            if let Some(v) = constant(i).filter(|_| !whole) {
+                return format!("{v}");
+            }
+            held.get(&place(i)).filter(|_| !whole).cloned().unwrap_or_else(|| format!("{}{}", if whole { 'n' } else { 'f' }, size(i)))
+        };
+        let top = |stack: &mut Vec<Made>| stack.pop().unwrap_or_else(|| "?".into());
+        let nth = |r: Register| r.number();
+        match i.mnemonic() {
+            Mnemonic::Fld if memory => stack.push(looked(&held)),
+            Mnemonic::Fld => {
+                let k = nth(i.op0_register());
+                stack.push(stack.len().checked_sub(k + 1).and_then(|k| stack.get(k)).cloned().unwrap_or_else(|| "?".into()));
+            }
+            Mnemonic::Fild => stack.push(looked(&held)),
+            Mnemonic::Fldz => stack.push("0".into()),
+            Mnemonic::Fld1 => stack.push("1".into()),
+            Mnemonic::Fxch => {
+                let (n, k) = (stack.len(), i.op1_register().number().max(i.op0_register().number()));
+                if k < n {
+                    stack.swap(n - 1, n - 1 - k);
+                }
+            }
+            Mnemonic::Fstp | Mnemonic::Fst if memory => {
+                let v = stack.last().cloned().unwrap_or_else(|| "?".into());
+                keep(&v);
+                let round = if size(i) == 4 && v.contains(['+', '-', '*', '/']) { format!("float{v}") } else { v };
+                held.insert(place(i), round);
+                if i.mnemonic() == Mnemonic::Fstp {
+                    stack.pop();
+                }
+            }
+            Mnemonic::Fstp => {
+                let k = nth(i.op0_register());
+                let v = top(&mut stack);
+                if k > 0 && let Some(at) = stack.len().checked_sub(k) {
+                    stack[at] = v;
+                }
+            }
+            Mnemonic::Fsqrt | Mnemonic::Fchs | Mnemonic::Fabs | Mnemonic::Fsin | Mnemonic::Fcos => {
+                let v = top(&mut stack);
+                stack.push(format!("{:?}[{v}]", i.mnemonic()).to_lowercase());
+            }
+            Mnemonic::Fcom | Mnemonic::Fcomp | Mnemonic::Fcompp | Mnemonic::Ficomp | Mnemonic::Ficom => {
+                let v = stack.last().cloned().unwrap_or_default();
+                keep(&v);
+                let gone = match i.mnemonic() {
+                    Mnemonic::Fcompp => 2,
+                    Mnemonic::Fcomp | Mnemonic::Ficomp => 1,
+                    _ => 0,
+                };
+                for _ in 0..gone {
+                    if let Some(v) = stack.pop() {
+                        keep(&v);
+                    }
+                }
+            }
+            m if operator(m).is_some() => {
+                let Some((op, back)) = operator(m) else { continue };
+                let pops = matches!(m, Mnemonic::Faddp | Mnemonic::Fmulp | Mnemonic::Fsubp | Mnemonic::Fsubrp | Mnemonic::Fdivp | Mnemonic::Fdivrp);
+                if memory {
+                    let (a, b) = (top(&mut stack), looked(&held));
+                    stack.push(if back { joined(op, b, a) } else { joined(op, a, b) });
+                    continue;
+                }
+                let n = stack.len();
+                let (to, with) = (nth(i.op0_register()), nth(i.op1_register()));
+                let (Some(to), Some(with)) = (n.checked_sub(to + 1), n.checked_sub(with + 1)) else {
+                    stack.clear();
+                    continue;
+                };
+                let (a, b) = (stack[to].clone(), stack[with].clone());
+                stack[to] = if back { joined(op, b, a) } else { joined(op, a, b) };
+                if pops {
+                    stack.pop();
+                }
+            }
+            _ => {
+                if i.is_call_near() || i.is_call_near_indirect() {
+                    // What a call gives is new, and what was there may have changed.
+                    for v in &stack {
+                        keep(v);
+                    }
+                    stack.clear();
+                    held.clear();
+                } else if i.is_jmp_short_or_near() || i.is_jcc_short_or_near() || i.mnemonic() == Mnemonic::Ret {
+                    for v in &stack {
+                        keep(v);
+                    }
+                    if !i.is_jcc_short_or_near() {
+                        stack.clear();
+                    }
+                }
+                // Room on the stack is found from somewhere else then.
+                if i.stack_pointer_increment() != 0 || i.op0_register() == Register::ESP {
+                    held.clear();
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How two functions' numbers are made otherwise: only the first has it so, and only the second.
+pub fn unlike(a: &BTreeMap<Made, i32>, b: &BTreeMap<Made, i32>) -> (Vec<Made>, Vec<Made>) {
+    let only = |x: &BTreeMap<Made, i32>, y: &BTreeMap<Made, i32>| x.iter().filter(|(m, _)| !y.contains_key(*m)).map(|(m, _)| m.clone()).collect::<Vec<_>>();
+    (only(a, b), only(b, a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_x86::{Decoder, DecoderOptions};
+
+    fn of(bytes: &[u8]) -> BTreeMap<Made, i32> {
+        made(&Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE).into_iter().collect::<Vec<_>>(), &|_| None)
+    }
+
+    // fld [ecx]; fadd [ecx+4]; fadd [ecx+8]; fstp [edx]
+    const FIRST: [u8; 10] = [0xd9, 0x01, 0xd8, 0x41, 0x04, 0xd8, 0x41, 0x08, 0xd9, 0x1a];
+    // fld [ecx]; fmul [ecx+4]; fld [ecx+4]; fmul [ecx+8]; fadd [ecx+4]; faddp; fstp [edx]
+    const LATER: [u8; 18] = [0xd9, 0x01, 0xd8, 0x49, 0x04, 0xd9, 0x41, 0x04, 0xd8, 0x49, 0x08, 0xd8, 0x41, 0x04, 0xde, 0xc1, 0xd9, 0x1a];
+    // The same with the first product added to the second's before the last is: fld; fmul; fld; fmul; faddp; fadd; fstp
+    const OTHER: [u8; 18] = [0xd9, 0x01, 0xd8, 0x49, 0x04, 0xd9, 0x41, 0x04, 0xd8, 0x49, 0x08, 0xde, 0xc1, 0xd8, 0x41, 0x04, 0xd9, 0x1a];
+
+    #[test]
+    fn which_two_are_added_first_is_seen() {
+        assert_eq!(unlike(&of(&FIRST), &of(&FIRST)), (vec![], vec![]));
+        let (a, b) = unlike(&of(&LATER), &of(&OTHER));
+        assert_eq!((a.len(), b.len()), (1, 1), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn a_sum_kept_in_a_float_on_the_way_is_another_sum() {
+        // fld [ecx]; fadd [ecx+4]; fstp [ecx+16]; fld [ecx+16]; fadd [ecx+8]; fstp [edx]
+        let rounded = [0xd9, 0x01, 0xd8, 0x41, 0x04, 0xd9, 0x59, 0x10, 0xd9, 0x41, 0x10, 0xd8, 0x41, 0x08, 0xd9, 0x1a];
+        let (a, b) = unlike(&of(&FIRST), &of(&rounded));
+        assert!(!a.is_empty() && !b.is_empty(), "{a:?} {b:?}");
+    }
+}

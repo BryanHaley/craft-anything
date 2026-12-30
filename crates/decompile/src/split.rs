@@ -20,6 +20,8 @@ pub struct Split {
     pub library: BTreeSet<u32>,
     /// Stretches of code that are all library.
     pub library_blocks: Vec<(u32, u32)>,
+    /// The libraries it was linked with.
+    pub libraries: crate::whole::Libraries,
     pub compiler: Compiler,
     targets: BTreeMap<u32, Target>,
 }
@@ -57,11 +59,19 @@ impl Split {
         if let Ok(l) = json(&folder.join("library.json")) {
             for f in list(&l) {
                 let Some(e) = entry(&f) else { continue };
+                if f.get("library_name").and_then(Value::as_str).is_some_and(of_any_file) {
+                    continue;
+                }
                 library.insert(e);
                 if let Some(n) = f.get("library_name").and_then(Value::as_str) {
                     names.insert(e, n.to_string());
                 }
             }
+        }
+        let mut libs = crate::whole::Libraries::of(folder);
+        for e in libs.doubt(&image) {
+            library.remove(&e);
+            names.remove(&e);
         }
         let compiler = compiler(folder)?;
         let libraries: Vec<PathBuf> = compiler.include.iter().filter_map(|i| Some(i.parent()?.join("lib"))).collect();
@@ -83,8 +93,17 @@ impl Split {
             }
             program = Program::new(std::mem::take(&mut program.image), &starts, names.clone());
         }
-        program.known = program.names.iter().filter(|n| !crate::library::in_place(n.1)).filter_map(|(a, n)| Some((*a, crate::library::known(n)?))).collect();
         let library_blocks = blocks(&program, &library);
+        // What a split didn't recognise of the library, by its code.
+        let unsaid = |e: &&u32| !program.names.contains_key(e) && library_blocks.iter().any(|b| (b.0..=b.1).contains(*e));
+        let places: BTreeSet<u32> = program.functions.keys().filter(unsaid).copied().collect();
+        let had = libs.known.len();
+        libs.look(&program, &places, crate::whole::SURE);
+        for k in &libs.known[had..] {
+            library.insert(k.at);
+            program.names.insert(k.at, k.name.clone());
+        }
+        program.known = program.names.iter().filter(|n| !crate::library::in_place(n.1)).filter_map(|(a, n)| Some((*a, crate::library::known(n)?))).collect();
         // The library files that came with the program, where they're there.
         let modules: Vec<Module> = std::fs::read_dir(folder.join("modules"))
             .into_iter()
@@ -92,7 +111,7 @@ impl Split {
             .filter_map(|e| Some(Module::read(&e.file_name().to_string_lossy(), Image::pe(std::fs::read(e.path()).ok()?)?)))
             .collect();
         let shapes = Shapes::beside(&program, &crate::facts::import_sizes(&libraries), &modules);
-        let mut s = Self { studied: Studied { program, shapes, list: Vec::new() }, library, library_blocks, compiler, targets: BTreeMap::new() };
+        let mut s = Self { studied: Studied { program, shapes, list: Vec::new() }, library, library_blocks, compiler, targets: BTreeMap::new(), libraries: libs };
         s.studied.list = s.own();
         s.targets = s.own().into_iter().filter_map(|e| Some((e, Target::new(&s.program, s.program.functions.get(&e)?)))).collect();
         Ok(s)
@@ -104,7 +123,46 @@ impl Split {
         let last = self.library_blocks.iter().map(|b| b.0).max().unwrap_or(u32::MAX);
         let stubs = crate::cover::stubs(&self.program);
         let inside = |e: u32| self.library_blocks.iter().any(|b| e >= b.0 && e <= b.1);
-        self.program.functions.keys().copied().filter(|e| *e < last && !self.library.contains(e) && !stubs.contains(e) && !inside(*e)).collect()
+        let not = |e: &u32| self.library.contains(e) || stubs.contains(e) || inside(*e);
+        let mut own: BTreeSet<u32> = self.program.functions.keys().copied().filter(|e| *e < last && !not(e)).collect();
+        // What makes the program's own variables before it starts, and what ends them, comes after
+        // the library: it uses what the program's other functions use, or one of these calls it.
+        let ends: BTreeSet<u32> = self.program.exceptions.iter().flat_map(|(h, t)| t.unwind.iter().map(|u| u.1).chain([*h])).collect();
+        let mut later: Vec<(u32, BTreeSet<u32>)> = Vec::new();
+        for (e, f) in self.program.functions.range(last..).filter(|f| !not(f.0) && !ends.contains(f.0)) {
+            later.push((*e, self.uses(f)));
+        }
+        let mut used: BTreeSet<u32> = own.iter().filter_map(|e| self.program.functions.get(e)).flat_map(|f| self.uses(f)).collect();
+        let theirs: BTreeSet<u32> = self.program.functions.iter().filter(|f| not(f.0)).flat_map(|f| self.uses(f.1)).collect();
+        used.retain(|a| !theirs.contains(a));
+        loop {
+            let (new, rest): (Vec<_>, Vec<_>) =
+                later.into_iter().partition(|(e, u)| used.contains(e) || u.iter().any(|a| used.contains(a) || own.contains(a)));
+            later = rest;
+            if new.is_empty() {
+                return own.into_iter().collect();
+            }
+            for (e, u) in new {
+                own.insert(e);
+                used.extend(u.into_iter().filter(|a| !theirs.contains(a)));
+            }
+        }
+    }
+
+    /// Every place a function's code names.
+    fn uses(&self, f: &crate::program::Function) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        for i in self.program.instructions(f) {
+            if i.is_call_near() || i.is_jmp_near() {
+                out.insert(i.near_branch32());
+            }
+            out.extend((0..i.op_count()).filter(|k| i.op_kind(*k) == iced_x86::OpKind::Immediate32).map(|_| i.immediate32()));
+            if i.memory_displ_size() == 4 {
+                out.insert(i.memory_displacement32());
+            }
+        }
+        out.retain(|a| self.program.image.mapped(*a) && !f.contains(*a));
+        out
     }
 
     /// What every byte of the program's code is.
@@ -223,12 +281,36 @@ impl Split {
     /// The table of functions the original's function puts in an object, where it has those that are
     /// known of a compiled one.
     pub fn table_like(&self, entry: u32, held: &[(u32, String)]) -> Option<u32> {
-        let f = self.program.functions.get(&entry)?;
         let known: Vec<(u32, u32)> = held.iter().filter_map(|(k, n)| Some((*k, address_in(n)?))).collect();
-        let mut all: Vec<u32> =
-            self.program.instructions(f).iter().filter(|i| i.op_count() == 2).map(iced_x86::Instruction::immediate32).filter(|a| !crate::types::slots(&self.program, *a).is_empty()).collect();
-        all.dedup();
-        all.into_iter().find(|t| !known.is_empty() && known.iter().all(|(k, a)| self.program.image.u32(t + k) == Some(*a)))
+        self.tables(entry).into_iter().find(|t| !known.is_empty() && known.iter().all(|(k, a)| self.program.image.u32(t + k) == Some(*a)))
+    }
+
+    /// The tables of functions the original's function names, in the order it does.
+    fn tables(&self, entry: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        for i in self.program.functions.get(&entry).map(|f| self.program.instructions(f)).unwrap_or_default() {
+            let at = i.immediate32();
+            if i.op_count() == 2 && !out.contains(&at) && !crate::types::slots(&self.program, at).is_empty() {
+                out.push(at);
+            }
+        }
+        out
+    }
+
+    /// Which of the original's tables each of a compiled function's is, where they're as many: both
+    /// name them in the same order.
+    pub fn tables_in_order(&self, entry: u32, c: &Compiled) -> std::collections::HashMap<String, u32> {
+        let mut ours: Vec<&String> = Vec::new();
+        for (r, _) in c.refs.values() {
+            if let Refers::Symbol { name, .. } = r
+                && name.starts_with("??_7")
+                && !ours.contains(&name)
+            {
+                ours.push(name);
+            }
+        }
+        let theirs = self.tables(entry);
+        if ours.len() == theirs.len() { ours.into_iter().cloned().zip(theirs).collect() } else { Default::default() }
     }
 
     fn places_in(&self, start: u32, c: &Compiled) -> Vec<(String, u32)> {
@@ -252,6 +334,13 @@ impl Split {
             None => Some(compare(&self.program, f, &Target::new(&self.program, f), &c)),
         }
     }
+}
+
+/// Whether a name is one the compiler makes up for what sets up a file's variables. Such a function
+/// is much the same in every program that has a variable with a constructor, so one that looks like
+/// a library's needn't be it.
+pub fn of_any_file(name: &str) -> bool {
+    name.trim_start_matches('_').strip_prefix("$E").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Stretches where almost every function is a recognised library one: a linker puts a library's

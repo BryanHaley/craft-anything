@@ -36,18 +36,21 @@ const RELATIVE: u16 = 0x14;
 /// `jmp` and how far.
 const JUMP: usize = 5;
 
-struct Part<'a> {
-    bytes: &'a [u8],
-    size: u32,
+pub(crate) struct Part<'a> {
+    pub bytes: &'a [u8],
+    pub size: u32,
     align: u32,
+    pub code: bool,
     /// Where each place the linker fills in is, its symbol and its kind.
-    places: Vec<(u32, u32, u16)>,
+    pub places: Vec<(u32, u32, u16)>,
 }
 
-struct Symbol {
-    name: String,
-    value: u32,
-    section: i16,
+pub(crate) struct Symbol {
+    pub name: String,
+    pub value: u32,
+    pub section: i16,
+    /// Whether it's for all to see, or its own file's.
+    pub class: u8,
 }
 
 fn number(r: Register) -> u8 {
@@ -117,13 +120,13 @@ fn to_stack(p: &Proto, at: u32, to: u32, pops: bool) -> Vec<u8> {
 }
 
 /// One object file, as it's put in the program.
-struct Whole<'a> {
-    parts: BTreeMap<i16, Part<'a>>,
-    symbols: HashMap<u32, Symbol>,
+pub(crate) struct Whole<'a> {
+    pub parts: BTreeMap<i16, Part<'a>>,
+    pub symbols: HashMap<u32, Symbol>,
 }
 
 impl<'a> Whole<'a> {
-    fn read(b: &'a [u8]) -> Option<Self> {
+    pub fn read(b: &'a [u8]) -> Option<Self> {
         let (n, symptr, nsym) = (u16_at(b, 2)?, u32_at(b, 8)? as usize, u32_at(b, 12)?);
         let strings = symptr + 18 * nsym as usize;
         let name =
@@ -141,12 +144,12 @@ impl<'a> Whole<'a> {
                 .map(|k| Some((u32_at(b, rel + 10 * k)?, u32_at(b, rel + 10 * k + 4)?, u16_at(b, rel + 10 * k + 8)?)))
                 .collect::<Option<Vec<_>>>()?;
             let align = 1 << ((flags >> 20 & 15).max(1) - 1);
-            parts.insert(i as i16 + 1, Part { bytes, size, align, places });
+            parts.insert(i as i16 + 1, Part { bytes, size, align, code: flags & 0x20 != 0, places });
         }
         let (mut symbols, mut i) = (HashMap::new(), 0u32);
         while i < nsym {
             let o = symptr + 18 * i as usize;
-            symbols.insert(i, Symbol { name: name(o)?, value: u32_at(b, o + 8)?, section: u16_at(b, o + 12)? as i16 });
+            symbols.insert(i, Symbol { name: name(o)?, value: u32_at(b, o + 8)?, section: u16_at(b, o + 12)? as i16, class: *b.get(o + 16)? });
             i += 1 + u32::from(*b.get(o + 17)?);
         }
         Some(Self { parts, symbols })
@@ -154,14 +157,14 @@ impl<'a> Whole<'a> {
 }
 
 /// The program's own names, turned round.
-struct Names {
+pub(crate) struct Names {
     known: HashMap<String, u32>,
     /// By function, where it's called with all its arguments on the stack.
     doors: BTreeMap<u32, u32>,
 }
 
 impl Names {
-    fn of(s: &Split) -> Self {
+    pub fn of(s: &Split) -> Self {
         let mut known = HashMap::new();
         for (at, i) in &s.program.image.imports {
             known.insert(format!("__imp_{}", i.name), *at);
@@ -175,7 +178,7 @@ impl Names {
     }
 
     /// Where a name is, by what's known of the function that uses it first.
-    fn find(&self, name: &str, own: &HashMap<String, u32>) -> Option<u32> {
+    pub fn find(&self, name: &str, own: &HashMap<String, u32>) -> Option<u32> {
         if name == "__except_list" {
             return Some(0);
         }
