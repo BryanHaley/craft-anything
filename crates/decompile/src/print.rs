@@ -707,7 +707,7 @@ impl<'a> Printer<'a> {
     /// The structure's name where its fields are needed.
     fn full(&self, l: usize) -> String {
         let whole = self.strides.get(&l).copied();
-        let Some(l) = self.layout(l) else { return String::new() };
+        let Some(l) = self.layout(l).filter(|l| !l.name.is_empty()) else { return String::new() };
         if !self.used.borrow().contains_key(&l.name) {
             let fields = l.members(&|x| self.star(x), &|x| self.full(x), whole, self.l);
             self.used.borrow_mut().insert(l.name.clone(), fields);
@@ -917,7 +917,7 @@ impl<'a> Printer<'a> {
     /// structure is what it is.
     fn part(&self, e: &Expr, want: usize) -> Option<String> {
         let from = base(e);
-        if !self.linked() || self.making && (*from != Expr::This || self.this().is_none()) || self.layout(want)?.plain.is_some() {
+        if !self.linked() || self.hidden(from) || self.layout(want)?.plain.is_some() {
             return None;
         }
         let (vars, more) = self.vars.get(&self.s.entry)?;
@@ -931,6 +931,16 @@ impl<'a> Printer<'a> {
         }
         self.full(l);
         Some(format!("{}{path}", Self::on(self.ptr(from, l, 20))))
+    }
+
+    /// Whether something goes by another name in the constructor being written.
+    fn hidden(&self, from: &Expr) -> bool {
+        self.making
+            && match from {
+                Expr::This => self.this().is_none(),
+                Expr::Local(v, _) => !self.within.contains(v),
+                _ => true,
+            }
     }
 
     /// How many of a structure, or of whatever a pointer is to, are added to one.
@@ -963,7 +973,7 @@ impl<'a> Printer<'a> {
     /// The address of a member, by its name, where a sum is that.
     fn address(&self, e: &Expr) -> Option<String> {
         let from = base(e);
-        if !self.linked() || from == e || matches!(from, Expr::Text(..)) || self.making && (*from != Expr::This || self.this().is_none()) {
+        if !self.linked() || from == e || matches!(from, Expr::Text(..)) || self.hidden(from) {
             return None;
         }
         let (vars, more) = self.vars.get(&self.s.entry)?;
@@ -1030,7 +1040,7 @@ impl<'a> Printer<'a> {
             return (from == a).then(|| (format!("*{}", self.ptr(from, l, 11)), f.ty, None));
         }
         if let Expr::Local(v, _) = from {
-            if self.making {
+            if self.making && !(self.linked() && self.within.contains(v)) {
                 return None;
             }
             let Role::Object(b) = self.s.vars.get(*v)?.role else { return None };
@@ -1095,9 +1105,18 @@ impl<'a> Printer<'a> {
             for k in 0..all.len() {
                 let _ = writeln!(self.out, "struct {name}_{k};");
             }
+            let makes: Vec<&[Stmt]> = all
+                .iter()
+                .filter_map(|x| match x {
+                    Stmt::Pass(v, make) if self.words(*v) == size && crate::passed::handed_back(make).is_none() => Some(&make[..]),
+                    _ => None,
+                })
+                .collect();
+            let fields = self.members_made(&makes, Some(4 * size)).unwrap_or_else(|| format!("int w[{size}];"));
+            let first = if self.built.is_some() { "*(int *)this" } else { "w[0]" };
             let _ = writeln!(
                 self.out,
-                "struct {name} {{\n    int w[{size}];\n    {name}(const {name}&);\n    ~{name}();\n    __forceinline {name}(int a) {{ w[0] = a; }}"
+                "struct {name} {{\n    {fields}\n    {name}(const {name}&);\n    ~{name}();\n    __forceinline {name}(int a) {{ {first} = a; }}"
             );
             for (k, x) in all.iter().enumerate() {
                 let Stmt::Pass(v, make) = x else { continue };
@@ -1109,6 +1128,7 @@ impl<'a> Printer<'a> {
                 self.maker(make, false);
                 self.line(1, "}");
             }
+            self.built = None;
             self.out.push_str("};\n");
         }
     }
@@ -1123,7 +1143,8 @@ impl<'a> Printer<'a> {
             let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
             self.built = of.get(&k).copied();
             let on = self.built.map_or_else(String::new, |l| format!(" : {}", self.full(l)));
-            let _ = writeln!(self.out, "struct H{k}{on} {{\n    __forceinline int then({}) {{", takes.join(", "));
+            let own = if on.is_empty() { self.members_made(&[make], None).map_or_else(String::new, |f| format!("    {f}\n")) } else { String::new() };
+            let _ = writeln!(self.out, "struct H{k}{on} {{\n{own}    __forceinline int then({}) {{", takes.join(", "));
             self.maker(make, false);
             self.built = None;
             self.out.push_str(if crate::structure::ends(make) { "    }\n};\n" } else { "        return (int)this;\n    }\n};\n" });
@@ -1182,6 +1203,61 @@ impl<'a> Printer<'a> {
             }
             _ => format!("{name}(0)"),
         }
+    }
+
+    /// The members of a class that's made here, by what's done to them here: written out, with the
+    /// class being the one that `this` is until [`Self::built`] says otherwise.
+    fn members_made(&mut self, makes: &[&[Stmt]], bytes: Option<u32>) -> Option<String> {
+        if !self.linked() {
+            return None;
+        }
+        let mut uses: BTreeMap<(i32, Ty), u32> = BTreeMap::new();
+        let mut stores: Vec<(i32, Expr)> = Vec::new();
+        let at = |a: &Expr| match a {
+            Expr::This => Some(0),
+            Expr::Bin(Bin::Add, x, n) => match (&**x, &**n) {
+                (Expr::This, Expr::Num(n, _)) => i32::try_from(*n).ok().filter(|n| *n > 0),
+                _ => None,
+            },
+            _ => None,
+        };
+        for make in makes {
+            each_expr(make, &mut |e| {
+                if let Expr::At(t, a) = e
+                    && let Some(k) = at(a)
+                {
+                    *uses.entry((k, *t)).or_default() += 1;
+                }
+            });
+            each_stmt(make, &mut |x| {
+                if let Stmt::Store(t, a, e, _) = x
+                    && let Some(k) = at(a)
+                {
+                    *uses.entry((k, *t)).or_default() += 1;
+                    stores.push((k, e.clone()));
+                }
+            });
+        }
+        uses.retain(|(k, t), _| bytes.is_none_or(|b| k + t.bytes(self.l.short) as i32 <= b as i32));
+        if uses.is_empty() {
+            return None;
+        }
+        let mut l = Layout::made(&uses);
+        for (k, f) in l.fields.iter_mut().filter(|(_, f)| matches!(f.ty, Ty::Int(4, _))) {
+            let mut to = BTreeSet::new();
+            for (_, e) in stores.iter().filter(|s| s.0 == *k && !matches!(s.1, Expr::Num(0, _))) {
+                to.insert(match e {
+                    Expr::Text(..) => self.t.plain_of(Ty::Int(1, true)),
+                    e => self.points(e).or_else(|| if e.is_address() { self.t.plain_of(Ty::Void) } else { None }),
+                });
+            }
+            f.to = if to.len() == 1 { to.pop_first().flatten() } else { None };
+        }
+        let fields = l.members(&|x| self.star(x), &|x| self.full(x), bytes.map(|b| b as i32), self.l);
+        let more = &mut self.vars.get_mut(&self.s.entry)?.1;
+        self.built = Some(self.t.layouts.len() + more.len());
+        more.push(l);
+        Some(fields)
     }
 
     /// The body of a constructor.
@@ -1330,6 +1406,8 @@ impl<'a> Printer<'a> {
                 if more > 0 {
                     let _ = writeln!(self.out, "    int w[{}];", more / 4);
                 }
+            } else if let Some(fields) = makes.get(k).and_then(|m| self.members_made(&[&m[..]], Some(bytes.next_multiple_of(4).max(4)))) {
+                let _ = writeln!(self.out, "struct T{k} {{\n    {fields}");
             } else {
                 let _ = writeln!(self.out, "struct T{k} {{\n    int w[{}];", bytes.div_ceil(4).max(1));
             }
@@ -1559,7 +1637,9 @@ impl<'a> Printer<'a> {
             for n in makes.iter().filter_map(|m| self.told_apart(m)).collect::<BTreeSet<_>>() {
                 let _ = writeln!(self.out, "struct {}_{n};", self.returned());
             }
-            let _ = writeln!(self.out, "struct {0} {{\n    int w[1];\n    ~{0}();", self.returned());
+            let all: Vec<&[Stmt]> = makes.iter().map(|m| &m[..]).collect();
+            let fields = self.members_made(&all, Some(4)).unwrap_or_else(|| "int w[1];".to_string());
+            let _ = writeln!(self.out, "struct {0} {{\n    {fields}\n    ~{0}();", self.returned());
             for (_, m) in makes.iter().enumerate().filter(|(k, m)| !makes[..*k].contains(m)) {
                 let tag = self.told_apart(m).map(|n| format!("{}_{n} *", self.returned()));
                 let takes: Vec<String> = tag.into_iter().chain(self.taken(m).iter().map(|(t, n, _)| format!("{t} {n}"))).collect();
@@ -1567,6 +1647,7 @@ impl<'a> Printer<'a> {
                 self.maker(m, false);
                 self.line(1, "}");
             }
+            self.built = None;
             self.out.push_str("};\n");
             let rest = params.get(1..).unwrap_or(&[]).join(", ");
             let class = format!("C_{:08x}", s.entry);

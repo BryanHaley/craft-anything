@@ -368,6 +368,11 @@ impl Layout {
         out
     }
 
+    /// One for what a class made here has done to its members.
+    pub(crate) fn made(uses: &BTreeMap<(i32, Ty), u32>) -> Self {
+        Self::of(String::new(), uses, true, false)
+    }
+
     fn of(name: String, uses: &BTreeMap<(i32, Ty), u32>, keep: bool, short: bool) -> Self {
         // Compilers for DOS put a number at any address when they're told nothing about it.
         let round = |t: Ty| if short { 1 } else { t.size() as i32 };
@@ -826,9 +831,11 @@ impl Types {
         }
         for ((l, k), h) in all {
             let Some(f) = self.layouts.get_mut(l).and_then(|l| l.fields.get_mut(&k)) else { continue };
-            if f.to.is_some() && h.number > h.through {
+            if h.text > h.through.max(h.number) && f.ty.size() == 4 && !f.ty.is_float() {
+                f.to = Some(any + 1);
+            } else if f.to.is_some() && h.number > h.through {
                 f.to = None;
-            } else if f.to.is_none() && matches!(f.ty, Ty::Int(4, _)) && h.number == 0 && h.text + h.address > 0 {
+            } else if f.to.is_none() && matches!(f.ty, Ty::Int(4, _)) && h.number < h.text + h.address {
                 f.to = Some(any + usize::from(h.text > 0));
             }
         }
@@ -1043,6 +1050,11 @@ impl Types {
             break;
         }
         out + &format!("field_{at:x}")
+    }
+
+    /// Where a pointer to one plain type points.
+    pub fn plain_of(&self, t: Ty) -> Option<usize> {
+        self.layouts.iter().rposition(|l| l.plain == Some(t))
     }
 
     /// How many bytes an object of a member function's class has, as far as anyone looks at it.
