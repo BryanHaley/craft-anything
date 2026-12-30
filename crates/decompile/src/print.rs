@@ -1118,12 +1118,46 @@ impl<'a> Printer<'a> {
         let s: &'a Source = self.s;
         let mut all = BTreeMap::new();
         steps(&s.body, &mut all);
+        let of = self.stepped_on();
         for (k, make) in all {
             let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
-            let _ = writeln!(self.out, "struct H{k} {{\n    __forceinline int then({}) {{", takes.join(", "));
+            self.built = of.get(&k).copied();
+            let on = self.built.map_or_else(String::new, |l| format!(" : {}", self.full(l)));
+            let _ = writeln!(self.out, "struct H{k}{on} {{\n    __forceinline int then({}) {{", takes.join(", "));
             self.maker(make, false);
+            self.built = None;
             self.out.push_str(if crate::structure::ends(make) { "    }\n};\n" } else { "        return (int)this;\n    }\n};\n" });
         }
+    }
+
+    /// What structure each value something's done with on the way is an address of.
+    fn stepped_on(&self) -> BTreeMap<usize, usize> {
+        let mut out: BTreeMap<usize, usize> = BTreeMap::new();
+        if !self.linked() {
+            return out;
+        }
+        let mut on: Vec<(usize, Expr)> = Vec::new();
+        each_expr(&self.s.body, &mut |e| {
+            if let Expr::Call(c) = e
+                && let (Who::Then(k), Some(x)) = (&c.who, c.args.first())
+            {
+                on.push((*k, x.clone()));
+            }
+        });
+        // One that's done to what another gives back is found once that one is.
+        for _ in 0..on.len().min(16) {
+            for (k, x) in &on {
+                let l = match x {
+                    Expr::Call(c) if let Who::Then(j) = c.who => out.get(&j).copied(),
+                    Expr::Made(n, _) => self.s.things.get(n).and_then(|t| self.t.class(t.by)),
+                    x => self.points(x),
+                };
+                if let Some(l) = l.filter(|l| self.layout(*l).is_some_and(|x| x.plain.is_none() && x.class.is_none() && x.size() > 0)) {
+                    out.insert(*k, l);
+                }
+            }
+        }
+        out
     }
 
     fn arity(&self, c: &Call) -> usize {

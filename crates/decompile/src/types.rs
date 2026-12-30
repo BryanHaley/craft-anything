@@ -583,10 +583,12 @@ impl Types {
                 g.join_alike(a, b, by, &mut doubtful);
             }
             calls.sort_by_key(|(at, k, ..)| (*k > 0, callers.get(at).copied().unwrap_or_default(), *at));
+            let places: BTreeSet<usize> = g.ids.iter().filter(|t| matches!(t.0, Term::Local(..))).map(|t| *t.1).collect();
             for (_, k, a, b, by) in std::mem::take(&mut calls) {
                 g.join_alike(a, b, by, &mut doubtful);
-                // What a function's object isn't all of is what it's in.
-                if k == 0 {
+                // What a function's object isn't all of is what it's in, but one place on the stack is
+                // used for several objects after one another.
+                if k == 0 && !places.contains(&b) {
                     inner.push((a, b, 0));
                 }
             }

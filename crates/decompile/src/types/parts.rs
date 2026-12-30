@@ -168,6 +168,12 @@ impl Graph {
         }
     }
 
+    /// Whether two are known to be of different structures.
+    pub(super) fn doubted(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.find(a), self.find(b));
+        a != b && self.unlike(a, b)
+    }
+
     fn unlike(&self, a: usize, b: usize) -> bool {
         const SEVERAL: usize = 4;
         // Every structure has something at its start.
@@ -231,7 +237,7 @@ impl Graph {
                 if !self.has(have, part) && !self.has(part, have) {
                     self.join(have, part);
                     // The one that has the other at its start is the whole of the two.
-                    if self.find(have) != self.find(part) {
+                    if self.find(have) != self.find(part) && !self.doubted(have, part) {
                         let (big, small) = if self.size(part) > self.size(have) { (part, have) } else { (have, part) };
                         self.nodes[whole].parts.insert(at, big);
                         if self.size(big) > self.size(small) && !self.nodes[big].parts.contains_key(&0) {
@@ -287,8 +293,24 @@ impl Graph {
             let mut kept: BTreeMap<i32, usize> = BTreeMap::new();
             let mut end = 0;
             for (n, (k, x)) in parts.iter().copied().enumerate() {
-                let size = self.size(x);
-                let next = parts.get(n + 1).map_or(i32::MAX, |p| p.0);
+                let mut size = self.size(x);
+                // One nobody has seen all of goes on to the end of what's looked at last in it.
+                if self.nodes[x].room.is_none() && k % 4 == 0 {
+                    for (j, t) in self.nodes[i].uses.keys() {
+                        let to = j + t.bytes(self.short) as i32;
+                        if *j >= k && *j < k + size && to > k + size {
+                            size = to - k;
+                        }
+                    }
+                }
+                // What starts further in it is in it, and not beside it.
+                for (j, y) in parts[n + 1..].iter().take_while(|p| p.0 < k + size) {
+                    let fits = j + self.size(*y) <= k + size && self.nodes[x].parts.range(..=j - k).next_back().is_none_or(|(at, z)| at + self.size(*z) <= j - k);
+                    if *y != x && fits && !self.has(*y, x) {
+                        self.nodes[x].parts.insert(j - k, *y);
+                    }
+                }
+                let next = parts[n + 1..].iter().find(|p| p.0 >= k + size || !self.nodes[x].parts.contains_key(&(p.0 - k))).map_or(i32::MAX, |p| p.0);
                 let across = self.nodes[i].uses.keys().any(|(j, t)| {
                     let to = j + t.bytes(self.short) as i32;
                     *j < k + size && to > k + size || *j < k && to > k
