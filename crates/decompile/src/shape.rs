@@ -125,6 +125,8 @@ pub struct Shapes {
     pub reach: crate::reach::Reach,
     /// Which of its arguments each function reads something behind.
     pub reads: crate::reach::Reads,
+    /// The functions that give back the address they got first on the stack.
+    pub back: BTreeSet<u32>,
     /// The bytes there are at least from each place in each function's frame that a callee goes into.
     pub rooms: BTreeMap<u32, BTreeMap<i32, i32>>,
 }
@@ -202,6 +204,17 @@ fn bit(r: Register) -> u32 {
 
 /// The registers no convention passes an argument in: eax, ebx, esi and edi.
 const CHOSEN: u32 = 1 | 8 | 64 | 128;
+
+/// Whether the stack pointer is soon noted down as it is now: what's there is room for an object.
+fn room_follows(next: &[Instruction]) -> bool {
+    let pointer = |j: &Instruction| {
+        j.mnemonic() == Mnemonic::Mov && j.op1_register() == Register::ESP && j.op0_kind() == OpKind::Register && j.op0_register() != Register::EBP
+    };
+    let still = |j: &&Instruction| {
+        j.flow_control() == FlowControl::Next && j.stack_pointer_increment() == 0 && !(j.op0_register() == Register::ESP && by_number(j).is_some())
+    };
+    next.iter().take(8).take_while(still).any(pointer)
+}
 
 /// The registers of a [`Proto::chosen`], in the order its parameters are written.
 pub fn chosen_in(set: u32) -> impl Iterator<Item = Register> {
@@ -536,7 +549,8 @@ impl Shapes {
             s.order(&code);
         }
         if p.visual && !p.object {
-            (s.reach, s.reads, s.rooms) = crate::reach::find(p, &s, &outside);
+            let known = crate::reach::find(p, &s, &outside);
+            (s.reach, s.reads, s.rooms, s.back) = (known.reach, known.reads, known.rooms, known.back);
         }
         s
     }
@@ -797,18 +811,7 @@ impl Shapes {
                     Mnemonic::Add if by_number(i).is_some() => {
                         st.pop(by_number(i).unwrap_or_default());
                         // What's left there of the arguments of the calls before is room for an object.
-                        let pointer = |j: &Instruction| {
-                            j.mnemonic() == Mnemonic::Mov
-                                && j.op1_register() == Register::ESP
-                                && j.op0_kind() == OpKind::Register
-                                && j.op0_register() != Register::EBP
-                        };
-                        let still = |j: &&Instruction| {
-                            j.flow_control() == FlowControl::Next
-                                && j.stack_pointer_increment() == 0
-                                && !(j.op0_register() == Register::ESP && by_number(j).is_some())
-                        };
-                        if p.visual && !p.object && code[k + 1..].iter().take(8).take_while(still).any(pointer) {
+                        if p.visual && !p.object && room_follows(&code[k + 1..]) {
                             let left = st.words.iter().rev().take_while(|w| **w == Word::Taken).count();
                             st.words.iter_mut().rev().take(left).for_each(|w| *w = Word::Pushed);
                             // A call of any number was taken to have what's taken off here: one more was for it.
@@ -930,6 +933,11 @@ impl Shapes {
                             // The caller takes these off later; no other call gets them.
                             for w in st.words.iter_mut().rev().take(taken as usize) {
                                 *w = Word::Taken;
+                            }
+                            // Unless it leaves them there as the room for an object.
+                            if p.visual && !p.object && taken > 0 && c.pops == 0 && room_follows(&code[k + 1..]) {
+                                st.words.iter_mut().rev().take(taken as usize).for_each(|w| *w = Word::Pushed);
+                                sh.left.insert(at, 4 * taken as i32);
                             }
                             st.float += i32::from(c.gives == Gives::Float) - c.floats as i32;
                             if !c.returns {

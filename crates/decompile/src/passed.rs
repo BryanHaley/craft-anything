@@ -39,6 +39,14 @@ pub fn rooms(code: &[Instruction], shape: &Shape) -> BTreeMap<u32, (i32, bool)> 
         let of = |i: &Instruction| i.mnemonic() == Mnemonic::Mov && i.op_count() == 2 && i.op1_register() == Register::ESP;
         let takes = of(i) && i.op0_kind() == OpKind::Register && i.op0_register() != Register::EBP;
         let Some(depth) = shape.depth.get(&i.ip32()).filter(|_| takes) else { continue };
+        // A call can leave what it was given as the room.
+        let leaves = |j: &Instruction| j.is_call_near() && shape.left.contains_key(&j.ip32());
+        if let Some(j) = code[..k].iter().rev().take(12).take_while(|j| shape.depth.get(&j.ip32()) == Some(depth)).find(|j| j.flow_control() != FlowControl::Next)
+            && leaves(j)
+        {
+            out.insert(j.ip32(), (*depth, false));
+            continue;
+        }
         let before = code[..k].iter().rev().take(12).take_while(|j| j.flow_control() == FlowControl::Next);
         // Nothing else is put on the stack in between.
         let mut noted = false;

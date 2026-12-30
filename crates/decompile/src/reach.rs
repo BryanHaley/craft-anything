@@ -87,6 +87,8 @@ struct Found {
     given: BTreeMap<Place, i32>,
     reads: BTreeSet<Place>,
     rooms: BTreeMap<i32, i32>,
+    /// It gives back its first argument on the stack, whichever way it ends.
+    back: Option<bool>,
 }
 
 impl Found {
@@ -108,6 +110,7 @@ struct Walk<'a> {
     shape: &'a Shape,
     reach: &'a Reach,
     reads: &'a Reads,
+    back: &'a BTreeSet<u32>,
     info: InstructionInfoFactory,
     found: Found,
 }
@@ -156,9 +159,14 @@ impl Walk<'_> {
             if let Some(d) = depth {
                 self.call(now, i, d - 4);
             }
+            let gives = match call_target(self.p, i) {
+                Target::Direct(t) if self.back.contains(&t) => depth.and_then(|d| now.slot(d)),
+                _ => None,
+            };
             for r in [Register::EAX, Register::ECX, Register::EDX] {
                 now.set(r, None);
             }
+            now.set(Register::EAX, gives);
             return;
         }
         let at = if i.op_kinds().any(|k| k == OpKind::Memory) { self.address(now, i) } else { None };
@@ -249,6 +257,7 @@ impl Walk<'_> {
         let mut into: BTreeMap<u32, Now> = BTreeMap::from([(f.entry, start)]);
         for _ in 0..8 {
             let mut again = false;
+            self.found.back = None;
             let mut now: Option<Now> = None;
             for i in code {
                 if let Some(other) = into.get_mut(&i.ip32()) {
@@ -285,13 +294,19 @@ impl Walk<'_> {
                         now = None;
                     }
                     FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => {
+                        self.found.back = Some(false);
                         if let Some(d) = self.shape.depth.get(&i.ip32()) {
                             let n = n.clone();
                             self.call(&n, i, *d);
                         }
                         now = None;
                     }
-                    FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => now = None,
+                    FlowControl::Return => {
+                        let own = n.get(Register::EAX) == Some(Value::Given(4, 0));
+                        self.found.back = Some(own && self.found.back != Some(false));
+                        now = None;
+                    }
+                    FlowControl::Interrupt | FlowControl::Exception => now = None,
                     _ => self.step(n, i),
                 }
             }
@@ -367,19 +382,30 @@ pub fn copied(code: &[Instruction], shape: &Shape) -> BTreeMap<i32, i32> {
     out
 }
 
+/// What's known of the whole program.
+#[derive(Debug, Default)]
+pub struct Known {
+    pub reach: Reach,
+    pub reads: Reads,
+    pub rooms: BTreeMap<u32, BTreeMap<i32, i32>>,
+    /// The functions that give back the address they got first on the stack.
+    pub back: BTreeSet<u32>,
+}
+
 /// Every function's reach, and the room behind the addresses in each one's frame, with what is known
 /// of the functions outside.
-pub fn find(p: &Program, shapes: &Shapes, outside: &Reach) -> (Reach, Reads, BTreeMap<u32, BTreeMap<i32, i32>>) {
+pub fn find(p: &Program, shapes: &Shapes, outside: &Reach) -> Known {
     let code: Vec<(&Function, Vec<Instruction>)> = p.functions.values().map(|f| (f, p.instructions(f))).collect();
     let (mut reach, mut rooms) = (outside.clone(), BTreeMap::new());
+    let mut back = BTreeSet::new();
     let mut reads: Reads = p.functions.keys().map(|e| (*e, BTreeSet::new())).collect();
     for _ in 0..8 {
         let mut changed = false;
         for (f, c) in &code {
             let Some(shape) = shapes.shapes.get(&f.entry) else { continue };
-            let mut w = Walk { p, shape, reach: &reach, reads: &reads, info: InstructionInfoFactory::new(), found: Found::default() };
+            let mut w = Walk { p, shape, reach: &reach, reads: &reads, back: &back, info: InstructionInfoFactory::new(), found: Found::default() };
             w.run(f, c);
-            let Found { mut given, reads: own, rooms: r } = w.found;
+            let Found { mut given, reads: own, rooms: r, back: gives } = w.found;
             if let Some(pr) = shapes.protos.get(&f.entry) {
                 given.retain(|k, _| match *k {
                     ECX => pr.ecx || pr.chosen & 2 != 0,
@@ -388,6 +414,9 @@ pub fn find(p: &Program, shapes: &Shapes, outside: &Reach) -> (Reach, Reads, BTr
                 });
             }
             rooms.insert(f.entry, r);
+            if gives == Some(true) {
+                changed |= back.insert(f.entry);
+            }
             if reads.get(&f.entry) != Some(&own) {
                 changed = true;
                 reads.insert(f.entry, own);
@@ -401,7 +430,7 @@ pub fn find(p: &Program, shapes: &Shapes, outside: &Reach) -> (Reach, Reads, BTr
             break;
         }
     }
-    (reach, reads, rooms)
+    Known { reach, reads, rooms, back }
 }
 
 /// A library file that comes with the program, read for what it exports.

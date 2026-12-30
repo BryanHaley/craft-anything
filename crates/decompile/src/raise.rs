@@ -2826,6 +2826,9 @@ impl<'a> Raise<'a> {
 
     fn expr(&self, id: Id) -> Expr {
         let n = self.node(id);
+        if let Some(e) = self.before_array(n) {
+            return e;
+        }
         match &n.kind {
             Kind::Const(c)
                 if (self.s.apart || self.s.flags || self.p.wide)
@@ -2932,6 +2935,28 @@ impl<'a> Raise<'a> {
             // Where one ends.
             None => self.objects.iter().find(|o| o.1 == k).map_or(Expr::num(0), |(a, _, v)| Expr::Local(*v, (k - a) / self.s.step)),
         }
+    }
+
+    /// An array looked at from one before its start, which is where something else is that's no bigger
+    /// than one of it: a number that starts from one, less one. Nothing says so but that.
+    fn before_array(&self, n: &Node) -> Option<Expr> {
+        if !self.p.visual || self.p.object || n.kind != Kind::Op(OpCode::Int(IntOp::Add)) {
+            return None;
+        }
+        let one = |a: Id, b: Id| {
+            let Kind::Stack(k) = self.node(a).kind else { return None };
+            let index = self.node(b);
+            let by = match index.kind {
+                Kind::Op(OpCode::Int(IntOp::Multiply)) => self.s.constant(index.ins[1])?,
+                Kind::Op(OpCode::Int(IntOp::ShiftLeft)) => 1 << self.s.constant(index.ins[1]).filter(|c| *c < 8)?,
+                _ => return None,
+            };
+            let by = i32::try_from(by).ok().filter(|b| (4..=256).contains(b))?;
+            let whole = |at: i32| self.objects.iter().find(|o| o.0 == at);
+            let (small, next) = (whole(k)?, whole(k + by)?);
+            (small.1 == next.0 && next.1 - next.0 >= 2 * by).then(|| Expr::bin(Bin::Add, Expr::Local(next.2, -by), self.value(b)))
+        };
+        one(n.ins[0], n.ins[1]).or_else(|| one(n.ins[1], n.ins[0]))
     }
 
     fn memory(&self, n: &Node, ty: Ty) -> Expr {

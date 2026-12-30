@@ -611,6 +611,14 @@ fn plain_source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &D
             continue;
         }
         let mut out = written(s, &x, choices, Some(&guard));
+        // One that isn't an object of its own here ends by what the code does.
+        let lost = |k: &usize| matches!(guard.states[*k].1, Some(Act::Destroy(Place::Stack(_), _))) && !out.things.contains_key(k);
+        let lost: Vec<usize> = (0..guard.states.len()).filter(|k| !skip.contains(k) && entered.contains(&(*k as i32)) && lost(k)).collect();
+        if s.program.visual && !s.program.object && !lost.is_empty() {
+            left.extend(lost.iter().map(|k| (*k, "it's in another object")));
+            skip.extend(lost);
+            continue;
+        }
         news(&mut out, &guard, &entered, &mut left, s.program.visual && !s.program.object);
         out.things.retain(|k, _| !skip.contains(k));
         many::parts(&mut out, &guard, &destructors.makers, &skip, |t| choices.table && !types::slots(&s.program, t).is_empty());

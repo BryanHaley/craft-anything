@@ -2108,7 +2108,8 @@ impl<'a> Printer<'a> {
             Stmt::Pass(v, _) => {
                 let mut all = Vec::new();
                 crate::passed::all(&self.s.body, &mut all);
-                if let Some(k) = all.iter().position(|x| std::ptr::eq(*x, s)) {
+                // A list that's written differently from how it's kept has a copy.
+                if let Some(k) = all.iter().position(|x| std::ptr::eq(*x, s)).or_else(|| all.iter().position(|x| *x == s)) {
                     self.passing.insert(*v, k);
                 }
             }

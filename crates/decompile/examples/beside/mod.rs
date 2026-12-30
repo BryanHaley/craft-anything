@@ -89,6 +89,7 @@ pub struct Known {
     /// How far each function goes into what it's given.
     reach: craft_anything_decompile::reach::Reach,
     reads: craft_anything_decompile::reach::Reads,
+    back: BTreeSet<u32>,
     /// Library code small enough to just run.
     runs: BTreeSet<u32>,
     functions: BTreeSet<u32>,
@@ -157,6 +158,7 @@ impl Known {
             protos: s.shapes.protos.clone(),
             reach: s.shapes.reach.clone(),
             reads: s.shapes.reads.clone(),
+            back: s.shapes.back.clone(),
             writes: s.shapes.writes.clone(),
             sizes: s
                 .shapes
@@ -371,7 +373,7 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
     for (n, a) in given.iter().enumerate().filter(|(_, a)| STACK.contains(a)) {
         let place = if n < how.words as usize { Some(4 * n as i32 + 4) } else { None };
         let Some(place) = place.or_else(|| (how.registers[n - how.words as usize] == Register::ECX).then_some(craft_anything_decompile::reach::ECX)) else { continue };
-        if reads.is_some_and(|r| !r.contains(&place))
+        if (reads.is_some_and(|r| !r.contains(&place)) || place == 4 && known.back.contains(&to))
             && let Some(bytes) = reach.and_then(|r| r.get(&place))
         {
             let words = (0..*bytes as u32 / 4).flat_map(|o| Fill { trial }.word(0x7000_0000 + 0x400 * k as u32 + 4 * o).to_le_bytes()).collect::<Vec<_>>();
@@ -394,7 +396,7 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
         _ => 7,
     };
     // One that puts something where its first argument says and doesn't look there gives that place back.
-    let room = given.first().copied().filter(|a| how.words > 0 && STACK.contains(a) && if reach.is_some() { reads.is_some_and(|r| !r.contains(&4)) } else { how.loose });
+    let room = given.first().copied().filter(|a| how.words > 0 && STACK.contains(a) && known.back.contains(&to) || reach.is_none() && how.loose);
     let gives = room.unwrap_or(gives);
     let _ = uc.reg_write(X::EAX, u64::from(gives));
     // One that's looked into leaves what it doesn't use alone.
