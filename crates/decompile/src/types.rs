@@ -4,6 +4,10 @@
 //! read back) point to the same kind of thing. What's read and written through all of them are that
 //! thing's fields, and the member functions called on them are its members.
 
+mod parts;
+
+pub use parts::Objects;
+
 use crate::classes::Classes;
 use crate::language::Language;
 use crate::program::Program;
@@ -38,12 +42,18 @@ struct Node {
     marks: BTreeSet<i32>,
     /// Its table of virtual functions.
     table: Option<u32>,
+    /// The most bytes one can have.
+    room: Option<i32>,
+    /// Objects of another class in it, by where.
+    parts: BTreeMap<i32, usize>,
 }
 
 #[derive(Debug, Default)]
 struct Graph {
     word: u32,
     short: bool,
+    /// What's counted with isn't joined with what points to something.
+    apart: bool,
     ids: HashMap<Term, usize>,
     up: Vec<usize>,
     nodes: Vec<Node>,
@@ -82,8 +92,12 @@ impl Graph {
         if matches!((x.table, y.table), (Some(s), Some(t)) if s != t) {
             return false;
         }
-        let bare = |n: &Node| n.uses.is_empty() && n.holds.is_empty();
-        if x.number && !bare(y) || y.number && !bare(x) {
+        if x.room.is_some_and(|n| y.far(self.short) > n) || y.room.is_some_and(|n| x.far(self.short) > n) {
+            return false;
+        }
+        let bare = |n: &Node| n.uses.is_empty() && n.holds.is_empty() && n.parts.is_empty();
+        let counts = |n: &Node| self.apart && n.counts && bare(n);
+        if (x.number || counts(x)) && !bare(y) || (y.number || counts(y)) && !bare(x) {
             return false;
         }
         let (x, y) = if x.uses.len() > y.uses.len() { (y, x) } else { (x, y) };
@@ -126,11 +140,27 @@ impl Graph {
             self.nodes[a].number |= old.number;
             self.nodes[a].counts |= old.counts;
             self.nodes[a].marks.extend(old.marks);
+            self.nodes[a].room = match (self.nodes[a].room, old.room) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            for (k, x) in old.parts {
+                match self.nodes[a].parts.get(&k) {
+                    Some(y) => todo.push((*y, x)),
+                    None => _ = self.nodes[a].parts.insert(k, x),
+                }
+            }
             for (k, n) in old.uses {
                 *self.nodes[a].uses.entry(k).or_default() += n;
             }
             for (k, x) in old.holds {
                 match self.nodes[a].holds.get(&k) {
+                    // What's counted with somewhere is a number, whatever pointer once went there.
+                    Some(y) if self.apart && self.is_count(x) != self.is_count(*y) => {
+                        if self.is_count(x) {
+                            self.nodes[a].holds.insert(k, x);
+                        }
+                    }
                     Some(y) => todo.push((*y, x)),
                     None => {
                         self.nodes[a].holds.insert(k, x);
@@ -138,6 +168,11 @@ impl Graph {
                 }
             }
         }
+    }
+
+    fn is_count(&self, i: usize) -> bool {
+        let n = &self.nodes[self.find(i)];
+        n.counts && n.uses.is_empty() && n.holds.is_empty() && n.parts.is_empty()
     }
 
     fn held(&mut self, i: usize, at: i32) -> usize {
@@ -256,6 +291,10 @@ pub struct Layout {
     pub fields: BTreeMap<i32, Field>,
     /// Pointers to it are pointers to its one plain value.
     pub plain: Option<Ty>,
+    /// Objects of other structures in it, by where: which, and how many bytes each has.
+    pub parts: BTreeMap<i32, (usize, i32)>,
+    /// How many bytes it has, where that's known.
+    pub room: Option<i32>,
     /// See [`Ty::bytes`].
     short: bool,
     /// The class it is ([`crate::classes`]), whose parent's layout has what comes before.
@@ -275,16 +314,16 @@ impl Layout {
     }
 
     pub fn size(&self) -> i32 {
-        self.fields.last_key_value().map_or(0, |(k, f)| k + f.ty.bytes(self.short) as i32)
+        self.room.unwrap_or_else(|| self.fields.last_key_value().map_or(0, |(k, f)| k + f.ty.bytes(self.short) as i32))
     }
 
     /// Its fields as members of a structure, `most` bytes of them when given.
-    pub fn members(&self, layouts: &dyn Fn(usize) -> String, most: Option<i32>, l: &Language) -> String {
-        self.members_from(0, layouts, most, l)
+    pub fn members(&self, layouts: &dyn Fn(usize) -> String, whole: &dyn Fn(usize) -> String, most: Option<i32>, l: &Language) -> String {
+        self.members_from(0, layouts, whole, most, l)
     }
 
     /// The same for those from a place on: what comes before is a parent's.
-    pub fn members_from(&self, from: i32, layouts: &dyn Fn(usize) -> String, most: Option<i32>, l: &Language) -> String {
+    pub fn members_from(&self, from: i32, layouts: &dyn Fn(usize) -> String, whole: &dyn Fn(usize) -> String, most: Option<i32>, l: &Language) -> String {
         let mut out = String::new();
         let mut at = from;
         let gap = |from: i32, to: i32| {
@@ -303,13 +342,20 @@ impl Layout {
             }
             out
         };
-        for (k, f) in self.fields.range(from..) {
-            let end = k + f.ty.bytes(self.short) as i32;
+        let most = most.or(self.room);
+        let mut all: Vec<(i32, i32, String)> = self
+            .fields
+            .range(from..)
+            .map(|(k, f)| (*k, k + f.ty.bytes(self.short) as i32, f.to.map_or_else(|| l.name(f.ty).to_string(), layouts)))
+            .chain(self.parts.range(from..).map(|(k, (to, size))| (*k, k + size, whole(*to))))
+            .collect();
+        all.sort_by_key(|x| x.0);
+        for (k, end, ty) in &all {
+            let end = *end;
             if most.is_some_and(|m| end > m) {
                 break;
             }
             out.push_str(&gap(at, *k));
-            let ty = f.to.map_or_else(|| l.name(f.ty).to_string(), layouts);
             out.push_str(&format!("{ty} field_{k:x}; "));
             at = end;
         }
@@ -341,6 +387,9 @@ impl Layout {
         Self { name, fields, plain, short, ..Self::default() }
     }
 }
+
+/// Among a function's variables: what `this` is, where that's another object than its own.
+pub const THIS: Var = usize::MAX;
 
 /// The program's structures and what points to them.
 #[derive(Debug, Default)]
@@ -374,12 +423,20 @@ pub struct Types {
 
 impl Types {
     pub fn of(p: &Program, sources: &[Source]) -> Self {
+        Self::with(p, sources, &Objects::default())
+    }
+
+    /// The same where objects say how big their classes are, and what's in them.
+    pub fn with(p: &Program, sources: &[Source], objects: &Objects) -> Self {
         let own: BTreeSet<u32> = sources.iter().map(|s| s.entry).collect();
         let through = followed(sources, &own);
-        let mut g = Graph { word: if p.wide { 8 } else { 4 }, short: p.image.short, ..Graph::default() };
+        let mut g = Graph { word: if p.wide { 8 } else { 4 }, short: p.image.short, apart: p.visual && !p.object, ..Graph::default() };
         // Within functions first, then along calls, `this` before other arguments, and what's
         // called least often first: what many call is the likeliest to take several kinds.
         let (mut inside, mut calls) = (Vec::new(), Vec::new());
+        // Which part of a structure each argument that's one is.
+        let mut inner: Vec<(usize, usize, i32)> = Vec::new();
+        let linked = p.visual && !p.object;
         let mut callers: HashMap<u32, u32> = HashMap::new();
         let mut tables: BTreeSet<u32> = BTreeSet::new();
         for s in sources {
@@ -424,6 +481,7 @@ impl Types {
                 inside.push((g.id(Term::Table(*t)), g.id(Term::Arg(*f, 0))));
             }
         }
+        let mut whose: Vec<u32> = vec![0; inside.len()];
         for s in sources {
             for (k, (_, v)) in s.params.iter().enumerate() {
                 if let Some(v) = v {
@@ -477,21 +535,65 @@ impl Types {
                     for (k, a) in c.args.iter().enumerate() {
                         if through.contains(&(at, k as u32)) {
                             let (x, y) = (g.id(Term::Arg(at, k as u32)), g.of(a, s, &own));
-                            if let Some((y, 0)) = y {
-                                calls.push((at, k, x, y));
+                            match y {
+                                Some((y, 0)) => calls.push((at, k, x, y, s.entry)),
+                                Some((y, off)) if linked => inner.push((x, y, off)),
+                                _ => {}
                             }
                         }
                     }
                 }
                 _ => {}
             });
+            whose.resize(inside.len(), s.entry);
         }
-        for (a, b) in inside {
-            g.join(a, b);
+        if linked {
+            g.limit(objects);
+            inner.extend(objects.parts.iter().map(|(of, at, by)| (g.id(Term::Arg(*by, 0)), g.id(Term::Arg(*of, 0)), *at)));
+            let mut counted = Vec::new();
+            for s in sources {
+                counts(&mut g, p, s, &own, &mut counted);
+            }
+            for i in counted {
+                let i = g.find(i);
+                g.nodes[i].counts = true;
+            }
+        }
+        if linked {
+            // A variable that's set several times may have held one thing after another.
+            let sure: BTreeSet<usize> = varied(&mut g, sources);
+            let (first, last): (Vec<_>, Vec<_>) = inside.into_iter().zip(whose).partition(|((a, b), _)| !sure.contains(a) && !sure.contains(b));
+            let mut doubtful = Vec::new();
+            for ((a, b), by) in first.into_iter().chain(last) {
+                g.join_alike(a, b, by, &mut doubtful);
+            }
+            calls.sort_by_key(|(at, k, ..)| (*k > 0, callers.get(at).copied().unwrap_or_default(), *at));
+            for (_, k, a, b, by) in std::mem::take(&mut calls) {
+                g.join_alike(a, b, by, &mut doubtful);
+                // What a function's object isn't all of is what it's in.
+                if k == 0 {
+                    inner.push((a, b, 0));
+                }
+            }
+            g.settle_doubts(doubtful);
+        } else {
+            for (a, b) in inside {
+                g.join(a, b);
+            }
         }
         calls.sort_by_key(|(at, k, ..)| (*k > 0, callers.get(at).copied().unwrap_or_default(), *at));
-        for (.., a, b) in calls {
+        for (_, _, a, b, _) in calls {
             g.join(a, b);
+        }
+        if linked {
+            for (part, whole, at) in inner {
+                let i = g.find(part);
+                // A lone number is a member like any other.
+                if g.nodes[i].uses.len() + g.nodes[i].holds.len() + g.nodes[i].parts.len() > 1 || g.nodes[i].room.is_some() {
+                    g.put(whole, at, part);
+                }
+            }
+            g.settle();
         }
         if p.wide {
             let mut counted = Vec::new();
@@ -645,7 +747,7 @@ impl Types {
                 index.insert(i, out.layouts.len());
                 out.layouts.push(bytes.clone());
             }
-            if g.find(i) != i || g.nodes[i].uses.is_empty() {
+            if g.find(i) != i || g.nodes[i].uses.is_empty() && g.nodes[i].parts.is_empty() {
                 continue;
             }
             let (class, a) = names.get(&i).copied().unwrap_or((false, 0));
@@ -662,10 +764,25 @@ impl Types {
                 let marks: Vec<i32> = g.nodes[i].marks.iter().filter(new).copied().collect();
                 uses.extend(marks.into_iter().map(|k| ((k, Ty::Int(1, true)), 0)));
             }
-            let l = Layout::of(name, &uses, class, g.short);
-            if !l.fields.is_empty() {
+            let mut l = Layout::of(name, &uses, class || g.nodes[i].room.is_some_and(|n| n > 4) || !g.nodes[i].parts.is_empty(), g.short);
+            l.room = g.nodes[i].room.or_else(|| (!g.nodes[i].parts.is_empty()).then(|| g.size(i)));
+            if !l.fields.is_empty() || !g.nodes[i].parts.is_empty() {
                 index.insert(i, out.layouts.len());
                 out.layouts.push(l);
+            }
+        }
+        let mut inner: BTreeMap<usize, Vec<(i32, usize, i32)>> = BTreeMap::new();
+        for (i, l) in &index {
+            for (k, x) in &g.nodes[*i].parts {
+                let x = g.find(*x);
+                if let Some(to) = index.get(&x).copied() {
+                    inner.entry(*l).or_default().push((*k, to, g.size(x)));
+                }
+            }
+        }
+        for (l, parts) in inner {
+            for (k, to, size) in parts {
+                out.put_part(l, k, to, size);
             }
         }
         for (i, l) in &index {
@@ -783,7 +900,54 @@ impl Types {
             if let Some(f) = l.fields.get(&at) {
                 return Some(f);
             }
+            if let Some((k, (to, size))) = l.parts.range(..=at).next_back()
+                && at < k + size
+            {
+                return self.field(*to, more, at - k);
+            }
             l = self.layout(l.base?, more)?;
+        }
+    }
+
+    /// How a member is reached by its name from the structure it's in, or in a part of.
+    pub fn path(&self, l: usize, more: &[Layout], at: i32) -> String {
+        let mut out = String::new();
+        let (mut l, mut at) = (l, at);
+        while let Some(x) = self.layout(l, more) {
+            if !x.fields.contains_key(&at)
+                && let Some((k, (to, size))) = x.parts.range(..=at).next_back()
+                && at < k + size
+            {
+                out.push_str(&format!("field_{k:x}."));
+                (l, at) = (*to, at - k);
+                continue;
+            }
+            break;
+        }
+        out + &format!("field_{at:x}")
+    }
+
+    /// Whether all of the part a place is in, if it's in one, is among the first so many bytes.
+    pub fn among(&self, l: usize, more: &[Layout], at: i32, bytes: i32) -> bool {
+        let part = self.layout(l, more).and_then(|x| x.parts.range(..=at).next_back());
+        part.is_none_or(|(k, (_, size))| at >= k + size || k + size <= bytes)
+    }
+
+    /// The part that starts at a place and is a given structure, as it's reached by name.
+    pub fn part(&self, l: usize, more: &[Layout], at: i32, want: &dyn Fn(usize) -> bool) -> Option<String> {
+        let mut out = String::new();
+        let (mut l, mut at) = (l, at);
+        loop {
+            let (k, (to, size)) = self.layout(l, more)?.parts.range(..=at).next_back()?;
+            if at >= k + size {
+                return None;
+            }
+            out.push_str(&format!("field_{k:x}"));
+            if at == *k && want(*to) {
+                return Some(out);
+            }
+            out.push('.');
+            (l, at) = (*to, at - k);
         }
     }
 
@@ -861,10 +1025,15 @@ impl Types {
         match e {
             Expr::Var(v) => vars.get(v).copied(),
             Expr::Local(v, 0) if matches!(s.vars.get(*v)?.role, Role::Object(_)) => vars.get(v).copied(),
-            Expr::This => self.class(s.entry),
+            Expr::This => vars.get(&THIS).map_or_else(|| self.class(s.entry), |l| Some(*l).filter(|l| *l != THIS)),
             Expr::Global(a) => self.globals.get(a).copied(),
             Expr::Cast(t, x) if t.size() == self.word && !t.is_float() => self.points(x, s, vars, more),
             Expr::Bin(Bin::Add, x, y) if scaled(y) => self.points(x, s, vars, more),
+            Expr::Bin(Bin::Add, _, y) if matches!(**y, Expr::Num(..)) => {
+                let (l, k) = self.within(e, s, vars, more)?;
+                let (at, (to, _)) = self.layout(l, more)?.parts.range(..=k).next_back()?;
+                (at == &k).then_some(*to)
+            }
             Expr::Call(c) => self.gives.get(&callee(c)?).copied().filter(|_| self.word == 4 || c.gives.size() == self.word),
             Expr::At(t, a) if t.size() == self.word && !t.is_float() => {
                 if let Some(v) = parameter(a, s) {
@@ -889,6 +1058,25 @@ impl Types {
     pub fn layout<'a>(&'a self, l: usize, more: &'a [Layout]) -> Option<&'a Layout> {
         self.layouts.get(l).or_else(|| more.get(l.checked_sub(self.layouts.len())?))
     }
+}
+
+/// The variables that are given more than one thing.
+fn varied(g: &mut Graph, sources: &[Source]) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for s in sources {
+        let mut times: HashMap<Var, u32> = HashMap::new();
+        each_stmt(&s.body, &mut |x| {
+            if let Stmt::Set(v, e) = x
+                && !matches!(e, Expr::Num(..))
+                && !matches!(apart(e).0, Expr::Var(w) if w == v)
+            {
+                *times.entry(*v).or_default() += 1;
+            }
+        });
+        let param = |v: &Var| matches!(s.vars.get(*v).map(|x| &x.role), Some(Role::Param(_)));
+        out.extend(times.into_iter().filter(|(v, n)| *n > 1 || param(v)).map(|(v, _)| g.id(Term::Var(s.entry, v))));
+    }
+    out
 }
 
 /// What's counted with, so isn't an address, however many bytes it has.

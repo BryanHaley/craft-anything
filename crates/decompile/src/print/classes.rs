@@ -202,12 +202,12 @@ impl<'a> Printer<'a> {
                 } else {
                     String::new()
                 };
-                let _ = writeln!(out, "struct {name}_base{on} {{ {table}{}\n{text}}};", l.members_from(from, &named, Some(split), self.l));
-                let _ = writeln!(out, "struct {name} : {name}_base {{ {body}{}}};", l.members_from(split, &named, class.size, self.l));
+                let _ = writeln!(out, "struct {name}_base{on} {{ {table}{}\n{text}}};", l.members_from(from, &named, &named, Some(split), self.l));
+                let _ = writeln!(out, "struct {name} : {name}_base {{ {body}{}}};", l.members_from(split, &named, &named, class.size, self.l));
                 continue;
             }
             let on = parent.map_or(String::new(), |p| format!(" : {p}"));
-            let _ = writeln!(out, "struct {name}{on} {{ {body}{}}};", l.members_from(from, &named, class.size, self.l));
+            let _ = writeln!(out, "struct {name}{on} {{ {body}{}}};", l.members_from(from, &named, &named, class.size, self.l));
         }
         out
     }

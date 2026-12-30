@@ -127,7 +127,14 @@ pub fn decompile_as(s: &Studied, entries: &[u32], forms: u32) -> Vec<(u32, Strin
 pub fn types_of(s: &Studied, destructors: &Destructors) -> types::Types {
     let mut all = in_parallel(&s.list, |e, l| source(s, e, l, destructors, Choices { table: false, ..CHOICES }, false));
     all.sort_by_key(|s| s.entry);
-    let mut out = types::Types::of(&s.program, &all);
+    let seen = if s.program.visual && !s.program.object {
+        // With its objects, each function says how big they are and what's in them.
+        let whole = in_parallel(&s.list, |e, l| source(s, e, l, destructors, CHOICES, true));
+        types::Objects::of(&s.program, &all, &whole)
+    } else {
+        types::Objects::default()
+    };
+    let mut out = types::Types::with(&s.program, &all, &seen);
     if s.program.visual {
         out.bools = types::bools(&all, &s.shapes.bytes);
         out.fractions = types::fractions(&all);
