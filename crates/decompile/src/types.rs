@@ -672,6 +672,7 @@ impl Types {
         }
         if p.visual && !p.object {
             out.passed(p, sources);
+            out.members_hold(sources);
         }
         if given.values().any(|g| *g) {
             let l = out.layouts.len();
@@ -745,6 +746,88 @@ impl Types {
                 }
             } else if (g.text || g.address) && !g.number {
                 self.args.entry(k).or_insert(any + usize::from(g.text));
+            }
+        }
+    }
+
+    /// The structure a member is in, and where in it: itself, or a part of it.
+    fn leaf(&self, l: usize, more: &[Layout], at: i32) -> (usize, i32) {
+        let (mut l, mut at) = (l, at);
+        while let Some(x) = self.layout(l, more) {
+            match x.parts.range(..=at).next_back() {
+                Some((k, (to, size))) if !x.fields.contains_key(&at) && at < k + size => (l, at) = (*to, at - k),
+                _ => break,
+            }
+        }
+        (l, at)
+    }
+
+    /// What each word of a structure holds, by what's done with it everywhere: one that's counted
+    /// with more than it's gone through is a number, and one that's only ever given addresses is
+    /// an address, though nothing says of what.
+    fn members_hold(&mut self, sources: &[Source]) {
+        #[derive(Default)]
+        struct Held {
+            number: u32,
+            through: u32,
+            text: u32,
+            address: u32,
+        }
+        let mut all: BTreeMap<(usize, i32), Held> = BTreeMap::new();
+        for s in sources {
+            let (vars, more) = self.locals(s);
+            let mut note = |e: &Expr, f: &dyn Fn(&mut Held)| {
+                if let Expr::At(t, a) = e
+                    && t.size() == self.word
+                    && !t.is_float()
+                    && let Some((l, k)) = self.within(a, s, &vars, &more)
+                {
+                    f(all.entry(self.leaf(l, &more, k)).or_default());
+                }
+            };
+            each_expr(&s.body, &mut |e| match e {
+                Expr::At(_, a) => note(apart(a).0, &|h| h.through += 1),
+                Expr::Call(c) if matches!(c.who, Who::At { member: true, .. } | Who::Virtual(_)) => {
+                    if let Some(x) = c.args.first() {
+                        note(apart(x).0, &|h| h.through += 1);
+                    }
+                }
+                Expr::Bin(o, a, b) => {
+                    let ordered = matches!(o, Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge) && a.ty(&s.vars) == Ty::Int(self.word, true);
+                    let worked = !(o.compares() || matches!(o, Bin::Add | Bin::Sub | Bin::Both | Bin::Either));
+                    let against = |x: &Expr| o.compares() && matches!(x, Expr::Num(n, _) if *n != 0);
+                    for (x, y) in [(a, b), (b, a)] {
+                        if ordered || worked || against(y) {
+                            note(x, &|h| h.number += 1);
+                        }
+                    }
+                }
+                _ => {}
+            });
+            each_stmt(&s.body, &mut |x| {
+                let Stmt::Store(t, a, e, _) = x else { return };
+                note(apart(a).0, &|h| h.through += 1);
+                let there = Expr::At(*t, Box::new(a.clone()));
+                match e {
+                    Expr::Text(..) => note(&there, &|h| h.text += 1),
+                    e if e.is_address() || *e == Expr::This => note(&there, &|h| h.address += 1),
+                    Expr::Num(n, _) if *n != 0 => note(&there, &|h| h.number += 1),
+                    Expr::Num(..) | Expr::Var(_) | Expr::At(..) | Expr::Call(_) => {}
+                    Expr::Bin(Bin::Add | Bin::Sub, x, _) if **x != there => {}
+                    _ => note(&there, &|h| h.number += 1),
+                }
+            });
+        }
+        let any = self.layouts.len();
+        for ty in [Ty::Void, Ty::Int(1, true)] {
+            self.layouts.push(Layout { plain: Some(ty), ..Layout::bytes() });
+        }
+        for ((l, k), h) in all {
+            let Some(f) = self.layouts.get_mut(l).and_then(|l| l.fields.get_mut(&k)) else { continue };
+            if f.to.is_some() && h.number > h.through {
+                f.to = None;
+            } else if f.to.is_none() && matches!(f.ty, Ty::Int(4, _)) && h.number == 0 && h.text + h.address > 0 {
+                f.to = Some(any + usize::from(h.text > 0));
             }
         }
     }

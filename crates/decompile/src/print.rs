@@ -444,6 +444,8 @@ impl<'a> Printer<'a> {
                 if n.is_multiple_of(self.l.int()) { format!("int w[{}];", n / self.l.int()) } else { format!("char b[{n}];") }
             );
         }
+        // Those whose type is a structure come after it.
+        let mut typed = String::new();
         for g in &data {
             let ours = if self.p.near.contains(g) { self.l.ours } else { "" };
             let fixed = if self.l.moves && self.p.image.section(*g).is_some_and(|s| !s.writable) { "const " } else { "" };
@@ -452,6 +454,10 @@ impl<'a> Printer<'a> {
                 continue;
             }
             // Eight is the most any compiler takes for small unless it's told otherwise.
+            if let Some(l) = self.data_type(*g) {
+                typed.push_str(&format!("extern {fixed}{} DAT_{g:08x};\n", self.full(l)));
+                continue;
+            }
             let size = if self.p.small.contains(g) { "8" } else { "" };
             let align = 1u32 << g.trailing_zeros().min(3);
             let align = if self.l.aligns && align > 1 { format!(" __attribute__((aligned({align})))") } else { String::new() };
@@ -640,7 +646,7 @@ impl<'a> Printer<'a> {
         } else if self.s.gathered {
             top = format!("struct S{};\n{top}", 4 * self.s.params.len());
         }
-        self.out = top + &o + &self.out;
+        self.out = top + &typed + &o + &self.out;
     }
 
     /// A pointer without what makes it a number.
@@ -728,6 +734,35 @@ impl<'a> Printer<'a> {
         let fields = l.members(&|x| self.star(x), &|x| self.full(x), Some(b as i32), self.l);
         self.used.borrow_mut().insert(name.clone(), fields);
         Some(name)
+    }
+
+    /// The structure that a local object with a destructor is written on.
+    fn built_on(&self, v: Var) -> Option<usize> {
+        let t = self.s.things.get(&self.thing(v)?).filter(|t| t.at == Where::Local(v))?;
+        let Role::Object(b) = self.s.vars.get(v)?.role else { return None };
+        self.structure_of(t, b).filter(|_| !self.making || self.within.contains(&v))
+    }
+
+    /// Whether a local object is written as a structure.
+    fn is_object(&self, v: Var, l: usize) -> bool {
+        self.object(v).is_some() || self.linked() && self.built_on(v) == Some(l) && !self.full(l).is_empty()
+    }
+
+    /// The structure that some of the program's data is declared as.
+    fn data_type(&self, a: u32) -> Option<usize> {
+        if !self.linked() || self.scalars.contains_key(&a) {
+            return None;
+        }
+        self.points(&Expr::Global(a)).filter(|l| self.layout(*l).is_some_and(|l| l.plain.is_none() && l.class.is_none() && l.size() > 0))
+    }
+
+    /// What a member's name comes after.
+    fn on(pointer: String) -> String {
+        let object = pointer.strip_prefix("(&").and_then(|s| s.strip_suffix(')'));
+        match object.filter(|s| s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.')) || s.contains("->") && !s.contains(['(', ' ', '*'])) {
+            Some(s) => format!("{s}."),
+            None => format!("{pointer}->"),
+        }
     }
 
     /// The type of a place on the stack that's one plain variable.
@@ -855,12 +890,22 @@ impl<'a> Printer<'a> {
             {
                 format!("({}){f}", self.star(l))
             }
+            Expr::Local(v, 0) if self.linked() && self.built_on(*v) == Some(l) => format!("&{}", self.var(*v)),
             Expr::Local(v, 0) if let Some(o) = self.object(*v) => {
                 let own = format!("&{}", self.var(*v));
                 if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
             }
             Expr::Global(a) if self.l.wide && self.scalars.contains_key(a) => format!("({})&DAT_{a:08x}", self.star(l)),
+            Expr::Global(a) if let Some(own) = self.data_type(*a) => {
+                let s = format!("&DAT_{a:08x}");
+                if own == l { s } else { format!("({}){s}", self.star(l)) }
+            }
             Expr::Global(a) => format!("({})DAT_{a:08x}", self.star(l)),
+            Expr::Bin(Bin::Add, x, n) if let Some(by) = self.stride(x, n, l) => {
+                let s = format!("{} + {by}", self.ptr(x, l, 9));
+                return if rank > 9 { format!("({s})") } else { s };
+            }
+            Expr::Bin(Bin::Add | Bin::Sub, ..) if let Some(f) = self.address(e) => format!("({}){f}", self.star(l)),
             Expr::Var(v) if !self.inside => format!("({}){}", self.star(l), self.var(*v)),
             _ if self.l.wide => format!("({}){}", self.star(l), self.away(e).unwrap_or_else(|| self.tight(e))),
             _ => format!("({}){}", self.star(l), self.loose(e)),
@@ -881,11 +926,63 @@ impl<'a> Printer<'a> {
         let path = self.t.part(l, more, k, &|x| self.layout(x).is_some_and(|x| x.name == *name))?;
         if let Expr::Local(v, _) = from {
             let Role::Object(b) = self.s.vars.get(*v)?.role else { return None };
-            self.object(*v).filter(|_| k + self.layout(want).map_or(0, Layout::size) <= b as i32 && self.t.among(l, more, k, b as i32))?;
+            Some(()).filter(|()| self.is_object(*v, l) && k + self.layout(want).map_or(0, Layout::size) <= b as i32 && self.t.among(l, more, k, b as i32))?;
             return Some(format!("{}.{path}", self.var(*v)));
         }
         self.full(l);
-        Some(format!("{}->{path}", self.ptr(from, l, 20)))
+        Some(format!("{}{path}", Self::on(self.ptr(from, l, 20))))
+    }
+
+    /// How many of a structure, or of whatever a pointer is to, are added to one.
+    fn stride(&self, x: &Expr, n: &Expr, l: usize) -> Option<String> {
+        if !self.linked() || self.making || self.points(x) != Some(l) {
+            return None;
+        }
+        let whole = self.layout(l)?;
+        let size = i64::from(match whole.plain {
+            Some(Ty::Void) => return None,
+            Some(t) => t.bytes(self.l.short) as i32,
+            None => {
+                self.full(l);
+                self.strides.get(&l).copied().unwrap_or_else(|| whole.size())
+            }
+        });
+        // One nobody knows the inside of says nothing of its size.
+        if size < 1 || whole.plain.is_none() && whole.fields.is_empty() {
+            return None;
+        }
+        match n {
+            Expr::Num(n, _) => (n % size == 0 && *n != 0).then(|| (n / size).to_string()),
+            Expr::Bin(Bin::Mul, i, n) if matches!(**n, Expr::Num(n, _) if n == size) => Some(self.e(i, 10)),
+            Expr::Bin(Bin::Shl, i, n) if matches!(**n, Expr::Num(n, _) if n < 31 && 1i64 << n == size) => Some(self.e(i, 10)),
+            i if size == 1 && !self.ty(i).is_float() => Some(self.e(i, 10)),
+            _ => None,
+        }
+    }
+
+    /// The address of a member, by its name, where a sum is that.
+    fn address(&self, e: &Expr) -> Option<String> {
+        let from = base(e);
+        if !self.linked() || from == e || matches!(from, Expr::Text(..)) || self.making && (*from != Expr::This || self.this().is_none()) {
+            return None;
+        }
+        let (vars, more) = self.vars.get(&self.s.entry)?;
+        let (l, k) = self.t.within(e, self.s, vars, more)?;
+        let whole = self.layout(l).filter(|x| x.plain.is_none())?;
+        if let Expr::Local(v, _) = from {
+            let Role::Object(b) = self.s.vars.get(*v)?.role else { return None };
+            Some(()).filter(|()| self.is_object(*v, l) && k < b as i32 && self.t.among(l, more, k, b as i32))?;
+        }
+        let path = match self.t.field(l, more, k) {
+            Some(_) => self.t.path(l, more, k),
+            None => {
+                whole.parts.get(&k)?;
+                format!("field_{k:x}")
+            }
+        };
+        self.full(l);
+        let on = if let Expr::Local(v, _) = from { format!("{}.", self.var(*v)) } else { Self::on(self.ptr(from, l, 20)) };
+        Some(format!("&{on}{path}"))
     }
 
     /// The address of a field, by its name.
@@ -937,11 +1034,11 @@ impl<'a> Printer<'a> {
                 return None;
             }
             let Role::Object(b) = self.s.vars.get(*v)?.role else { return None };
-            self.object(*v).filter(|_| k + f.ty.bytes(self.l.short) as i32 <= b as i32 && self.t.among(l, more, k, b as i32))?;
+            Some(()).filter(|()| self.is_object(*v, l) && k + f.ty.bytes(self.l.short) as i32 <= b as i32 && self.t.among(l, more, k, b as i32))?;
             return Some((format!("{}.{}", self.var(*v), self.t.path(l, more, k)), f.ty, f.to));
         }
         self.full(l);
-        Some((format!("{}->{}", self.ptr(from, l, 20), self.t.path(l, more, k)), f.ty, f.to))
+        Some((format!("{}{}", Self::on(self.ptr(from, l, 20)), self.t.path(l, more, k)), f.ty, f.to))
     }
 
     /// The class a member function is declared in.
@@ -1992,6 +2089,11 @@ impl<'a> Printer<'a> {
 
     /// The same where a pointer is as good as a number: just before another cast, or beside nothing.
     fn loose(&self, e: &Expr) -> String {
+        if matches!(e, Expr::Bin(..) | Expr::Local(_, 1..))
+            && let Some(s) = self.address(e)
+        {
+            return s;
+        }
         let s = self.tight(e);
         self.pointer_in(e, &s).map_or(s.clone(), str::to_string)
     }
@@ -2082,6 +2184,7 @@ impl<'a> Printer<'a> {
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
             Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s, self.l.returns)), 11),
             Expr::Global(a) if self.l.wide && self.scalars.contains_key(a) => wrap(format!("({word})&DAT_{a:08x}"), 11),
+            Expr::Global(a) if self.data_type(*a).is_some() => wrap(format!("({word})&DAT_{a:08x}"), 11),
             Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("({word}){}", self.name_of(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
@@ -2544,7 +2647,7 @@ fn without_int(s: &str) -> Option<&str> {
     let x = s.strip_prefix("((int)")?.strip_suffix(')')?;
     // Nothing in it binds less than the number did: an operator has spaces around it.
     let (mut depth, mut text, mut after) = (0, false, false);
-    let whole = x.chars().all(|c| {
+    let whole = x.strip_prefix("new ").unwrap_or(x).chars().all(|c| {
         if text {
             text = after || c != '"';
             after = !after && c == '\\';
