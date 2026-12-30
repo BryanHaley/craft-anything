@@ -143,7 +143,7 @@ enum Word {
 
 /// A walk: how many words too few are left at a return, the guessed calls, and what one of them has
 /// to take instead for a later call to have enough.
-type Walked = (Shape, i32, Vec<(u32, u32, bool)>, Option<(u32, u32)>);
+type Walked = (Shape, i32, Vec<(u32, u32, bool)>, Vec<(u32, (u32, bool))>);
 
 /// A function's code from its start to the first return or jump.
 fn straight(p: &Program, at: u32) -> Vec<Instruction> {
@@ -669,8 +669,12 @@ impl Shapes {
                 continue;
             }
             // One before a call that then had too few took what was waiting for that.
-            if let Some((at, n)) = short {
-                guess.insert(at, (n, true));
+            let known = guess.len();
+            let mut changed = false;
+            for (at, g) in short {
+                changed |= guess.insert(at, g) != Some(g);
+            }
+            if changed && known < 512 {
                 continue;
             }
             tries += 1;
@@ -701,7 +705,7 @@ impl Shapes {
 
     /// One walk; also how many words too few are left at a return, and the guessed calls.
     fn walk_with(&self, p: &Program, f: &Function, code: &[Instruction], guess: &HashMap<u32, (u32, bool)>) -> Walked {
-        let mut short = None;
+        let mut short = Vec::new();
         let chosen = self.protos.get(&f.entry).map_or(0, |p| p.chosen);
         let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.ip32(), k)).collect();
         let mut sh = Shape::default();
@@ -797,12 +801,7 @@ impl Shapes {
                         let object = p.visual
                             && !p.object
                             && n > 4
-                            && code[k + 1..].iter().take(3).take_while(|j| j.flow_control() == FlowControl::Next && j.mnemonic() != Mnemonic::Push).any(|j| {
-                                j.mnemonic() == Mnemonic::Mov
-                                    && j.op1_register() == Register::ESP
-                                    && j.op0_kind() == OpKind::Register
-                                    && j.op0_register() != Register::EBP
-                            });
+                            && room_follows(&code[k + 1..]);
                         let args = args || object;
                         for _ in 0..n / 4 {
                             st.words.push(if args { Word::Pushed } else { Word::Local });
@@ -916,7 +915,7 @@ impl Shapes {
                                 && lacks > 0
                                 // They're taken off again, so there are as many.
                                 && (c.pops > 0 || cleaned_within(code.get(k + 1..).unwrap_or(&[]), 16).is_some_and(|n| n >= c.stack))
-                                && short.is_none()
+                                && short.is_empty()
                                 // The nearest ones took them, as many of them as it needs: they were right
                                 // under what's there now.
                                 && let under = st.words.len() - st.pending() as usize
@@ -926,7 +925,7 @@ impl Shapes {
                                 // The place for what a call hands back is for that.
                                 let other = near.clone().find(|o| fits(o) && !(o.1 == lacks && given_a_place(code, o.0)));
                                 if let Some((last, n, _)) = other.or_else(|| near.find(fits)) {
-                                    short = Some((*last, n.saturating_sub(lacks)));
+                                    short.push((*last, (n.saturating_sub(lacks), true)));
                                 }
                             }
                             st.pop(c.pops as i32);
@@ -946,7 +945,31 @@ impl Shapes {
                         } else {
                             let clean = cleaned(code.get(k + 1..).unwrap_or(&[]));
                             let (n, own) = guess.get(&at).copied().unwrap_or_else(|| match clean {
-                                Some(n) if n <= st.words.len() as u32 => (n, false),
+                                Some(n) if n <= st.words.len() as u32 => {
+                                    // What's taken off for a few calls at once isn't all this one's, and
+                                    // those before it didn't take theirs.
+                                    let mut own = n;
+                                    if p.visual && !p.object && n > st.pending() {
+                                        let taken = st.words.iter().rev().skip(st.pending() as usize).take_while(|w| **w == Word::Taken).count() as u32;
+                                        let mut left = n - st.pending();
+                                        let mut before = Vec::new();
+                                        for o in order.iter().rev().filter(|_| taken == 0) {
+                                            let next = bases.get(&o.0) == Some(&(st.words.len() - st.pending() as usize));
+                                            if left == 0 || !o.2 || o.1 == 0 || o.1 > left || !next {
+                                                break;
+                                            }
+                                            left -= o.1;
+                                            before.push((o.0, (o.1, false)));
+                                        }
+                                        if left == 0 && short.is_empty() {
+                                            short = before;
+                                        }
+                                        if taken >= n - st.pending() {
+                                            own = st.pending();
+                                        }
+                                    }
+                                    (own, false)
+                                }
                                 _ => (st.pending(), true),
                             });
                             sh.indirect.insert(at, (n, own));

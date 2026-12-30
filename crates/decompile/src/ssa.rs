@@ -2793,6 +2793,59 @@ impl Build<'_> {
         out
     }
 
+    /// How far a pointer that starts at a place on the stack goes in a loop that's done a number of
+    /// times that's known: that's an array, whose other elements may be used by their own places.
+    fn walked(&self) -> BTreeMap<i32, i32> {
+        let s = &self.weave.s;
+        let mut out: BTreeMap<i32, i32> = BTreeMap::new();
+        if !self.p.visual || self.p.object {
+            return out;
+        }
+        // What a variable starts from, and how much is added each time round.
+        let steps = |id: Id| {
+            let n = s.node(id);
+            let [a, b] = n.ins[..] else { return None };
+            [(a, b), (b, a)].into_iter().find_map(|(from, next)| {
+                let sum = s.node(next);
+                let Kind::Op(OpCode::Int(op @ (IntOp::Add | IntOp::Subtract))) = sum.kind else { return None };
+                let by = i64::from(s.constant(sum.ins[1])? as u32 as i32);
+                (s.resolve(sum.ins[0]) == id).then_some((from, s.resolve(next), if op == IntOp::Add { by } else { -by }))
+            })
+        };
+        let phis: Vec<Id> = (0..s.nodes.len() as Id).filter(|i| s.nodes[*i as usize].kind == Kind::Phi && s.resolve(*i) == *i).collect();
+        for p in &phis {
+            let Some((from, _, by @ 1..=1024)) = steps(*p) else { continue };
+            let Kind::Stack(k) = s.node(from).kind else { continue };
+            let block = s.node(*p).block;
+            // How often it's done, by what else is counted there.
+            let times = phis.iter().filter(|q| s.node(**q).block == block).find_map(|q| {
+                let (start, next, each) = steps(*q)?;
+                let start = i64::from(s.constant(start)? as u32 as i32);
+                s.nodes.iter().find_map(|c| {
+                    let Kind::Op(OpCode::Int(IntOp::Equal | IntOp::NotEqual | IntOp::LessThan(_) | IntOp::LessThanOrEqual(_))) = c.kind else { return None };
+                    let [a, b] = c.ins[..] else { return None };
+                    let end = i64::from(s.constant(b)? as u32 as i32);
+                    (s.resolve(a) == next && each != 0 && (end - start) % each == 0).then(|| (end - start) / each).filter(|n| (2..=4096).contains(n))
+                })
+            });
+            let Some(times) = times else { continue };
+            let mut far = 0;
+            for n in s.nodes.iter().filter(|n| matches!(n.kind, Kind::Load | Kind::Store)) {
+                if let (crate::copies::From::Value(v), at) = crate::copies::apart(s, n.ins[0])
+                    && s.resolve(v) == *p
+                    && (0..by).contains(&at)
+                {
+                    far = far.max(at + i64::from(if n.kind == Kind::Store { s.node(n.ins[1]).size } else { n.size }));
+                }
+            }
+            if far > 0 {
+                let e = out.entry(k).or_default();
+                *e = (*e).max((by * (times - 1) + far) as i32);
+            }
+        }
+        out
+    }
+
     /// Where room was made on the stack, and where each ends: an object put where a call takes it
     /// from has only that.
     fn rooms(&self) -> BTreeMap<i32, i32> {
@@ -2852,6 +2905,10 @@ impl Build<'_> {
         let words = self.copied_words();
         let shared = self.with_shared_bases();
         let mut chosen = self.through_a_choice();
+        for (k, n) in self.walked() {
+            let e = chosen.entry(k).or_default();
+            *e = (*e).max(n);
+        }
         // A number that isn't at a multiple of its size is no variable: it's in the packed one it's after.
         for (k, size) in self.touched.iter().filter(|(k, n)| self.p.visual && !self.p.object && **n > 1 && k.rem_euclid((**n).min(4) as i32) != 0) {
             if let Some(start) = self.escapes.range(..k).next_back().filter(|s| k - **s < 256) {
