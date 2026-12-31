@@ -124,6 +124,8 @@ fn add(folder: &Path, rec: &mut Record, r: &Report, every: bool) -> usize {
         if rec.functions.iter().any(|x| x.entry == entry) {
             continue;
         }
+        // What an earlier draft of it was before the types were shared is of no use now.
+        let _ = std::fs::remove_file(folder.join(super::tidy::OWN).join(&f.source));
         rec.functions.push(hybrid::Function {
             entry,
             name: format!("sub_{entry:x}"),

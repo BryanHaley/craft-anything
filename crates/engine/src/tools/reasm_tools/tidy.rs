@@ -30,7 +30,9 @@ pub const GROUP_TOOL: &str = "native_match_group";
 /// The header [`share`] writes.
 const TYPES: &str = "include/types.h";
 /// The drafts as they were before they shared anything.
-const OWN: &str = "first_pass_own";
+pub(super) const OWN: &str = "first_pass_own";
+/// What the shared types' own functions do, after everything they use is declared.
+const INLINE: &str = "include/inline.h";
 pub const INCLUDE_LINE: &str = "#include \"../include/matched.h\"";
 const MAX_NAMES: usize = 20_000;
 
@@ -148,7 +150,7 @@ pub fn definition(text: &str, symbol: &str) -> Option<Item> {
 
 /// Whether what's defined as `key` is the function whose symbol is `symbol`: a class's constructor
 /// and destructor are known only by a compiler's name for them.
-fn is_of(key: &str, symbol: &str) -> bool {
+pub(super) fn is_of(key: &str, symbol: &str) -> bool {
     match symbol.starts_with('?').then(|| super::hybrid::msvc_qualified(symbol)).flatten() {
         Some(q) => key == q,
         None => key.rsplit("::").next() == Some(symbol),
@@ -589,6 +591,148 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
     share_but(folder, leave)
 }
 
+/// Give the drafts of `entries` their own declarations back, as before they were shared; which
+/// there were any of.
+pub fn own_again(folder: &Path, entries: &BTreeSet<u64>) -> Result<BTreeSet<u64>, ToolError> {
+    let rec = record(folder)?;
+    let mut out = BTreeSet::new();
+    let mut back: BTreeMap<u64, String> = BTreeMap::new();
+    for f in rec.functions.iter().filter(|f| entries.contains(&f.entry)) {
+        let p = source_of(folder, f);
+        let kept = folder.join(OWN).join(p.file_name().unwrap_or_default());
+        if is_draft(folder, &p) && kept.is_file() {
+            let text = read(&kept)?;
+            // There it has the name it was made up with.
+            if definition(&text, &f.symbol).is_none()
+                && let Some(i) = items(&text).iter().find(|i| i.kind == Kind::Definition && address_in_name(&i.key) == Some(f.entry))
+            {
+                back.insert(f.entry, i.key.rsplit("::").next().unwrap_or(&i.key).to_string());
+            }
+            put(&p, &text)?;
+            out.insert(f.entry);
+        }
+    }
+    if !back.is_empty() {
+        let mut rec = record(folder)?;
+        for f in &mut rec.functions {
+            if let Some(n) = back.remove(&f.entry) {
+                f.symbol = n;
+            }
+        }
+        write(&folder.join(RECORD), &serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::invalid(e.to_string()))?)?;
+    }
+    Ok(out)
+}
+
+/// Have the drafts of `entries`, which were left out of the sharing, use what's shared too, and keep
+/// only what nothing shared says. What a shared type lacks of theirs is added where it moves
+/// nothing: its functions, and what one gives back where it was taken for nothing. Which were
+/// changed; `own_again` undoes it for one.
+pub fn join(folder: &Path, entries: &BTreeSet<u64>) -> Result<BTreeSet<u64>, ToolError> {
+    let rec = record(folder)?;
+    let mut shared = read(&folder.join(TYPES))?;
+    let inline = std::fs::read_to_string(folder.join(INLINE)).unwrap_or_default();
+    let placed: BTreeSet<String> = items(&inline).iter().filter(|i| i.kind == Kind::Definition).map(|i| head_of(&inline, i)).collect();
+    let mut out = BTreeSet::new();
+    // What to add to each type, by the function's name and what it takes; types only named.
+    let mut more: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut gives: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    let parts = items(&shared);
+    let given: BTreeSet<&str> = parts.iter().filter(|i| i.kind == Kind::Declaration).map(|i| i.key.as_str()).collect();
+    let methods = |text: &str| -> Vec<String> {
+        let body = text.split_once('{').map_or("", |b| b.1).trim_end().trim_end_matches(';').trim_end();
+        statements(body.strip_suffix('}').unwrap_or(body)).into_iter().filter(|s| s.contains('(')).collect()
+    };
+    let mut has: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for i in parts.iter().filter(|i| i.kind == Kind::Declaration && !i.key.starts_with("fwd ")) {
+        if let Some(n) = type_name(&i.key) {
+            has.insert(n, methods(&shared[i.start..i.end]).iter().map(|m| signature(m).1).collect());
+        }
+    }
+    let mut new: Vec<(PathBuf, String)> = Vec::new();
+    for f in rec.functions.iter().filter(|f| f.from == "c" && entries.contains(&f.entry)) {
+        let p = source_of(folder, f);
+        if !is_draft(folder, &p) {
+            continue;
+        }
+        let text = read(&p)?;
+        let mut gone = Vec::new();
+        for i in items(&text) {
+            let said = &text[i.start..i.end];
+            match i.kind {
+                Kind::Declaration => {
+                    if let Some(n) = i.key.strip_prefix("fwd ").and_then(type_name) {
+                        if given.contains(i.key.as_str()) || given.contains(format!("struct {n}").as_str()) {
+                            gone.push(i);
+                        } else {
+                            named.insert(n.to_string());
+                        }
+                        continue;
+                    }
+                    if !given.contains(i.key.as_str()) {
+                        continue;
+                    }
+                    if let Some(n) = type_name(&i.key) {
+                        for m in methods(said) {
+                            let (_, takes) = signature(&m);
+                            let plain =
+                                !m.starts_with("virtual ") && !m.contains('{') && takes.split('(').next().is_some_and(|w| w.trim_start_matches('~') != n);
+                            if plain && has.get(n).is_some_and(|h| !h.contains(&takes)) {
+                                more.entry(n.to_string()).or_default().entry(takes).or_insert(m);
+                            }
+                        }
+                    }
+                    gone.push(i);
+                }
+                Kind::Definition if in_place(&text, &i) && placed.contains(&head_of(&text, &i)) => gone.push(i),
+                Kind::Definition if is_of(&i.key, &f.symbol) => {
+                    let (back, takes) = signature(said.split('{').next().unwrap_or_default());
+                    let back = back.rsplit_once(' ').filter(|b| b.1.ends_with("::")).map_or(back.clone(), |b| b.0.to_string());
+                    let of = i.key.rsplit_once("::").map_or("", |k| k.0).to_string();
+                    gives.insert((of, takes), back);
+                }
+                _ => {}
+            }
+        }
+        new.push((p, format!("{INCLUDE_LINE}\n{}", without(&text, &gone))));
+        out.insert(f.entry);
+    }
+    // From the last on, so the places before stay where they are.
+    for i in parts.iter().rev().filter(|i| i.kind == Kind::Declaration && !i.key.starts_with("fwd ")) {
+        let said = shared[i.start..i.end].to_string();
+        let mut text = said.clone();
+        let of = type_name(&i.key).unwrap_or_default();
+        let functions = if of.is_empty() { vec![said.trim_end().trim_end_matches(';').to_string()] } else { methods(&said) };
+        for m in functions {
+            let (back, takes) = signature(&m);
+            if back.trim_start_matches("static ") == "void"
+                && let Some(b) = gives.get(&(of.to_string(), takes)).filter(|b| !b.is_empty() && *b != "void")
+            {
+                text = text.replacen(&m, &m.replacen("void", b, 1), 1);
+            }
+        }
+        if let Some(all) = more.get(of)
+            && let Some(end) = text.rfind('}')
+        {
+            let lines: String = all.values().map(|m| format!("    {m};\n")).collect();
+            let gap = if text[..end].ends_with('\n') { "" } else { "\n" };
+            text = format!("{}{gap}{lines}{}", &text[..end], &text[end..]);
+        }
+        if text != said {
+            shared.replace_range(i.start..i.end, &text);
+        }
+    }
+    let at = items(&shared).iter().find(|i| i.kind == Kind::Declaration).map_or(shared.len(), |i| i.start);
+    let lines: String = named.iter().map(|n| format!("struct {n};\n")).collect();
+    shared.insert_str(at, &lines);
+    put(&folder.join(TYPES), &shared)?;
+    for (p, text) in new {
+        put(&p, &text)?;
+    }
+    Ok(out)
+}
+
 /// Drafts that take a piece of data for something else than most do: what they make of it can't
 /// stand beside the others'.
 fn disagreeing(folder: &Path, leave: &BTreeSet<u64>) -> Result<BTreeSet<u64>, ToolError> {
@@ -765,12 +909,42 @@ fn share_but(folder: &Path, leave: BTreeSet<u64>) -> Result<SharedOnes, ToolErro
     for (_, t) in before.into_iter().chain(&types).chain(after) {
         header.push_str(&format!("\n{t}\n"));
     }
+    // What the types' own functions do, which every draft that uses one has a copy of: the one most have.
+    let names: BTreeSet<&str> = own_names_of.values().map(String::as_str).collect();
+    let mut bodies: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut in_order: Vec<String> = Vec::new();
+    for (_, _, text) in texts.iter().filter(|t| !leave.contains(&t.0)) {
+        for i in items(text).iter().filter(|i| in_place(text, i) && !names.contains(i.key.rsplit("::").next().unwrap_or_default())) {
+            let (head, said) = (head_of(text, i), text[i.start..i.end].trim().to_string());
+            if !bodies.contains_key(&head) {
+                in_order.push(head.clone());
+            }
+            *bodies.entry(head).or_default().entry(said).or_default() += 1;
+        }
+    }
+    let known = words_of(&header, cpp);
+    let mut placed: BTreeSet<String> = BTreeSet::new();
+    let guard = guard_of("inline.h");
+    let mut inline = format!("#ifndef {guard}\n#define {guard}\n\n#include \"types.h\"\n");
+    for head in in_order {
+        let of = head.split("::").next().and_then(|h| h.rsplit(|c: char| !is_word(c)).next()).unwrap_or_default();
+        let most = bodies[&head].iter().max_by_key(|w| w.1).map(|w| w.0.clone()).unwrap_or_default();
+        let declared = |w: &String| known.contains(w) || is_variable(w) || !(made_up(w, cpp).len() == 1);
+        if types.iter().any(|(k, _)| type_name(k) == Some(of)) && words_of(&most, cpp).iter().all(declared) {
+            inline.push_str(&format!("\n{most}\n"));
+            placed.insert(head);
+        }
+    }
     header.push_str("\n#endif\n");
+    inline.push_str("\n#endif\n");
     put(&folder.join(TYPES), &header)?;
+    put(&folder.join(INLINE), &inline)?;
     let first = folder.join(HEADER);
     let matched = std::fs::read_to_string(&first).unwrap_or_default();
     if !matched.contains("\"types.h\"") {
-        put(&first, &format!("#include \"types.h\"\n{matched}"))?;
+        put(&first, &format!("#include \"types.h\"\n{}\n#include \"inline.h\"\n", matched.trim_end()))?;
+    } else if !matched.contains("\"inline.h\"") {
+        put(&first, &format!("{}\n#include \"inline.h\"\n", matched.trim_end()))?;
     }
     let mut done = SharedOnes { declarations: given.len(), own: own_names.into_iter().collect(), left: leave.clone(), ..SharedOnes::default() };
     for (entry, p, text) in &texts {
@@ -778,12 +952,31 @@ fn share_but(folder: &Path, leave: BTreeSet<u64>) -> Result<SharedOnes, ToolErro
             put(p, text)?;
             continue;
         }
-        let gone: Vec<Item> =
-            items(text).into_iter().filter(|i| i.kind == Kind::Declaration && (given.contains(i.key.as_str()) || i.key.starts_with("fwd "))).collect();
+        let gone: Vec<Item> = items(text)
+            .into_iter()
+            .filter(|i| match i.kind {
+                Kind::Declaration => given.contains(i.key.as_str()) || i.key.starts_with("fwd "),
+                _ => in_place(text, i) && placed.contains(&head_of(text, i)),
+            })
+            .collect();
         put(p, &format!("{INCLUDE_LINE}\n{}", without(text, &gone)))?;
         done.functions += 1;
     }
     Ok(done)
+}
+
+/// Whether a piece of `text` is a member function to be put in place of its calls.
+fn in_place(text: &str, i: &Item) -> bool {
+    i.kind == Kind::Definition && i.key.contains("::") && ["inline ", "__forceinline ", "__inline "].iter().any(|p| text[i.start..i.end].starts_with(p))
+}
+
+/// What says which function a definition is, among those of the same name: all before its body.
+fn head_of(text: &str, i: &Item) -> String {
+    if i.kind != Kind::Definition {
+        return i.key.clone();
+    }
+    let head = text[i.start..i.end].split('{').next().unwrap_or_default();
+    head.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `text` without `gone`, nor the empty lines they leave.
@@ -869,7 +1062,8 @@ pub fn made_up(text: &str, language: &Language) -> Vec<String> {
             || after("field_").is_some_and(|r| hex(r, 1))
             // What stands in for a piece of code or a type nobody has named: `T0`, `P1_0`, `S12`.
             || (w.len() >= 2 && w.starts_with(|c: char| "EHKPTVW".contains(c)) && w[1..].split('_').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
-            || after("Way").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            || after("unknown_").is_some_and(|r| hex(r, 1))
+            || ["Way", "then_", "slot_"].iter().any(|p| after(p).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
             || is_variable(w)
             || (w.len() >= 2 && w.starts_with('S') && w[1..].chars().all(|c| c.is_ascii_digit()))
     };
@@ -879,6 +1073,29 @@ pub fn made_up(text: &str, language: &Language) -> Vec<String> {
 /// Whether a word is a decompiler's name for a parameter or a variable: `a1`, `i2`.
 pub fn is_variable(w: &str) -> bool {
     w.len() >= 2 && w.starts_with(|c: char| "acdfiosu".contains(c)) && w[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// One function's text with its own names changed, in C or C++; a new one that's there already, or
+/// that names two things, is told apart by a number.
+pub fn with_names(text: &str, language: &Language, names: &BTreeMap<String, String>) -> String {
+    let words = words_in(text, language);
+    let mut there: BTreeSet<String> = words.iter().map(|w| w.1.to_string()).collect();
+    let mut given: BTreeMap<&str, String> = BTreeMap::new();
+    for (old, new) in names {
+        if !there.contains(old) || new.is_empty() || !new.chars().all(is_word) || new.starts_with(|c: char| c.is_ascii_digit()) || reserved(new) {
+            continue;
+        }
+        let taken = |n: &str| there.contains(n);
+        let Some(name) = (if taken(new) { settled(new, None, &taken) } else { Some(new.clone()) }) else { continue };
+        there.insert(name.clone());
+        given.insert(old, name);
+    }
+    let own = |at: usize| {
+        let before = text[..at].trim_end();
+        !(before.ends_with("->") || before.ends_with('.') || before.ends_with("::"))
+    };
+    let at = words.iter().filter(|(at, _)| own(*at)).filter_map(|(at, w)| Some((*at, (w.len(), given.get(w)?.as_str())))).collect();
+    replaced(text, &at)
 }
 
 /// `text` with the words at `at` replaced.
@@ -929,14 +1146,38 @@ fn declares(code: &str, at: usize) -> bool {
     braces == 1 && others == 0
 }
 
+/// `text` with spaces for what C's strings and characters hold, everything at its place: a bracket
+/// in one closes nothing.
+fn quiet(text: &str) -> String {
+    let mut out = text.as_bytes().to_vec();
+    let mut i = 0;
+    while i < out.len() {
+        let q = out[i];
+        i += 1;
+        if q != b'"' && q != b'\'' {
+            continue;
+        }
+        while i < out.len() && out[i] != q && out[i] != b'\n' {
+            let step = if out[i] == b'\\' { 2 } else { 1 };
+            let end = (i + step).min(out.len());
+            out[i..end].fill(b' ');
+            i = end;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
 /// Which type each member access in a C or C++ `text` is into: the member's place among `words`,
 /// and the type, where that can be told (`this`, a variable, a cast, another type's member).
 /// `within`: the type whose own code `text` is, when it is one's declaration.
-fn accesses(text: &str, words: &[(usize, &str)], types: &BTreeMap<String, BTreeMap<String, String>>, within: Option<&str>) -> BTreeMap<usize, String> {
+fn accesses(text: &str, words: &[(usize, &str)], known: View<'_>, within: Option<&str>) -> BTreeMap<usize, String> {
+    let text = quiet(text);
+    let text = text.as_str();
     let after = |i: usize| text[i..].trim_start();
     let mut vars: BTreeMap<&str, &str> = within.map(|w| ("this", w)).into_iter().collect();
     for (k, (at, w)) in words.iter().enumerate() {
-        if !types.contains_key(*w) {
+        if known.has(w).is_none() {
             continue;
         }
         let end = at + w.len();
@@ -953,14 +1194,7 @@ fn accesses(text: &str, words: &[(usize, &str)], types: &BTreeMap<String, BTreeM
     }
     let mut found: BTreeMap<usize, String> = BTreeMap::new();
     // The type of the expression that ends before byte `end`.
-    fn ends(
-        text: &str,
-        end: usize,
-        words: &[(usize, &str)],
-        vars: &BTreeMap<&str, &str>,
-        types: &BTreeMap<String, BTreeMap<String, String>>,
-        found: &BTreeMap<usize, String>,
-    ) -> Option<String> {
+    fn ends(text: &str, end: usize, words: &[(usize, &str)], vars: &BTreeMap<&str, &str>, known: View<'_>, found: &BTreeMap<usize, String>) -> Option<String> {
         let t = text[..end].trim_end();
         let last = t.chars().last()?;
         if last == ')' || last == ']' {
@@ -971,62 +1205,169 @@ fn accesses(text: &str, words: &[(usize, &str)], types: &BTreeMap<String, BTreeM
                 depth == 0
             })?;
             if last == ']' {
-                return ends(text, from.0, words, vars, types, found);
+                return ends(text, from.0, words, vars, known, found);
             }
-            // `f(x)` is what f returns, which isn't known here.
-            let word = t[..from.0].trim_end().rsplit(|c: char| !is_word(c)).next().unwrap_or_default();
+            let before = t[..from.0].trim_end();
+            let word = before.rsplit(|c: char| !is_word(c)).next().unwrap_or_default();
             if !["", "return", "case", "else", "do", "throw"].contains(&word) {
-                return None;
+                // `f(x)` is what f gives back, and `T(x)` a T.
+                if known.has(word).is_some() {
+                    return Some(word.to_string());
+                }
+                return named(before.len(), words, vars, known, found);
             }
             let inner = t[from.0 + 1..t.len() - 1].trim();
             if let Some(cast) = inner.strip_prefix('(').and_then(|c| c.split_once(')')) {
                 let name = cast.0.trim_end_matches(|c: char| c == '*' || c.is_whitespace()).trim();
-                return types.contains_key(name).then(|| name.to_string());
+                if name.chars().all(is_word) && cast.0.ends_with('*') {
+                    return known.has(name).is_some().then(|| name.to_string());
+                }
             }
-            return ends(text, t.len() - 1, words, vars, types, found);
+            return ends(text, t.len() - 1, words, vars, known, found);
         }
-        let k = words.partition_point(|(a, _)| *a < t.len()).checked_sub(1)?;
+        named(t.len(), words, vars, known, found)
+    }
+    // The same for a name that ends there: a member, a variable or something of the program's.
+    fn named(end: usize, words: &[(usize, &str)], vars: &BTreeMap<&str, &str>, known: View<'_>, found: &BTreeMap<usize, String>) -> Option<String> {
+        let k = words.partition_point(|(a, _)| *a < end).checked_sub(1)?;
         let (at, w) = words[k];
-        if at + w.len() != t.len() {
+        if at + w.len() != end {
             return None;
         }
         match found.get(&at) {
-            Some(of) => types.get(of)?.get(w).filter(|k| types.contains_key(*k)).cloned(),
-            None => vars.get(w).map(|s| (*s).to_string()),
+            Some(of) => known.has(of)?.get(w).filter(|k| known.has(k).is_some()).cloned(),
+            None => vars.get(w).map(|s| (*s).to_string()).or_else(|| known.stands_for(w).cloned()),
         }
     }
-    for (at, _) in words {
+    for (at, w) in words {
         let before = text[..*at].trim_end();
+        // `Fire::Spread(` where it's defined.
+        if let Some(of) = before.strip_suffix("::").and_then(|b| b.rsplit(|c: char| !is_word(c)).next()).filter(|t| known.has(t).is_some()) {
+            found.insert(*at, known.owner(of, w));
+            continue;
+        }
         let end = match (before.ends_with("->"), before.ends_with('.')) {
             (true, _) => before.len() - 2,
             // `o0.x` is a member, and `1.0f` a number.
             (_, true) if !before[..before.len() - 1].rsplit(|c: char| !is_word(c)).next().is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit())) => {
                 before.len() - 1
             }
-            _ => continue,
+            _ => {
+                // A member of its own type, said without `this`.
+                if let Some(this) = vars.get("this").filter(|_| !vars.contains_key(w) && !before.ends_with("::")) {
+                    let of = known.owner(this, w);
+                    if known.has(&of).is_some_and(|m| m.contains_key(*w)) {
+                        found.insert(*at, of);
+                    }
+                }
+                continue;
+            }
         };
-        if let Some(of) = ends(text, end, words, &vars, types, &found) {
-            found.insert(*at, of);
+        if let Some(of) = ends(text, end, words, &vars, known, &found) {
+            found.insert(*at, known.owner(&of, w));
         }
     }
     found
 }
 
-/// Each type's members and what type each is, from every declaration in `texts`.
-fn member_types(texts: &[&str]) -> BTreeMap<String, BTreeMap<String, String>> {
-    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+/// What the program's declarations say of its names.
+#[derive(Debug, Default)]
+struct Known {
+    /// Each type's members and what type each is.
+    types: BTreeMap<String, BTreeMap<String, String>>,
+    /// The type each is built on.
+    bases: BTreeMap<String, String>,
+    /// The types of data, and of what functions give back.
+    others: BTreeMap<String, String>,
+}
+
+/// What's known in one file: what it declares itself comes before what the program does.
+#[derive(Clone, Copy)]
+struct View<'a> {
+    own: &'a Known,
+    all: &'a Known,
+}
+
+impl<'a> View<'a> {
+    /// A type's members.
+    fn has(self, name: &str) -> Option<&'a BTreeMap<String, String>> {
+        self.own.types.get(name).filter(|m| !m.is_empty()).or_else(|| self.all.types.get(name))
+    }
+
+    fn stands_for(self, name: &str) -> Option<&'a String> {
+        self.own.others.get(name).or_else(|| self.all.others.get(name))
+    }
+
+    /// The type that has a member of `of`: itself, or one it's built on.
+    fn owner(self, of: &str, member: &str) -> String {
+        let mut at = of;
+        for _ in 0..16 {
+            if self.has(at).is_some_and(|m| m.contains_key(member)) {
+                return at.to_string();
+            }
+            match self.own.bases.get(at).or_else(|| self.all.bases.get(at)) {
+                Some(b) => at = b,
+                None => break,
+            }
+        }
+        of.to_string()
+    }
+}
+
+/// What a text's declaration names, and the type before it.
+fn of_type(decl: &str) -> (&str, &str) {
+    let decl = decl.split(['[', '(', '=', ';']).next().unwrap_or_default().trim();
+    let name = decl.rsplit(|c: char| !is_word(c)).next().unwrap_or_default();
+    let of = decl[..decl.len() - name.len()].trim_end_matches(|c: char| c == '*' || c == '&' || c.is_whitespace());
+    (name, of.rsplit(|c: char| !is_word(c)).next().unwrap_or_default())
+}
+
+/// Each type's members and what type each is, and what other names stand for, from everything
+/// declared and defined in `texts`.
+fn member_types(texts: &[&str]) -> Known {
+    let mut out = Known::default();
     for text in texts {
-        for i in items(text).iter().filter(|i| i.kind == Kind::Declaration) {
-            let Some(name) = type_name(i.key.trim_start_matches("fwd ")) else { continue };
-            let has = out.entry(name.to_string()).or_default();
-            let Some((_, body)) = text[i.start..i.end].split_once('{') else { continue };
+        for i in items(text) {
+            let whole = &text[i.start..i.end];
+            let Some(name) = type_name(i.key.trim_start_matches("fwd ")).filter(|_| i.kind == Kind::Declaration) else {
+                let (name, of) = of_type(whole);
+                if matches!(i.kind, Kind::Declaration | Kind::Definition) && !name.is_empty() && !of.is_empty() && !i.key.contains("::") {
+                    out.others.insert(name.to_string(), of.to_string());
+                }
+                continue;
+            };
+            let has = out.types.entry(name.to_string()).or_default();
+            let Some((head, body)) = whole.split_once('{') else { continue };
+            if let Some(base) = head.split_once(':').and_then(|(_, b)| b.split(',').next()?.split_whitespace().last()) {
+                out.bases.insert(name.to_string(), base.to_string());
+            }
             for s in statements(body.trim_end().trim_end_matches(';').trim_end_matches('}')) {
-                let decl = s.split(['[', '(']).next().unwrap_or_default().trim();
-                let member = decl.rsplit(|c: char| !is_word(c)).next().unwrap_or_default();
-                let of = decl[..decl.len() - member.len()].trim_end_matches(|c: char| c == '*' || c.is_whitespace()).trim();
+                let (member, of) = of_type(&s);
+                // What makes one or ends one has the type's own name.
+                if member == name {
+                    continue;
+                }
                 has.insert(member.to_string(), of.to_string());
             }
         }
+    }
+    out
+}
+
+/// What the program's own headers say, and of the rest what only a source file does.
+fn known_of(headers: &[&str], sources: &[&str]) -> Known {
+    let (mut out, more) = (member_types(headers), member_types(sources));
+    for (name, has) in more.types {
+        let is = out.types.entry(name.clone()).or_default();
+        if is.is_empty() {
+            *is = has;
+            if let Some(b) = more.bases.get(&name) {
+                out.bases.entry(name).or_insert_with(|| b.clone());
+            }
+        }
+    }
+    for (name, of) in more.others {
+        out.others.entry(name).or_insert(of);
     }
     out
 }
@@ -1045,6 +1386,43 @@ pub struct Names {
     pub names: BTreeMap<String, String>,
     pub members: BTreeMap<String, BTreeMap<String, String>>,
     pub locals: BTreeMap<u64, BTreeMap<String, String>>,
+    /// A name that something else has already is told apart by its class or a number, not refused.
+    pub settle: bool,
+}
+
+/// The members with made-up names that `texts` reach, each with the type that has it, as far as
+/// that can be told from `shared` and what's declared in them.
+pub fn members_used(texts: &[&str], shared: &str, language: &Language) -> BTreeSet<(String, String)> {
+    let all = known_of(&[shared], texts);
+    let mut out = BTreeSet::new();
+    for text in texts {
+        let words = words_in(text, language);
+        let own = member_types(&[*text]);
+        let known = View { own: &own, all: &all };
+        for i in items(text) {
+            let own: Vec<(usize, &str)> = words.iter().filter(|(k, _)| (i.start..i.end).contains(k)).map(|(k, w)| (k - i.start, *w)).collect();
+            let within = type_name(&i.key).filter(|_| i.kind == Kind::Declaration);
+            for (k, of) in accesses(&text[i.start..i.end], &own, known, within) {
+                let Some((_, w)) = own.iter().find(|(a, _)| *a == k) else { continue };
+                if known.has(&of).is_some_and(|m| m.contains_key(*w)) && !made_up(w, language).is_empty() && !w.starts_with("sub_") {
+                    out.insert((of, (*w).to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether C or C++ has a word for itself, which nothing can be called there.
+pub fn reserved(name: &str) -> bool {
+    const WORDS: &str = "asm auto bool break case catch char class const const_cast continue default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new operator private protected public register reinterpret_cast restrict return short signed sizeof static static_cast struct switch template this throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while";
+    WORDS.split_whitespace().any(|w| w == name)
+}
+
+/// `name` told apart from what `taken` says is there: by the class it's of, else by a number.
+fn settled(name: &str, class: Option<&str>, taken: &dyn Fn(&str) -> bool) -> Option<String> {
+    let of = class.filter(|c| !name.contains(c)).map(|c| format!("{name}{c}"));
+    of.into_iter().chain((2..100).map(|n| format!("{name}{n}"))).find(|n| !taken(n))
 }
 
 /// Rename in every source file, header and the record of the split at `folder`.
@@ -1062,14 +1440,36 @@ pub fn rename(folder: &Path, new: &Names) -> Result<Renamed, ToolError> {
     let present: BTreeSet<&str> = files.iter().flat_map(|(_, t, l)| words_in(t, l)).map(|w| w.1).collect();
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
+    // The class each function is of, where that has a name of its own by now or gets one here.
+    let mut classes: BTreeMap<&str, &str> = BTreeMap::new();
+    if new.settle {
+        for (_, t, l) in &files {
+            let words = words_in(t, l);
+            for (k, w) in words.iter().enumerate().skip(1) {
+                let (at, class) = words[k - 1];
+                if new.names.contains_key(w.1) && t.get(at + class.len()..w.0) == Some("::") {
+                    let class = new.names.get(class).map_or(class, String::as_str);
+                    if made_up(class, l).is_empty() {
+                        classes.insert(w.1, class);
+                    }
+                }
+            }
+        }
+    }
     for (old, name) in &new.names {
         let why = if old == name {
             continue;
-        } else if !function_name_ok(name) || !symbol_ok(name) {
+        } else if !function_name_ok(name) || !symbol_ok(name) || reserved(name) {
             "it isn't a name"
         } else if !present.contains(old.as_str()) {
             "nothing is called that"
         } else if present.contains(name.as_str()) || taken.contains(name) {
+            let there = |n: &str| present.contains(n) || taken.contains(n);
+            if let Some(n) = settled(name, classes.get(old.as_str()).copied(), &there).filter(|_| new.settle) {
+                taken.insert(n.clone());
+                names.insert(old.clone(), n);
+                continue;
+            }
             "something else is already called that"
         } else {
             taken.insert(name.clone());
@@ -1083,25 +1483,30 @@ pub fn rename(folder: &Path, new: &Names) -> Result<Renamed, ToolError> {
         m
     });
     let symbols: BTreeMap<u64, String> = rec.functions.iter().map(|f| (f.entry, f.symbol.clone())).collect();
-    let texts: Vec<&str> = files.iter().filter(|f| f.2.taken_apart).map(|f| f.1.as_str()).collect();
-    let types = if new.members.is_empty() && new.locals.is_empty() { BTreeMap::new() } else { member_types(&texts) };
-    let mut members: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
+    let of_headers = |headers: bool| -> Vec<&str> {
+        files.iter().filter(|f| f.2.taken_apart && f.0.starts_with(folder.join("include")) == headers).map(|f| f.1.as_str()).collect()
+    };
+    let known = if new.members.is_empty() && new.locals.is_empty() { Known::default() } else { known_of(&of_headers(true), &of_headers(false)) };
+    let types = &known.types;
+    let mut members: BTreeMap<&str, BTreeMap<&str, String>> = BTreeMap::new();
     for (of, given) in &new.members {
         let Some(has) = types.get(of) else {
             out.refused.push((of.clone(), "no type is called that".into()));
             continue;
         };
-        let mut used: BTreeSet<&str> = has.keys().map(String::as_str).collect();
+        let mut used: BTreeSet<String> = has.keys().cloned().collect();
         for (old, name) in given.iter().filter(|(o, n)| o != n) {
-            let why = if !symbol_ok(name) || !function_name_ok(name) {
+            let why = if !symbol_ok(name) || !name.chars().all(is_word) || reserved(name) {
                 "it isn't a name"
             } else if !has.contains_key(old) {
                 "the type has no such member"
-            } else if !used.insert(name) {
-                "the type already has that member"
-            } else {
+            } else if let Some(name) = if used.contains(name) { settled(name, None, &|n| used.contains(n)).filter(|_| new.settle) } else { Some(name.clone()) }
+            {
+                used.insert(name.clone());
                 members.entry(of).or_default().insert(old, name);
                 continue;
+            } else {
+                "the type already has that member"
             };
             out.refused.push((format!("{of}.{old} -> {name}"), why.into()));
         }
@@ -1117,6 +1522,8 @@ pub fn rename(folder: &Path, new: &Names) -> Result<Renamed, ToolError> {
         }
         let parts = if language.taken_apart { items(text) } else { Vec::new() };
         if !members.is_empty() && language.taken_apart {
+            let own = if path.starts_with(folder.join("include")) { Known::default() } else { member_types(&[text]) };
+            let known = View { own: &own, all: &known };
             for i in &parts {
                 let (code, of) = (&text[i.start..i.end], type_name(&i.key));
                 // One function at a time: a variable is its function's.
@@ -1124,10 +1531,10 @@ pub fn rename(folder: &Path, new: &Names) -> Result<Renamed, ToolError> {
                 let within = of.filter(|_| i.kind == Kind::Declaration);
                 if let Some(given) = within.and_then(|n| members.get(n)) {
                     for (k, w) in own.iter().filter(|(k, w)| given.contains_key(w) && declares(code, *k)) {
-                        at.insert(i.start + k, (w.len(), given[w]));
+                        at.insert(i.start + k, (w.len(), &given[w]));
                     }
                 }
-                for (k, of) in accesses(code, &own, &types, within) {
+                for (k, of) in accesses(code, &own, known, within) {
                     let Some((_, w)) = own.iter().find(|(a, _)| *a == k) else { continue };
                     if let Some(n) = members.get(of.as_str()).and_then(|m| m.get(w)) {
                         at.insert(i.start + k, (w.len(), n));
@@ -1144,8 +1551,9 @@ pub fn rename(folder: &Path, new: &Names) -> Result<Renamed, ToolError> {
             };
             let used: BTreeSet<&str> = words.iter().map(|w| w.1).collect();
             for (old, name) in given.iter().filter(|(o, n)| o != n) {
-                if !function_name_ok(name)
+                if !name.chars().all(is_word)
                     || !symbol_ok(name)
+                    || reserved(name)
                     || used.contains(name.as_str())
                     || names.contains_key(old)
                     || taken.contains(name)
@@ -1185,6 +1593,40 @@ pub fn rename(folder: &Path, new: &Names) -> Result<Renamed, ToolError> {
     Ok(out)
 }
 
+/// Give members their new names where [`rename`] couldn't tell whose they were and the compiler
+/// did: `wrong` has what it said of each function. How many lines changed.
+pub fn mend(folder: &Path, new: &Names, wrong: &BTreeMap<u64, String>) -> Result<usize, ToolError> {
+    let rec = record(folder)?;
+    let mut changed = 0;
+    for f in rec.functions.iter().filter(|f| wrong.contains_key(&f.entry)) {
+        let path = source_of(folder, f);
+        let mut lines: Vec<String> = read(&path)?.split('\n').map(str::to_string).collect();
+        let mut any = false;
+        for said in wrong[&f.entry].lines() {
+            // `line 70: C2039: 'field_4' : is not a member of 'Fire'`
+            let Some((at, rest)) = said.strip_prefix("line ").and_then(|s| s.split_once(": C2039: '")) else { continue };
+            let Some((old, of)) = rest.split_once("' : is not a member of '").map(|(m, t)| (m, t.trim_end_matches('\''))) else { continue };
+            let named = |t: &str| new.members.get(new.names.iter().find(|(_, n)| *n == t).map_or(t, |(o, _)| o.as_str())).and_then(|m| m.get(old));
+            // One of a type built on that one, else the only one it can be.
+            let mut all = new.members.values().filter_map(|m| m.get(old));
+            let only = all.next().filter(|n| all.all(|x| x == *n));
+            let (Some(name), Some(line)) = (named(of).or(only), at.parse::<usize>().ok().and_then(|n| lines.get_mut(n.wrapping_sub(1)))) else { continue };
+            let found = [".", "->"].iter().find_map(|p| {
+                line.match_indices(&format!("{p}{old}")).map(|(i, m)| (i + p.len(), i + m.len())).find(|(_, end)| !line[*end..].starts_with(is_word))
+            });
+            if let Some((from, end)) = found {
+                line.replace_range(from..end, name);
+                changed += 1;
+                any = true;
+            }
+        }
+        if any {
+            put(&path, &lines.join("\n"))?;
+        }
+    }
+    Ok(changed)
+}
+
 fn native_match_rename(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: RenameParams = parse_params(params)?;
     let folder = folder_of(&p.folder)?;
@@ -1192,7 +1634,7 @@ fn native_match_rename(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         return Err(ToolError::invalid(format!("Give at most {MAX_NAMES} names at once.")));
     }
     let locals = p.locals.into_iter().map(|(e, n)| Ok((address(&e)?, n))).collect::<Result<_, ToolError>>()?;
-    let done = rename(&folder, &Names { names: p.names, members: p.members, locals })?;
+    let done = rename(&folder, &Names { names: p.names, members: p.members, locals, settle: false })?;
     let refused: Vec<Value> = done.refused.iter().map(|(n, why)| json!({"name": n, "why": why})).collect();
     Ok(ToolOutput::Value(json!({
         "summary": format!("Renamed {} things everywhere{}. Build it (native_reasm_hybrid) to see that no score fell.", done.names, if refused.is_empty() { String::new() } else { format!("; {} names were refused", refused.len()) }),
@@ -1285,9 +1727,12 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>, about: &BTreeMap
                 continue;
             }
             let has = items(&text);
-            let clash = moves
-                .iter()
-                .find(|i| i.kind != Kind::Directive && has.iter().any(|h| h.key == i.key && text[h.start..h.end].trim() != source[i.start..i.end].trim()));
+            let clash = moves.iter().find(|i| {
+                i.kind != Kind::Directive
+                    && has
+                        .iter()
+                        .any(|h| h.key == i.key && head_of(&text, h) == head_of(&source, i) && text[h.start..h.end].trim() != source[i.start..i.end].trim())
+            });
             if let Some(c) = clash {
                 done.left.push((entry, format!("{file} has another {}", c.key)));
                 continue;
@@ -1297,7 +1742,8 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>, about: &BTreeMap
                 let text = source[i.start..i.end].trim();
                 if super::format::left_alone(&source, i.start) { super::format::guarded(text) } else { text.to_string() }
             };
-            let new: Vec<String> = moves.iter().filter(|i| !has.iter().any(|h| h.key == i.key)).map(|i| as_it_is(i)).collect();
+            let new: Vec<String> =
+                moves.iter().filter(|i| !has.iter().any(|h| h.key == i.key && head_of(&text, h) == head_of(&source, i))).map(|i| as_it_is(i)).collect();
             // In place of its line for the assembly, or after the rest.
             let stub = asm.get(&entry).and_then(|a| has.iter().find(|h| h.kind == Kind::AsmStub && h.key == *a).cloned());
             let body = new.join("\n\n");
@@ -1361,7 +1807,7 @@ fn headers(folder: &Path, rec: &Record) -> Result<usize, ToolError> {
     // Those named there and nowhere defined stay named.
     let mut named = names.clone();
     named.extend(items(&text).iter().filter_map(|i| type_name(i.key.strip_prefix("fwd ")?).map(str::to_string)));
-    let reserved = ["matched", "context", "types"];
+    let reserved = ["matched", "context", "types", "inline"];
     let mut home: Vec<Option<String>> = parts
         .iter()
         .map(|(k, _)| {
@@ -1575,7 +2021,7 @@ mod tests {
                         new.names.insert(n.clone(), format!("{q}{}", &n[p.len()..]));
                     }
                 }
-                for (of, has) in member_types(&texts.iter().map(String::as_str).collect::<Vec<_>>()) {
+                for (of, has) in member_types(&texts.iter().map(String::as_str).collect::<Vec<_>>()).types {
                     let given: BTreeMap<String, String> = has.keys().filter_map(|m| Some((m.clone(), format!("m_{}", m.strip_prefix("field_")?)))).collect();
                     new.members.insert(of, given);
                 }
@@ -1609,6 +2055,84 @@ mod tests {
             }
             other => panic!("no step {other}"),
         }
+    }
+
+    /// Members were left with their old names where they're reached through a base, a global, what a
+    /// function gives back or a cast, and one name for two classes' members gave both the same.
+    #[test]
+    fn a_member_is_renamed_whatever_it_is_reached_through() {
+        let (_d, f) = split();
+        std::fs::write(f.join("include/types.h"), "struct Base { int field_0; int then_1(int); };\nstruct Made : Base { int more[2]; };\nstruct Other { int field_0; int then_1(int); };\nextern Made g_made;\nOther* Find(int);\n").unwrap();
+        let body = "int Base::then_1(int a)\n{\n    return this->field_0;\n}\n\nint sub_00001000(int a)\n{\n    Made m;\n    m.field_0 = g_made.field_0 + Find(3)->field_0 + ((Base*)a)->field_0 + Find(strlen(\") (\"))->field_0;\n    return m.then_1(1) + Find(4)->then_1(2);\n}\n";
+        std::fs::write(f.join("first_pass/00001000.cpp"), body).unwrap();
+        let of = |o: &str, n: &str, m: &str| (o.to_string(), [("field_0".to_string(), n.to_string()), ("then_1".to_string(), m.to_string())].into());
+        rename(&f, &Names { members: [of("Base", "heat", "Spread"), of("Other", "depth", "Sink")].into(), ..Names::default() }).unwrap();
+        let now = text(&f, "first_pass/00001000.cpp");
+        assert!(now.contains("m.heat = g_made.heat + Find(3)->depth + ((Base*)a)->heat + Find(strlen(\") (\"))->depth;"), "{now}");
+        assert!(now.contains("int Base::Spread(int a)") && now.contains("m.Spread(1) + Find(4)->Sink(2)"), "{now}");
+        assert!(text(&f, "include/types.h").contains("struct Other { int depth; int Sink(int); };"));
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_told_apart_and_a_word_of_the_language_is_none() {
+        let (_d, f) = split();
+        let names = [("Class_10", "Fire"), ("sub_00001000", "Update"), ("sub_00002000", "Update"), ("DAT_00004000", "short")];
+        let all = Names { names: names.map(|(o, n)| (o.to_string(), n.to_string())).into(), settle: true, ..Names::default() };
+        let done = rename(&f, &all).unwrap();
+        assert_eq!((done.names, done.refused.len()), (3, 1), "{done:?}");
+        let (one, two) = (text(&f, "first_pass/00001000.cpp"), text(&f, "first_pass/00002000.cpp"));
+        assert!(one.contains("void Fire::Update(int a1)") && two.contains("int Update2(Fire* a1)") && two.contains("a1->Update(3)"), "{one}{two}");
+        // Without being asked to, it's refused.
+        let again = Names { names: [("Class_20".to_string(), "Fire".to_string())].into(), ..Names::default() };
+        assert_eq!(rename(&f, &again).unwrap().refused.len(), 1);
+    }
+
+    #[test]
+    fn what_the_compiler_says_of_a_member_is_put_right() {
+        let (_d, f) = split();
+        let new = Names { members: [("Class_10".to_string(), [("field_4".to_string(), "heat".to_string())].into())].into(), ..Names::default() };
+        let line = SECOND.lines().position(|l| l.contains("->field_4 == 4")).unwrap() + 1;
+        let wrong = [(0x2000, format!("line {line}: C2039: 'field_4' : is not a member of 'Class_10'"))].into();
+        assert_eq!(mend(&f, &new, &wrong).unwrap(), 1);
+        assert!(text(&f, "first_pass/00002000.cpp").contains("->heat == 4"));
+    }
+
+    /// Each draft had a copy of what a type's own inline functions do, and two in one file clashed.
+    #[test]
+    fn inline_functions_of_a_shared_type_are_shared_too() {
+        let (_d, f) = split();
+        let inline =
+            "struct Made_10 { int w; __forceinline Made_10(int); __forceinline Made_10(char*); };\n__forceinline Made_10::Made_10(int a)\n{\n    w = a;\n}\n";
+        std::fs::write(f.join("first_pass/00001000.cpp"), format!("{inline}{FIRST}")).unwrap();
+        std::fs::write(f.join("first_pass/00002000.cpp"), format!("{inline}{SECOND}")).unwrap();
+        share(&f, &BTreeSet::new()).unwrap();
+        assert_eq!(text(&f, INLINE).matches("Made_10::Made_10(int a)").count(), 1);
+        assert!(!text(&f, "first_pass/00002000.cpp").contains("Made_10::Made_10"));
+        let (types, inline) = (text(&f, HEADER).find("types.h").unwrap(), text(&f, HEADER).find("inline.h").unwrap());
+        assert!(types < inline, "after all it uses");
+        // They're still there when each file has a header of its own.
+        group(&f, &[("src/Fire.cpp".to_string(), vec![0x1000, 0x2000])].into(), &BTreeMap::new()).unwrap();
+        assert!(text(&f, INLINE).contains("Made_10::Made_10(int a)"));
+    }
+
+    /// A draft left out of the sharing kept a copy of everything, though only one of its types was
+    /// another than the others'.
+    #[test]
+    fn a_draft_left_out_shares_what_it_can() {
+        let (_d, f) = split();
+        let second = SECOND
+            .replace("void sub_00001000(int); };", "void sub_00001000(int); int sub_00003000(Class_30*); };\nstruct Class_30;\nstruct Helper { int w; };")
+            .replace("int sub_00002000", "char sub_00002000");
+        std::fs::write(f.join("first_pass/00001000.cpp"), format!("void sub_00002000(Class_10*);\n{FIRST}")).unwrap();
+        std::fs::write(f.join("first_pass/00002000.cpp"), &second).unwrap();
+        share(&f, &[0x2000].into()).unwrap();
+        assert_eq!(join(&f, &[0x2000].into()).unwrap(), [0x2000].into());
+        let (types, now) = (text(&f, TYPES), text(&f, "first_pass/00002000.cpp"));
+        assert!(types.contains("int sub_00003000(Class_30*);") && types.contains("struct Class_30;"), "{types}");
+        assert!(types.contains("char sub_00002000(Class_10*);"), "what it gives back is as it's defined: {types}");
+        assert!(now.starts_with(INCLUDE_LINE) && !now.contains("struct Class_10") && now.contains("struct Helper { int w; };"), "{now}");
+        own_again(&f, &[0x2000].into()).unwrap();
+        assert_eq!(text(&f, "first_pass/00002000.cpp"), second);
     }
 
     /// A helper whose code is outside it went into the header without that code, and FDNY's 60 such
@@ -1652,6 +2176,7 @@ mod tests {
             names: pairs(&[("Class_10", "Fire"), ("Class_20", "Smoke"), ("sub_00001000", "Heat"), ("DAT_00004000", "Smoke"), ("sub_00002000", "2x")]),
             members: [("Class_10".to_string(), pairs(&[("field_0", "heat"), ("field_4", "lit"), ("field_c", "smoke")]))].into(),
             locals: [(0x1000, pairs(&[("i2", "above"), ("a1", "by")]))].into(),
+            settle: false,
         };
         let done = rename(&f, &names).unwrap();
         assert_eq!(done.refused.len(), 2, "a name twice and one that is none: {done:?}");

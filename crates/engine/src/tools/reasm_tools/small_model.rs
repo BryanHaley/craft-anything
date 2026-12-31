@@ -413,7 +413,7 @@ pub(super) fn by_itself(text: &str, keep: &[&str]) -> Option<String> {
             t.split_once('{').is_some_and(|(_, b)| b.contains('{')) || found.iter().any(|d| d.kind == Kind::Definition && d.key.starts_with(&format!("{n}::")))
         })
         .collect();
-    let own = |i: &Item| keep.contains(&i.key.rsplit("::").next().unwrap_or(&i.key));
+    let own = |i: &Item| keep.iter().any(|k| super::tidy::is_of(&i.key, k));
     let mut todo: Vec<&str> = found
         .iter()
         .filter(|i| match i.kind {

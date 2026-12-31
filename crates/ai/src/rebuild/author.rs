@@ -25,10 +25,12 @@ pub(super) const READABLE_TOOL: &str = "native_match_readable";
 /// How much of a file's source one request shows, how many a round has per model, and the answers
 /// each gets.
 const WRITING_BYTES: usize = 7 * 1024;
-const WRITING_EACH: usize = 4;
+const WRITING_EACH: usize = 12;
 const WRITING_ANSWERS: u32 = 3;
 /// Times a function is written again.
 const WRITING_SESSIONS: u32 = 2;
+/// What still stands between a function and a person's source for it to be written once more.
+const WORTH_AGAIN: usize = 4;
 /// Wordings tried for a better text that matches less.
 const WORDINGS: u32 = 160;
 const AT_ONCE: usize = 6;
@@ -159,9 +161,46 @@ fn writing_text(file: &str, parts: &[&Rough], now: &Now) -> String {
     let all: String = parts.iter().map(|r| format!("{}\n\n", r.text.trim())).collect();
     let (name, fence) = parts.first().map(|r| fence_of(&r.source)).unwrap_or(("source", ""));
     format!(
-        "What the program declares that these functions use:\n```{fence}\n{}\n```\n\nFunctions of {file}, in {name}, in the file's order:\n```{fence}\n{}\n```\n\nWrite them as their author would have:\n- Reach memory through the types' members, indexes and functions, never through an address worked out from a number. Leave out every cast the declarations make needless.\n- Write loops, conditions and early returns in place of jumps to labels, and a condition the way it's thought of.\n- Leave out variables that only carry a value to its one use, and give one that stays its type and its purpose. Give a number that means something its meaning (a character as 'a', a mask in hexadecimal, a fraction as one).\n- A short comment above a function whose name doesn't say all it does; inside, only where the code can't show why.\nKeep each function's name, parameters and what it returns, the order things happen in and the order of the functions. Use only what is declared. One that reads well already comes back as it is. Answer with every function, whole, in one ```{fence} block, and nothing else in it.",
+        "What the program declares that these functions use:\n```{fence}\n{}\n```\n\nFunctions of {file}, in {name}, in the file's order:\n```{fence}\n{}\n```\n\nWrite them as their author would have:\n- Reach memory through the types' members, indexes and functions, never through an address worked out from a number. Leave out every cast the declarations make needless.\n- Write loops, conditions and early returns in place of jumps to labels, and a condition the way it's thought of.\n- Leave out variables that only carry a value to its one use, and give each that stays, and each parameter, a name that says what it holds (a1, i3 and o2 are made up). Give a number that means something its meaning (a character as 'a', a mask in hexadecimal, a fraction as one).\n- A short comment above a function whose name doesn't say all it does; inside, only where the code can't show why.\nKeep each function's name, its parameters' types and what it returns, the order things happen in and the order of the functions. Use only what is declared. One that reads well already comes back as it is. Answer with every function, whole, in one ```{fence} block, and nothing else in it.",
         smm::cut(&now.declared(&all), NAMING_BYTES),
         all.trim()
+    )
+}
+
+/// What the parameters and variables of functions are called by an answer, by function: a line is
+/// `Function.a1 = name`.
+fn variables_in(answer: &str, texts: &BTreeMap<u64, (String, String)>) -> BTreeMap<u64, BTreeMap<String, String>> {
+    let mut out: BTreeMap<u64, BTreeMap<String, String>> = BTreeMap::new();
+    for line in answer.lines() {
+        let bare: String = line.chars().filter(|c| !"`*,;".contains(*c)).collect();
+        let Some((old, new)) = bare.split_once('=') else { continue };
+        let (old, new) = (old.trim().trim_start_matches("- "), new.split_whitespace().next().unwrap_or_default());
+        let Some((of, old)) = old.rsplit_once('.').or_else(|| old.rsplit_once("::")) else { continue };
+        if !tidy::is_variable(old) || tidy::is_variable(new) {
+            continue;
+        }
+        for e in texts.iter().filter(|t| t.1.0 == of || t.1.0.rsplit("::").next() == Some(of)).map(|t| t.0) {
+            out.entry(*e).or_default().entry(old.to_string()).or_insert_with(|| new.to_string());
+        }
+    }
+    out
+}
+
+/// What a request for the names of variables shows.
+fn variables_text(file: &str, job: &[&Rough], texts: &BTreeMap<u64, (String, String)>) -> String {
+    let (name, fence) = job.first().map(|r| fence_of(&r.source)).unwrap_or(("source", ""));
+    let all: String = texts.values().map(|t| format!("{}\n\n", t.1.trim())).collect();
+    let mut left = String::new();
+    for r in job {
+        let (Some((symbol, text)), Some(l)) = (texts.get(&r.entry), language(r)) else { continue };
+        for v in tidy::made_up(text, l).iter().filter(|n| tidy::is_variable(n)) {
+            left.push_str(&format!("{symbol}.{v}\n"));
+        }
+    }
+    format!(
+        "Functions of {file}, in {name}:\n```{fence}\n{}\n```\n\nThe names of these parameters and variables were made up. Name each for what it holds there, as the author would have (one that's used for several things in turn, for what they have in common):\n{left}\nAnswer with a line for each, and nothing else: {}.a1 = name",
+        all.trim(),
+        texts.values().next().map(|t| t.0.as_str()).unwrap_or_default()
     )
 }
 
@@ -205,7 +244,10 @@ impl Worker {
         let had = |s: &Stages, e: u64| s.sessions.get(&key(e)).copied().unwrap_or(0);
         let left: Vec<Rough> = st::written(&folder)
             .into_iter()
-            .filter(|r| s.works_on(r.entry) && had(s, r.entry) < WRITING_SESSIONS && (st::is_rough(&r.text) || reads(r, &r.text).cost() > 0))
+            .filter(|r| {
+                let most = if had(s, r.entry) == 0 { 0 } else { WORTH_AGAIN };
+                s.works_on(r.entry) && had(s, r.entry) < WRITING_SESSIONS && (st::is_rough(&r.text) || reads(r, &r.text).cost() > most)
+            })
             .collect();
         if left.is_empty() {
             return Ok(None);
@@ -222,7 +264,11 @@ impl Worker {
         let cancel = self.stop.clone();
         let (say, spent) = self.told_to(small);
         let talks = ws.root.join(TALKS);
+        let reasons = s.lower.clone();
+        // The first time without long thought: most answers are right without it, and take a minute less.
+        let first: BTreeSet<u64> = which.iter().filter(|e| had(s, **e) == 0).copied().collect();
         let (done, error) = on_all(small, &jobs, &|_, slot, level, job: &Vec<&Rough>| {
+            let level = if job.iter().all(|r| first.contains(&r.entry)) { Some(Effort::None) } else { level.or(Some(Effort::Low)) };
             let mut taken: BTreeMap<u64, Taken> = BTreeMap::new();
             let mut less: BTreeMap<u64, (String, Graded)> = BTreeMap::new();
             let file = job.first().map(|r| r.source.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
@@ -237,54 +283,46 @@ impl Worker {
                 }
             }
             let mut open: BTreeSet<u64> = job.iter().map(|r| r.entry).collect();
-            talk(
-                slot,
-                level.or(Some(Effort::Low)),
-                WRITING,
-                ask,
-                WRITING_ANSWERS,
-                &Line { stop: &stop, say: &say, kept: &talks, spent: &spent },
-                &mut |text| {
-                    let Some(code) = smm::code_block(text) else {
-                        return Ok(Some("There was no source in that answer. Give the functions in one fenced block.".into()));
+            talk(slot, level, WRITING, ask, WRITING_ANSWERS, &Line { stop: &stop, say: &say, kept: &talks, spent: &spent }, &mut |text| {
+                let Some(code) = smm::code_block(text) else {
+                    return Ok(Some("There was no source in that answer. Give the functions in one fenced block.".into()));
+                };
+                let given = texts_in(&code, job);
+                let mut wrong = Vec::new();
+                let asked = open.clone();
+                for r in job.iter().filter(|r| asked.contains(&r.entry)) {
+                    let Some(text) = given.get(&r.entry) else {
+                        wrong.push(format!("{} isn't there", r.symbol));
+                        continue;
                     };
-                    let given = texts_in(&code, job);
-                    let mut wrong = Vec::new();
-                    let asked = open.clone();
-                    for r in job.iter().filter(|r| asked.contains(&r.entry)) {
-                        let Some(text) = given.get(&r.entry) else {
-                            wrong.push(format!("{} isn't there", r.symbol));
-                            continue;
-                        };
-                        match judge(l, &now, r, &was, text.clone())? {
-                            Came::Kept(t) => {
-                                open.remove(&r.entry);
-                                less.remove(&r.entry);
-                                taken.insert(r.entry, t);
-                            }
-                            Came::No => _ = open.remove(&r.entry),
-                            Came::Less(g) => {
-                                let before = &was.graded[&r.entry];
-                                let better = less.get(&r.entry).is_none_or(|(_, b)| g.matched > b.matched);
-                                if before.exact {
-                                    wrong.push(format!(
+                    match judge(l, &now, r, &was, text.clone())? {
+                        Came::Kept(t) => {
+                            open.remove(&r.entry);
+                            less.remove(&r.entry);
+                            taken.insert(r.entry, t);
+                        }
+                        Came::No => _ = open.remove(&r.entry),
+                        Came::Less(g) => {
+                            let before = &was.graded[&r.entry];
+                            let better = less.get(&r.entry).is_none_or(|(_, b)| g.matched > b.matched);
+                            if before.exact {
+                                wrong.push(format!(
                                     "{} compiled to exactly the original's instructions and no longer does ({} of {} now): say it in a way nearer to how it was, with what reads better kept",
                                     r.symbol, g.matched, g.out_of
                                 ));
-                                } else {
-                                    open.remove(&r.entry);
-                                }
-                                if better {
-                                    less.insert(r.entry, (text.clone(), g));
-                                }
+                            } else {
+                                open.remove(&r.entry);
                             }
-                            Came::Wrong(why) => wrong.push(why),
+                            if better {
+                                less.insert(r.entry, (text.clone(), g));
+                            }
                         }
+                        Came::Wrong(why) => wrong.push(why),
                     }
-                    Ok((!wrong.is_empty())
-                        .then(|| format!("Not taken:\n- {}\n\nGive only these again, whole, in one block. The others are taken.", wrong.join("\n- "))))
-                },
-            )?;
+                }
+                Ok((!wrong.is_empty())
+                    .then(|| format!("Not taken:\n- {}\n\nGive only these again, whole, in one block. The others are taken.", wrong.join("\n- "))))
+            })?;
             for r in job {
                 let Some((text, g)) = less.get(&r.entry).filter(|_| !taken.contains_key(&r.entry)) else { continue };
                 let (before, old, new) = (&was.graded[&r.entry], reads(r, &r.text), reads(r, text));
@@ -301,15 +339,61 @@ impl Worker {
                     taken.insert(r.entry, Taken { text: text.clone(), graded: g.clone(), lower: Some(why) });
                 }
             }
+            // Names for the variables that are left change nothing the compiler makes.
+            let mut texts: BTreeMap<u64, (String, String)> = BTreeMap::new();
+            for r in job.iter().filter(|r| taken.contains_key(&r.entry) || !was.apart.contains(&r.entry)) {
+                let text = taken.get(&r.entry).map_or(&r.text, |t| &t.text);
+                if language(r).is_some_and(|l| tidy::made_up(text, l).iter().any(|n| tidy::is_variable(n))) {
+                    texts.insert(r.entry, (r.symbol.clone(), text.clone()));
+                }
+            }
+            if !texts.is_empty() {
+                let mut given = BTreeMap::new();
+                let ask = variables_text(&file, job, &texts);
+                talk(slot, Some(Effort::None), WRITING, ask, 1, &Line { stop: &stop, say: &say, kept: &talks, spent: &spent }, &mut |answer| {
+                    given = variables_in(answer, &texts);
+                    Ok(None)
+                })?;
+                for r in job {
+                    let (Some(names), Some((_, old)), Some(l2)) = (given.get(&r.entry), texts.get(&r.entry), language(r)) else { continue };
+                    let text = tidy::with_names(old, l2, names);
+                    let Some(Ok(g)) = l.grade_these(&now, &[was.as_tried(r.entry, &text)])?.pop() else { continue };
+                    let (before, lower) = match taken.get(&r.entry) {
+                        Some(t) => (t.graded.print.clone(), t.lower.clone()),
+                        None => (was.graded[&r.entry].print.clone(), None),
+                    };
+                    if g.print == before && text != *old {
+                        let lower = lower.or_else(|| reasons.get(&key(r.entry)).cloned());
+                        taken.insert(r.entry, Taken { text, graded: g, lower });
+                    }
+                }
+            }
             Ok(taken)
         });
         let (mut better, mut lower) = (0, 0);
+        // For whoever wants to read it.
+        let mut log = String::new();
         let mut joined: BTreeSet<u64> = BTreeSet::new();
         for (i, taken) in done {
             for r in &jobs[i] {
                 *s.sessions.entry(key(r.entry)).or_default() += 1;
             }
             for r in &jobs[i] {
+                let (b, now) = (&was.graded.get(&r.entry), taken.get(&r.entry));
+                let count = |t: &str| {
+                    let c = reads(r, t);
+                    format!("{} casts, {} raw, {} names, {} jumps", c.casts, c.raw_offsets, c.made_up_names, c.jumps)
+                };
+                log.push_str(&format!(
+                    "{:#x} {}{}: {} of {}, {} -> {}\n",
+                    r.entry,
+                    r.symbol,
+                    if was.apart.contains(&r.entry) { " (its own declarations)" } else { "" },
+                    b.map_or(0, |b| b.matched),
+                    b.map_or(0, |b| b.out_of),
+                    count(&r.text),
+                    now.map_or("as it was".to_string(), |t| format!("{} matched, {}", t.graded.matched, count(&t.text)))
+                ));
                 let Some(t) = taken.get(&r.entry) else { continue };
                 if was.apart.contains(&r.entry) {
                     craft_anything_platform::fs::write_atomic(&r.source, was.as_tried(r.entry, t.text.trim()).1.as_bytes())?;
@@ -352,6 +436,7 @@ impl Worker {
         if let Some(e) = error {
             return Err(e);
         }
+        let _ = std::fs::write(talks.join("written.log"), std::fs::read_to_string(talks.join("written.log")).unwrap_or_default() + &log);
         let turns: usize = jobs.iter().map(Vec::len).sum();
         Ok(Some(format!(
             "{}: {better} of {turns} functions written again and kept, {lower} of them matching less for a reason that's recorded; {} turns left",
@@ -522,5 +607,15 @@ mod tests {
         let got = texts_in(code, &[&a, &b]);
         assert_eq!(got.len(), 1);
         assert!(got[&1].starts_with("// Counts.") && got[&1].ends_with('}'));
+    }
+
+    #[test]
+    fn a_functions_variables_get_the_names_an_answer_gives() {
+        let text = "int Fire::Heat(int a1)\n{\n    int i2;\n    i2 = this->i2 + a1;\n    return i2 + other;\n}";
+        let texts = [(1, ("Fire::Heat".to_string(), text.to_string()))].into();
+        let names = variables_in("- `Heat.a1 = other`\nFire::Heat.i2 = sum\nHeat.sum = i9\nCool.a1 = no\n", &texts);
+        let l = lookup::language("C++").unwrap();
+        let new = tidy::with_names(text, l, &names[&1]);
+        assert_eq!(new, "int Fire::Heat(int other2)\n{\n    int sum;\n    sum = this->i2 + other2;\n    return sum + other;\n}");
     }
 }

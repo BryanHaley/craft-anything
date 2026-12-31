@@ -32,7 +32,16 @@ const SESSIONS: u32 = 3;
 const EACH: usize = 3;
 /// How much of the drafts one naming request shows, and how many requests a round has per model.
 pub(super) const NAMING_BYTES: usize = 24 * 1024;
-const NAMING_EACH: usize = 4;
+const NAMING_EACH: usize = 60;
+/// The same where whole files are written again later: less at once is answered sooner and better.
+const NAMING_AT_ONCE: usize = 9 * 1024;
+const NAMED_AT_ONCE: usize = 90;
+/// Times what the compiler says of names is put right before they're taken back.
+const MENDS: usize = 8;
+/// Times functions left out of the sharing are tried with what they can share.
+const JOINS: usize = 6;
+/// Examples kept of what names did wrong.
+const WHYS: usize = 3;
 /// Times a function's names are asked for.
 const NAMING_SESSIONS: u32 = 3;
 /// Times a sharing or grouping is done again without the functions it made worse.
@@ -69,16 +78,27 @@ pub(super) fn talk(
     line: &Line<'_>,
     judge: &mut dyn FnMut(&str) -> Result<Option<String>, ToolError>,
 ) -> Result<bool, ToolError> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let mut messages = vec![Msg::user_text(&first)];
     let name = slot.name.clone();
-    let log = line.kept.join(format!("{}-{}.md", craft_anything_engine::inbox::now_ms(), NEXT.fetch_add(1, Order::Relaxed)));
+    // Under what's asked, so work that's started again has the answers it had.
+    let log = line.kept.join(format!("{}.md", &craft_anything_evidence::sha256_hex(format!("{system}\n{first}").as_bytes())[..16]));
+    let mut left = answers;
+    if let Ok(said) = std::fs::read_to_string(&log) {
+        for text in answers_in(&said) {
+            left = left.saturating_sub(1);
+            if !text.trim().is_empty() && judge(text)?.is_none() {
+                return Ok(true);
+            }
+        }
+        if left < answers {
+            return Ok(false);
+        }
+    }
     let mut said = format!("# Asked\n\n{first}\n");
     let keep = |said: &str| {
         // Only for whoever wants to read it.
         let _ = std::fs::create_dir_all(line.kept).and_then(|()| std::fs::write(&log, said));
     };
-    keep(&said);
     for _ in 0..answers {
         let own = slot.model.keeps_thinking_level();
         let request = TurnRequest {
@@ -105,6 +125,12 @@ pub(super) fn talk(
         messages.push(Msg::user_text(&told));
     }
     Ok(false)
+}
+
+/// The answers in a conversation that was kept.
+fn answers_in(said: &str) -> Vec<&str> {
+    let parts = said.split("\n# Answered in ").skip(1).filter_map(|p| p.split_once("\n\n"));
+    parts.map(|(_, a)| a.split("\n# Told\n").next().unwrap_or(a)).collect()
 }
 
 /// The last fenced block of `text` that reads as JSON, or `text` itself when it does.
@@ -364,6 +390,11 @@ struct Named {
     names: usize,
     refused: usize,
     undone: usize,
+    /// What the first of those did.
+    why: Vec<String>,
+    /// Each try, and the file it's kept in.
+    log: Vec<String>,
+    kept: Option<PathBuf>,
 }
 
 impl Worker {
@@ -1209,6 +1240,10 @@ impl Worker {
             let (worse, lower) = self.worse_or_lower(folder, &before)?;
             rounds.push(worse.len().to_string());
             if worse.is_empty() {
+                let mut lower = lower;
+                if light::of(folder).is_some() {
+                    own = self.join(folder, &before, own, &mut lower)?;
+                }
                 s.lower.extend(lower.into_iter().map(|(e, n)| (key(e), format!("{n}: it does the same with the types the whole program shares"))));
                 s.own_copies = own.iter().map(|e| key(*e)).collect();
                 return Ok(format!(
@@ -1233,6 +1268,38 @@ impl Worker {
         ))
     }
 
+    /// Have the functions that were left out share what they can. Which still keep their own.
+    fn join(&self, folder: &Path, before: &BTreeMap<String, Made>, own: BTreeSet<u64>, lower: &mut BTreeMap<u64, String>) -> Result<BTreeSet<u64>, ToolError> {
+        let was = Snapshot::take(folder)?;
+        let mut left = own.clone();
+        let mut trying = own.clone();
+        for _ in 0..JOINS {
+            self.stop.check()?;
+            tidy::join(folder, &trying)?;
+            let (mut worse, mut less) = (BTreeSet::new(), BTreeMap::new());
+            // Those that don't compile are known first, then those that do something else.
+            for _ in 0..JOINS {
+                let (w, l) = self.worse_or_lower(folder, before)?;
+                less = l;
+                if w.is_empty() {
+                    break;
+                }
+                tidy::own_again(folder, &w.iter().copied().filter(|e| trying.contains(e)).collect())?;
+                worse.extend(w);
+            }
+            if worse.iter().all(|e| trying.contains(e)) {
+                left.retain(|e| worse.contains(e));
+                *lower = less;
+                return Ok(left);
+            }
+            // What was added for one of them hurts another: without the ones that name it, none is known.
+            was.put_back()?;
+            trying.retain(|e| !worse.contains(e));
+        }
+        was.put_back()?;
+        Ok(own)
+    }
+
     /// A round of names: the models each name the things in a few functions, and what they give is
     /// put in everywhere at once.
     fn name(&mut self, ws: &Workspace, small: &mut SmallModel, split: &Split, s: &mut Stages) -> Result<String, ToolError> {
@@ -1248,78 +1315,87 @@ impl Worker {
             let rest: BTreeSet<&String> = more.iter().flat_map(|u| &u.left).collect();
             return Ok(format!("{}: every function has been named; {} made-up names are left that nobody could tell a meaning for", split.module, rest.len()));
         }
-        let mut jobs: Vec<Vec<&st::Unnamed>> = Vec::new();
+        let shared = craft_anything_engine::tools::reasm_tools::shared::text(&folder);
+        let mut jobs: Vec<Naming> = Vec::new();
         let mut size = usize::MAX;
+        // What's asked for in one request isn't in the next.
+        let mut asked: BTreeSet<String> = BTreeSet::new();
+        let mut looked = 0;
         for u in &left {
-            let other = jobs.last().and_then(|j| j.last()).is_some_and(|l| l.file != u.file && l.file.starts_with("src/"));
-            if other || size.saturating_add(u.source.len()) > NAMING_BYTES {
+            let new: Vec<String> = asked_for(u, &shared).into_iter().filter(|n| !asked.contains(n)).collect();
+            let other = jobs.last().and_then(|j| j.of.last()).is_some_and(|l| l.file != u.file && l.file.starts_with("src/"));
+            let many = jobs.last().is_some_and(|j| j.asked.len() + new.len() > NAMED_AT_ONCE);
+            if other || many || size.saturating_add(u.source.len()) > NAMING_AT_ONCE {
                 if jobs.len() >= (1 + small.workers.len()) * NAMING_EACH {
                     break;
                 }
-                jobs.push(Vec::new());
+                jobs.push(Naming { of: Vec::new(), asked: Vec::new() });
                 size = 0;
             }
-            size += u.source.len();
-            if let Some(j) = jobs.last_mut() {
-                j.push(u);
+            looked += 1;
+            *s.sessions.entry(key(u.entry)).or_default() += 1;
+            asked.extend(new.iter().cloned());
+            if let Some(j) = jobs.last_mut().filter(|_| !new.is_empty()) {
+                size += u.source.len().min(SOURCE_BYTES);
+                j.of.push(u);
+                j.asked.extend(new);
             }
         }
-        let shared = craft_anything_engine::tools::reasm_tools::shared::text(&folder);
+        jobs.retain(|j| !j.asked.is_empty());
         let note = smm::small_model_note(ws).map(|n| format!("\n\nThe person's note: {n}")).unwrap_or_default();
         let stop = Stop::for_tool(self.stop.clone());
         let (say, spent) = self.told_to(small);
         let talks = ws.root.join(TALKS);
-        let (done, error) = on_all(small, &jobs, &|_, slot, level, job: &Vec<&st::Unnamed>| {
-            let mut given = Value::Null;
+        let (done, error) = on_all(small, &jobs, &|_, slot, _, job: &Naming| {
+            let mut given = tidy::Names { settle: true, ..tidy::Names::default() };
+            let mut file = None;
             let first = naming_text(&split.module, job, &shared) + &note;
-            talk(slot, level.or(Some(Effort::Low)), NAMING, first, 2, &Line { stop: &stop, say: &say, kept: &talks, spent: &spent }, &mut |text| {
-                Ok(match json_in(text).filter(Value::is_object) {
-                    Some(v) => {
-                        given = v;
-                        None
-                    }
-                    None => Some("That isn't one JSON object in a ```json block. Answer with only that.".into()),
-                })
+            // There's nothing to work out that the source shown doesn't say.
+            talk(slot, Some(Effort::None), NAMING, first, 2, &Line { stop: &stop, say: &say, kept: &talks, spent: &spent }, &mut |text| {
+                file = file.take().or_else(|| named_in(text, job, &mut given));
+                let missing: Vec<&str> = job.asked.iter().filter(|n| !has_name(&given, n)).map(String::as_str).collect();
+                Ok((!missing.is_empty()).then(|| {
+                    format!("These have no name yet, or one made up from a number. Name them for how they're used, a line each:\n{}", missing.join("\n"))
+                }))
             })?;
-            Ok(given)
+            Ok((given, file))
         });
         let mut given = Vec::new();
-        for (i, v) in done {
-            for u in &jobs[i] {
-                *s.sessions.entry(key(u.entry)).or_default() += 1;
-            }
-            given.push(names_in(&v));
-            if let (Some(file), Some(name)) = (jobs[i].first().map(|u| &u.file), v["file"].as_str()) {
-                let folder = &folder;
+        for (i, (names, name)) in done {
+            given.push(names);
+            if let (Some(file), Some(name)) = (jobs[i].of.first().map(|u| &u.file), name) {
                 let new = Path::new(file).with_file_name(name.trim().trim_start_matches("src/")).to_string_lossy().replace('\\', "/");
                 // One the program itself names keeps its name.
                 if tidy::is_made_up_file(file) {
-                    tidy::rename_file(folder, file, &new)?;
+                    tidy::rename_file(&folder, file, &new)?;
                 }
             }
         }
         let before = self.scores(&folder)?;
-        let mut came = Named::default();
-        self.put_names(&folder, &before, &given, &mut came)?;
+        let mut came = Named { kept: Some(talks.join("names.log")), ..Named::default() };
+        self.put_names(&folder, &before, &given, &mut came, s)?;
         st::keep(&folder, s)?;
         if let Some(e) = error {
             return Err(e);
         }
-        let hurt =
-            if came.undone == 0 { String::new() } else { format!("; {} answers changed what the compiler makes of a function and were put back", came.undone) };
+        let hurt = if came.undone == 0 {
+            String::new()
+        } else {
+            format!("; {} answers changed what the compiler makes of a function and were put back ({})", came.undone, came.why.join("; "))
+        };
         Ok(format!(
             "{}: {} things have real names ({} refused, as the name was taken or none){hurt}; {} functions left to look at",
             split.module,
             came.names,
             came.refused,
-            left.len().saturating_sub(jobs.iter().map(Vec::len).sum())
+            left.len().saturating_sub(looked)
         ))
     }
 
     /// Put `given` in at once and build: names change nothing the compiler makes, so one build does
     /// for them all. When a function does come out worse, each half is tried by itself, down to the
     /// answer at fault, which goes in without its members' names or not at all.
-    fn put_names(&self, folder: &Path, before: &BTreeMap<String, Made>, given: &[tidy::Names], came: &mut Named) -> Result<(), ToolError> {
+    fn put_names(&self, folder: &Path, before: &BTreeMap<String, Made>, given: &[tidy::Names], came: &mut Named, s: &mut Stages) -> Result<(), ToolError> {
         if given.is_empty() {
             return Ok(());
         }
@@ -1331,28 +1407,85 @@ impl Worker {
             names += r.names;
             refused += r.refused.len();
         }
-        if names == 0 || self.worse(folder, before)?.is_empty() {
+        let mut worse = if names == 0 { Vec::new() } else { self.worse(folder, before)? };
+        // A few whose members weren't seen to be renamed: the compiler says which.
+        if let Some(l) = light::of(folder) {
+            let all = tidy::Names {
+                names: given.iter().flat_map(|g| g.names.clone()).collect(),
+                members: given.iter().flat_map(|g| &g.members).fold(BTreeMap::new(), |mut m, (t, x)| {
+                    m.entry(t.clone()).or_insert_with(BTreeMap::new).extend(x.clone());
+                    m
+                }),
+                ..tidy::Names::default()
+            };
+            for _ in 0..MENDS {
+                if worse.is_empty() || worse.len() > before.len() / 4 {
+                    break;
+                }
+                let wrong: BTreeMap<u64, String> = l.grade()?.into_iter().filter_map(|(e, g)| Some((e, g.err()?))).collect();
+                let mended = tidy::mend(folder, &all, &wrong)?;
+                came.log.push(format!("  {} worse, {} don't compile, {mended} lines mended", worse.len(), wrong.len()));
+                if mended == 0 {
+                    break;
+                }
+                worse = self.worse(folder, before)?;
+            }
+        }
+        // A few others that can't follow say what they use themselves again.
+        let mut alone: Vec<String> = Vec::new();
+        let apart: BTreeSet<u64> = worse.iter().filter(|e| !s.works_on(**e)).copied().collect();
+        if !apart.is_empty() && apart.len() <= before.len() / 50 {
+            let own = tidy::own_again(folder, &apart)?;
+            came.log.push(format!("  {} functions nobody works on have their own declarations again", own.len()));
+            alone = own.iter().map(|e| key(*e)).collect();
+            worse = self.worse(folder, before)?;
+        }
+        let first = |w: &[u64]| w.iter().take(8).map(|e| key(*e)).collect::<Vec<_>>().join(", ");
+        came.log.push(format!("{} answers, {names} names, {refused} refused: {} functions worse {}", given.len(), worse.len(), first(&worse)));
+        self.tell(came.log.last().cloned().unwrap_or_default());
+        if let Some(at) = &came.kept {
+            // Only for whoever wants to read it.
+            let _ = std::fs::write(at, came.log.join("\n") + "\n");
+        }
+        if worse.is_empty() {
+            s.own_copies.extend(alone);
             came.names += names;
             came.refused += refused;
             return Ok(());
         }
+        // Those that name what the compiler can't find are left out, before looking for them by halves.
+        let faults = light::of(folder).map(|l| l.grade()).transpose()?.unwrap_or_default();
+        let faults: BTreeMap<u64, String> =
+            faults.into_iter().filter(|(e, _)| worse.contains(e)).map(|(e, g)| (e, g.err().unwrap_or_else(|| "it comes out otherwise".into()))).collect();
+        came.log.extend(faults.iter().take(20).map(|(e, w)| format!("  {e:#x}: {}", w.lines().take(3).collect::<Vec<_>>().join(" / "))));
+        came.why.extend(faults.iter().take(WHYS).map(|(e, w)| format!("{e:#x}: {}", w.lines().next().unwrap_or_default())));
         was.put_back()?;
+        let said: Vec<&str> = faults.values().flat_map(|w| w.split('\'').skip(1).step_by(2)).flat_map(|q| q.split("::")).collect();
+        let at_fault = |g: &tidy::Names| {
+            g.names.iter().any(|(o, n)| said.contains(&o.as_str()) || said.contains(&n.as_str()))
+                || g.members.iter().any(|(t, m)| said.contains(&t.as_str()) && m.iter().any(|(o, n)| said.contains(&o.as_str()) || said.contains(&n.as_str())))
+        };
+        let (bad, good): (Vec<tidy::Names>, Vec<tidy::Names>) = given.iter().cloned().partition(at_fault);
+        if !bad.is_empty() && !good.is_empty() {
+            self.put_names(folder, before, &good, came, s)?;
+            return self.put_names(folder, before, &bad, came, s);
+        }
         match given {
             [one] if one.members.is_empty() => {
                 came.undone += 1;
                 Ok(())
             }
-            [one] => self.put_names(folder, before, &[tidy::Names { members: BTreeMap::new(), ..one.clone() }], came),
+            [one] => self.put_names(folder, before, &[tidy::Names { members: BTreeMap::new(), ..one.clone() }], came, s),
             many => {
                 let (a, b) = many.split_at(many.len() / 2);
-                self.put_names(folder, before, a, came)?;
-                self.put_names(folder, before, b, came)
+                self.put_names(folder, before, a, came, s)?;
+                self.put_names(folder, before, b, came, s)
             }
         }
     }
 
     /// Put each function in the source file the program itself says it was in, or was next to.
-    fn group(&mut self, split: &Split, s: &Stages) -> Result<String, ToolError> {
+    fn group(&mut self, split: &Split, s: &mut Stages) -> Result<String, ToolError> {
         let folder = split.folder.clone();
         let mut files = st::by_place(&folder);
         if !s.only.is_empty() {
@@ -1366,8 +1499,9 @@ impl Worker {
         }
         files.retain(|_, e| !e.is_empty());
         let before = self.scores(&folder)?;
-        let was = Snapshot::take(&folder)?;
-        for _ in 0..AGAIN {
+        let mut was = Snapshot::take(&folder)?;
+        let mut at_last = String::new();
+        for _ in 0..if light::of(&folder).is_some() { AGAIN_QUICK } else { AGAIN } {
             self.stop.check()?;
             let done = tidy::group(&folder, &files, &about)?;
             let worse: BTreeSet<u64> = self.worse(&folder, &before)?.into_iter().collect();
@@ -1382,9 +1516,20 @@ impl Worker {
                     done.headers
                 ));
             }
+            at_last = worse.iter().take(12).map(|e| key(*e)).collect::<Vec<_>>().join(", ");
             was.put_back()?;
             if worse.len() >= before.len() {
                 break;
+            }
+            // One that's worse where it was: what it uses is said otherwise now, so it says that itself.
+            let stay: BTreeSet<u64> = worse.iter().filter(|x| !files.values().any(|e| e.contains(x))).copied().collect();
+            if !stay.is_empty() {
+                let own = tidy::own_again(&folder, &stay)?;
+                let new = own.iter().filter(|e| s.own_copies.insert(key(**e))).count();
+                if new == 0 && stay.len() == worse.len() {
+                    break;
+                }
+                was = Snapshot::take(&folder)?;
             }
             for e in files.values_mut() {
                 e.retain(|x| !worse.contains(x));
@@ -1392,7 +1537,7 @@ impl Worker {
             files.retain(|_, e| !e.is_empty());
         }
         self.built_again(&folder)?;
-        Ok(format!("{}: moving the functions made some come out worse however it was done, so each keeps its own file", split.module))
+        Ok(format!("{}: moving the functions made some come out worse however it was done, at last {at_last}, so each keeps its own file", split.module))
     }
 }
 
@@ -1409,30 +1554,91 @@ fn unnamed(folder: &Path) -> Vec<st::Unnamed> {
     out
 }
 
-/// What a naming request shows: a few functions whole, and what is known of the types they use.
-fn naming_text(module: &str, job: &[&st::Unnamed], shared: &str) -> String {
-    let left: BTreeSet<&String> = job.iter().flat_map(|u| &u.left).collect();
+/// A request for names: the functions it shows, and what's to be named, a member as `Type.field_4`.
+struct Naming<'a> {
+    of: Vec<&'a st::Unnamed>,
+    asked: Vec<String>,
+}
+
+/// What a function has that needs a name.
+fn asked_for(u: &st::Unnamed, shared: &str) -> Vec<String> {
+    let Some(l) = lookup::language_of(&u.file, true) else { return u.left.clone() };
+    let members = tidy::members_used(&[&u.source], shared, l);
+    let is_member = |n: &String| ["field_", "unknown_", "then_"].iter().any(|p| n.starts_with(p));
+    // `T0` is another thing in each function that has one.
+    let helper = |n: &String| n.len() < 9 && n[1..].split('_').all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));
+    u.left
+        .iter()
+        .filter(|n| !is_member(n) && !helper(n))
+        .cloned()
+        .chain(members.into_iter().filter(|(t, _)| !helper(t)).map(|(t, m)| format!("{t}.{m}")))
+        .collect()
+}
+
+/// What a naming request shows: a few functions whole, and what's in the types they use.
+fn naming_text(module: &str, job: &Naming<'_>, shared: &str) -> String {
+    let types_of: BTreeSet<&str> = job.asked.iter().map(|n| n.split('.').next().unwrap_or(n)).collect();
     let types: String = craft_anything_engine::tools::reasm_tools::small_model::items(shared)
         .iter()
-        .filter(|i| left.iter().any(|n| i.key.ends_with(n.as_str())))
-        .map(|i| format!("{}\n", &shared[i.start..i.end]))
+        .filter(|i| !i.key.starts_with("fwd ") && types_of.contains(i.key.rsplit([' ', ':']).next().unwrap_or_default()))
+        // Which functions a class has is in its functions' own names.
+        .flat_map(|i| shared[i.start..i.end].lines().filter(|l| !l.trim_end().ends_with(");")))
+        .map(|l| format!("{l}\n"))
         .collect();
-    let functions: String = job
-        .iter()
-        .map(|u| format!("\n=== {} at {:#x} ===\nMade-up names in it: {}\n{}\n", u.symbol, u.entry, u.left.join(", "), smm::cut(&u.source, SOURCE_BYTES)))
-        .collect();
-    let file = job.first().map(|u| u.file.as_str()).filter(|f| tidy::is_made_up_file(f));
-    let extension = file.and_then(|f| f.rsplit('.').next()).unwrap_or_default();
-    // With none of them in the lists, a function's own variables aren't asked for.
-    let own = left.iter().any(|n| tidy::is_variable(n));
-    let locals = if own { ", \"locals\": {\"0x401000\": {\"a1\": \"seconds\", \"i2\": \"next\"}}" } else { "" };
-    let of_locals = if own { " locals: parameters and variables, by the function's address." } else { " Leave out parameters and variables." };
-    let asked = if file.is_some() { format!(", \"file\": \"Fire.{extension}\"") } else { String::new() };
-    let last = if file.is_some() { "\n- file: what their source file should be called, for its subject." } else { "" };
+    let functions: String = job.of.iter().map(|u| format!("\n{}\n", smm::cut(&u.source, SOURCE_BYTES))).collect();
+    let file = job.of.first().map(|u| u.file.as_str()).filter(|f| tidy::is_made_up_file(f));
+    let last = match file {
+        Some(f) => {
+            format!("\nLast, a line `file = Fire.{}` with what their source file should be called, for its subject.", f.rsplit('.').next().unwrap_or("c"))
+        }
+        None => String::new(),
+    };
     format!(
-        "These functions of {module} still have names made up from addresses and numbers.\n\nWhat the program declares of them:\n{}\n{functions}\nGive each made-up name a real one. Answer with one ```json block:\n{{\"names\": {{\"sub_00401000\": \"Fire_Spread\", \"Class_00402000\": \"Fire\", \"DAT_00502b04\": \"g_spreadRate\"}}, \"members\": {{\"Class_00402000\": {{\"field_4\": \"heat\"}}}}{locals}{asked}}}\n- names: functions, types and data, which the whole program shares. A name must not be used for two things anywhere, so make a function's say what it is of (Fire_Spread, not Update).\n- members: by the type that has them, under its name above.{of_locals}\n- Follow the names already given. Use the text and the calls in the code to tell what things are. Name a thing whose meaning you can't tell for how it's used: every made-up name in the lists needs one.{last}",
-        smm::cut(&types, NAMING_BYTES)
+        "Functions of {module}, as they were rebuilt:\n{functions}\nTypes in them:\n{}\nThese names were made up from addresses and numbers. Give each a real one:\n{}\n\nAnswer with nothing but a line for each, in this form:\nsub_00401000 = SpreadFire\nClass_00402000 = Fire\nClass_00402000.field_4 = heat\nDAT_00502b04 = g_spreadRate\n\n- The texts and calls in the code tell what things are. Name one whose meaning they don't tell for how it's used.\n- A function's name says what it does and to what (SpreadFire, not Update); a type's is a noun; a constructor's helper or a tag is named for what it makes.\n- Follow the names there are already. No two alike, and no number or address in one.{last}",
+        smm::cut(&types, NAMING_AT_ONCE),
+        job.asked.join("\n")
     )
+}
+
+fn has_name(n: &tidy::Names, asked: &str) -> bool {
+    match asked.split_once('.') {
+        Some((t, m)) => n.members.get(t).is_some_and(|x| x.contains_key(m)),
+        None => n.names.contains_key(asked),
+    }
+}
+
+/// Take the names an answer gives to what `job` asks for, a line each, and give back what it calls
+/// the file. A name that's made up from a number itself is none.
+fn named_in(text: &str, job: &Naming<'_>, given: &mut tidy::Names) -> Option<String> {
+    let l = job.of.first().and_then(|u| lookup::language_of(&u.file, true));
+    let mut file = None;
+    for line in text.lines() {
+        let bare: String = line.chars().filter(|c| !"`*,;".contains(*c)).collect();
+        let Some((old, new)) = bare.split_once('=').or_else(|| bare.split_once("->")) else { continue };
+        let old = old.trim().trim_start_matches("- ").replace("::", ".");
+        let new = new.split_whitespace().next().unwrap_or_default().rsplit("::").next().unwrap_or_default().to_string();
+        if old == "file" {
+            file = Some(new);
+            continue;
+        }
+        // A function is asked for by its own name alone.
+        let old = old.rsplit('.').next().filter(|n| job.asked.iter().any(|a| a == n)).map_or(old.clone(), str::to_string);
+        // `pos.x` is said of a part of a member, whose name is one word.
+        let new = new.split('.').filter(|p| !p.is_empty()).enumerate().fold(String::new(), |n, (i, p)| {
+            let (first, rest) = p.split_at(p.chars().next().map_or(0, char::len_utf8));
+            if i == 0 { p.to_string() } else { format!("{n}{}{rest}", first.to_uppercase()) }
+        });
+        // What a language has for itself is no name.
+        let new = if tidy::reserved(&new) { format!("{new}Value") } else { new };
+        if new.is_empty() || !job.asked.contains(&old) || l.is_some_and(|l| !tidy::made_up(&new, l).is_empty()) {
+            continue;
+        }
+        match old.split_once('.') {
+            Some((t, m)) => _ = given.members.entry(t.to_string()).or_default().insert(m.to_string(), new),
+            None => _ = given.names.insert(old, new),
+        }
+    }
+    file
 }
 
 /// What a request to make a function readable shows: it, and the declarations it uses.
@@ -1462,23 +1668,6 @@ fn rewritten(text: &str, r: &st::Rough) -> Result<String, String> {
         return Err("Give only the function: what else it uses is declared already.".into());
     }
     Ok(format!("{}{}", &code[..own.start], &code[own.start..own.end]).trim().to_string())
-}
-
-/// The names in an answer; whatever isn't as asked is left out.
-fn names_in(v: &Value) -> tidy::Names {
-    let pairs = |v: &Value| -> BTreeMap<String, String> {
-        v.as_object().into_iter().flatten().filter_map(|(k, n)| Some((k.clone(), n.as_str()?.trim().to_string()))).collect()
-    };
-    tidy::Names {
-        names: pairs(&v["names"]),
-        members: v["members"].as_object().into_iter().flatten().map(|(k, m)| (k.clone(), pairs(m))).collect(),
-        locals: v["locals"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, m)| Some((u64::from_str_radix(k.trim_start_matches("0x"), 16).ok()?, pairs(m))))
-            .collect(),
-    }
 }
 
 #[cfg(test)]
@@ -1561,9 +1750,13 @@ mod tests {
     fn an_answer_is_read_for_only_what_was_asked() {
         let v = json_in("Here:\n```json\n{\"names\": {}}\n```").unwrap();
         assert!(v.is_object() && json_in("no block").is_none());
-        let n = names_in(&json!({"names": {"sub_00001000": "Fire_Spread", "x": 3}, "locals": {"0x1000": {"a1": "seconds"}}}));
-        assert_eq!(n.names, [("sub_00001000".to_string(), "Fire_Spread".to_string())].into());
-        assert_eq!(n.locals[&0x1000]["a1"], "seconds");
+        let own = st::Unnamed { entry: 0x1000, symbol: "sub_00001000".into(), source: String::new(), file: "src/a.cpp".into(), left: Vec::new() };
+        let asked = ["sub_00001000", "Class_00001000", "Class_00001000.field_4", "DAT_00002000"].map(String::from).to_vec();
+        let (job, mut n) = (Naming { of: vec![&own], asked }, tidy::Names::default());
+        let said = "Class_00001000::sub_00001000 = SpreadFire\n- `Class_00001000.field_4` = heat\nDAT_00002000 = DAT_2000\nother = thing\nfile = Fire.cpp";
+        assert_eq!(named_in(said, &job, &mut n).as_deref(), Some("Fire.cpp"));
+        assert_eq!(n.names, [("sub_00001000".to_string(), "SpreadFire".to_string())].into(), "only what's asked for, and no other made-up name");
+        assert!(has_name(&n, "Class_00001000.field_4") && !has_name(&n, "DAT_00002000"));
         let e = source_in("```cpp\nint other(void) { return 1; }\n```", "sub_00001000").unwrap_err();
         assert!(e.contains("Keep the function's name"), "{e}");
     }

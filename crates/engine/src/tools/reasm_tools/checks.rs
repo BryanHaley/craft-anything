@@ -92,6 +92,8 @@ fn native_match_check(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let mut out = json!({
         "functions": graded.len(),
         "exact": exact.len(),
+        // Each one's instructions that match, of how many.
+        "scores": graded.iter().filter_map(|(e, g)| Some((format!("{e:#x}"), json!([g.as_ref().ok()?.matched, g.as_ref().ok()?.out_of])))).collect::<BTreeMap<_, _>>(),
         "not_compiling": graded.iter().filter_map(|(e, g)| Some(json!({"entry": format!("{e:#x}"), "why": g.as_ref().err()?}))).take(LISTED).collect::<Vec<_>>(),
         "mistakes_in_shared_declarations": l.now()?.mistakes.iter().take(LISTED).collect::<Vec<_>>(),
         "names_for_several_places": cut(&clashes),

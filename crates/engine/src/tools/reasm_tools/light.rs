@@ -96,7 +96,11 @@ impl Places {
             return None;
         }
         let plain = name.trim_start_matches(['_', '@']).split('@').next().unwrap_or(name);
-        let class = || Self::end_of(name).and_then(|k| self.of_class.get(&k)).copied();
+        let class = || {
+            let (class, kind) = Self::end_of(name)?;
+            let own = if kind == '0' { class.clone() } else { format!("~{class}") };
+            self.of_class.get(&(class, kind)).or_else(|| self.functions.get(&own)).copied()
+        };
         let member = || self.functions.get(name.strip_prefix('?')?.split('@').next()?).copied();
         self.names
             .get(name)
@@ -227,11 +231,12 @@ impl Light {
                 let mut shares = false;
                 let rest: String = text
                     .lines()
-                    .filter(|l| {
+                    // An empty line in place of each, so what the compiler says of a line is of that one.
+                    .map(|l| {
                         let is = l.contains("#include") && (l.contains("../include/matched.h\"") || l.contains("../include/context.h\""));
                         shares |= is;
                         // Nor is what's still the original's assembly any part of it.
-                        !(is || l.trim_start().starts_with(ASM_LINE))
+                        if is || l.trim_start().starts_with(ASM_LINE) { "" } else { l }
                     })
                     .flat_map(|l| [l, "\n"])
                     .collect();
