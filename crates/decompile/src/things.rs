@@ -30,6 +30,8 @@ pub struct Other {
     pub wrong: Vec<(String, u32, u32)>,
     /// Functions the original calls more often, and those the source does, by how much.
     pub calls: BTreeMap<u32, i32>,
+    /// Variables that only the original uses, and only the source.
+    pub data: (BTreeSet<u32>, BTreeSet<u32>),
     /// Numbers that are only in the original, and only in the source.
     pub numbers: (BTreeSet<u32>, BTreeSet<u32>),
 }
@@ -47,7 +49,7 @@ fn own(name: &str) -> bool {
 
 /// Instructions that are the same but for what they refer to, in order: places in `a` and `b`.
 fn beside(a: &[Token], b: &[Token]) -> Vec<(usize, usize)> {
-    let like = |x: &Token, y: &Token| x.kind() == y.kind();
+    let like = |x: &Token, y: &Token| x.like(y);
     let (n, m) = (a.len(), b.len());
     // Long ones are only compared up to where they part, from both ends.
     if n * m > 4_000_000 {
@@ -160,13 +162,44 @@ pub fn other(p: &Program, f: &Function, target: &Target, c: &Compiled, settled: 
         }
     }
     out.calls.retain(|_, n| *n != 0);
+    // Where the program's variables are, whatever an instruction does there.
+    let variable = |a: u32| p.image.sections.iter().any(|s| s.writable && !s.code && a.wrapping_sub(s.va) < s.size.max(s.raw));
+    let theirs: BTreeSet<u32> = target
+        .tokens
+        .iter()
+        .flat_map(|t| {
+            let i = &t.text;
+            let memory = i.op_kinds().any(|k| k == iced_x86::OpKind::Memory).then(|| i.memory_displacement32());
+            let number = i.op_kinds().any(|k| k == iced_x86::OpKind::Immediate32).then(|| i.immediate32());
+            [memory, number]
+        })
+        .flatten()
+        .filter(|a| variable(*a))
+        .collect();
+    let ours: BTreeSet<u32> = mine
+        .iter()
+        .flat_map(|t| t.refs.iter().map(|k| t.at + u32::from(k.0)))
+        .filter_map(|at| match &c.refs.get(&at)?.0 {
+            Refers::Symbol { name, add, content: None } if !own(name) => Some(known(name)?.wrapping_add(*add)),
+            _ => None,
+        })
+        .filter(|a| variable(*a))
+        .collect();
+    // What nothing is known of may be what the original has: only the source's own can be told then.
+    let unknown = mine.iter().flat_map(|t| t.refs.iter().map(|k| t.at + u32::from(k.0))).any(|at| match c.refs.get(&at).map(|r| &r.0) {
+        Some(Refers::Symbol { name, content, .. }) => content.is_none() && !own(name) && known(name).is_none(),
+        _ => false,
+    });
+    // A text or table the object holds for itself has a place in the original, and starts as something.
+    let holds = |a: &u32| p.image.u32(*a).is_some_and(|v| v != 0);
+    out.data = (theirs.difference(&ours).filter(|a| !unknown && !holds(a)).copied().collect(), ours.difference(&theirs).copied().collect());
     // Numbers that say something: not how much room there is, nor how far something is in a frame.
     let numbers = |all: &[Token]| -> BTreeSet<u32> {
         all.iter()
             .filter(|t| t.refs.is_empty() && t.text.op_count() == 2 && t.text.op0_register() != iced_x86::Register::ESP)
             .filter(|t| t.text.op1_kind() == iced_x86::OpKind::Immediate32)
             .map(|t| t.text.immediate32())
-            .filter(|n| (0x100..0xffff_ff00).contains(n) && !p.image.mapped(*n))
+            .filter(|n| (0x100..0xffff_ff00).contains(n) && !p.image.mapped(*n) && !variable(*n))
             .collect()
     };
     let (theirs, ours) = (numbers(&target.tokens), numbers(&mine));

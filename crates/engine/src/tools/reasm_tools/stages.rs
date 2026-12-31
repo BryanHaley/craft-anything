@@ -81,6 +81,12 @@ pub struct Stages {
     /// Functions kept though they match less than their draft, each with why.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lower: BTreeMap<String, String>,
+    /// Things are declared as what the program uses them as.
+    #[serde(default)]
+    pub agreed: bool,
+    /// What only the compiler has to be asked about is said plainly: casts, members, types.
+    #[serde(default)]
+    pub plain: bool,
     #[serde(default)]
     pub named: bool,
     #[serde(default)]

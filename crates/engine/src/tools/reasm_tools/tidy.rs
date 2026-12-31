@@ -84,6 +84,10 @@ pub struct ShareParams {
     /// Functions (0x…) that keep their own copies.
     #[serde(default)]
     pub leave: Vec<String>,
+    /// Entry addresses (0x…) of functions left out before, to have use what is shared already where
+    /// they can. Nothing else is done then.
+    #[serde(default)]
+    pub join: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -658,6 +662,11 @@ pub fn join(folder: &Path, entries: &BTreeSet<u64>) -> Result<BTreeSet<u64>, Too
         }
         let text = read(&p)?;
         let mut gone = Vec::new();
+        let own_types: BTreeSet<String> = items(&text)
+            .iter()
+            .filter(|i| i.kind == Kind::Declaration && !given.contains(i.key.as_str()))
+            .filter_map(|i| type_name(&i.key).map(str::to_string))
+            .collect();
         for i in items(&text) {
             let said = &text[i.start..i.end];
             match i.kind {
@@ -676,9 +685,15 @@ pub fn join(folder: &Path, entries: &BTreeSet<u64>) -> Result<BTreeSet<u64>, Too
                     if let Some(n) = type_name(&i.key) {
                         for m in methods(said) {
                             let (_, takes) = signature(&m);
-                            let plain =
-                                !m.starts_with("virtual ") && !m.contains('{') && takes.split('(').next().is_some_and(|w| w.trim_start_matches('~') != n);
-                            if plain && has.get(n).is_some_and(|h| !h.contains(&takes)) {
+                            let name = takes.split('(').next().unwrap_or_default().to_string();
+                            let Some(there) = has.get(n) else { continue };
+                            let same = there.iter().any(|h| h.split('(').next() == Some(name.as_str()));
+                            // A type that's made some way can be made another, and one that isn't stays
+                            // plain. Two functions of one name make a call that fits both a mistake.
+                            // One that takes something only this draft has fits no other's call.
+                            let own = own_types.iter().any(|t| words_in_plain(&takes).any(|w| w == t));
+                            let fits = if name == n { same } else { !same || own || is_of(&format!("{n}::{name}"), &f.symbol) };
+                            if fits && !name.starts_with('~') && !m.starts_with("virtual ") && !m.contains('{') && !there.contains(&takes) {
                                 more.entry(n.to_string()).or_default().entry(takes).or_insert(m);
                             }
                         }
@@ -698,6 +713,14 @@ pub fn join(folder: &Path, entries: &BTreeSet<u64>) -> Result<BTreeSet<u64>, Too
         new.push((p, format!("{INCLUDE_LINE}\n{}", without(&text, &gone))));
         out.insert(f.entry);
     }
+    // What another draft's own copy of it says gives nothing back stays that way.
+    for f in rec.functions.iter().filter(|f| f.from == "c" && !entries.contains(&f.entry)) {
+        let text = read(&source_of(folder, f))?;
+        for i in items(&text).iter().filter(|i| i.kind == Kind::Definition) {
+            let (of, takes) = (i.key.rsplit_once("::").map_or("", |k| k.0), signature(text[i.start..i.end].split('{').next().unwrap_or_default()).1);
+            gives.remove(&(of.to_string(), takes));
+        }
+    }
     // From the last on, so the places before stay where they are.
     for i in parts.iter().rev().filter(|i| i.kind == Kind::Declaration && !i.key.starts_with("fwd ")) {
         let said = shared[i.start..i.end].to_string();
@@ -710,6 +733,13 @@ pub fn join(folder: &Path, entries: &BTreeSet<u64>) -> Result<BTreeSet<u64>, Too
                 && let Some(b) = gives.get(&(of.to_string(), takes)).filter(|b| !b.is_empty() && *b != "void")
             {
                 text = text.replacen(&m, &m.replacen("void", b, 1), 1);
+                // One that takes anything and hands it on gives back the same.
+                let name = signature(&m).1.split('(').next().unwrap_or_default().to_string();
+                let handed = format!("{{ {name}(");
+                for t in methods(&said).iter().filter(|t| t.starts_with("template") && t.contains(&handed) && t.contains(&format!("void {name}("))) {
+                    let new = t.replacen(&format!("void {name}("), &format!("{b} {name}("), 1).replacen(&handed, &format!("{{ return {name}("), 1);
+                    text = text.replacen(t, &new, 1);
+                }
             }
         }
         if let Some(all) = more.get(of)
@@ -965,6 +995,10 @@ fn share_but(folder: &Path, leave: BTreeSet<u64>) -> Result<SharedOnes, ToolErro
     Ok(done)
 }
 
+fn words_in_plain(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !is_word(c)).filter(|w| !w.is_empty())
+}
+
 /// Whether a piece of `text` is a member function to be put in place of its calls.
 fn in_place(text: &str, i: &Item) -> bool {
     i.kind == Kind::Definition && i.key.contains("::") && ["inline ", "__forceinline ", "__inline "].iter().any(|p| text[i.start..i.end].starts_with(p))
@@ -999,6 +1033,12 @@ fn without(text: &str, gone: &[Item]) -> String {
 fn native_match_share(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ShareParams = parse_params(params)?;
     let folder = folder_of(&p.folder)?;
+    if !p.join.is_empty() {
+        let done = join(&folder, &p.join.iter().map(|s| address(s)).collect::<Result<_, _>>()?)?;
+        return Ok(ToolOutput::Value(json!({
+            "summary": format!("{} functions use what is shared, beside what only they have. Build it (native_reasm_hybrid) to see that no score fell.", done.len()),
+        })));
+    }
     let leave = p.leave.iter().map(|s| address(s)).collect::<Result<BTreeSet<_>, _>>()?;
     let done = share(&folder, &leave)?;
     Ok(ToolOutput::Value(json!({
@@ -1148,7 +1188,7 @@ fn declares(code: &str, at: usize) -> bool {
 
 /// `text` with spaces for what C's strings and characters hold, everything at its place: a bracket
 /// in one closes nothing.
-fn quiet(text: &str) -> String {
+pub(super) fn quiet(text: &str) -> String {
     let mut out = text.as_bytes().to_vec();
     let mut i = 0;
     while i < out.len() {
@@ -1168,12 +1208,8 @@ fn quiet(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
-/// Which type each member access in a C or C++ `text` is into: the member's place among `words`,
-/// and the type, where that can be told (`this`, a variable, a cast, another type's member).
-/// `within`: the type whose own code `text` is, when it is one's declaration.
-fn accesses(text: &str, words: &[(usize, &str)], known: View<'_>, within: Option<&str>) -> BTreeMap<usize, String> {
-    let text = quiet(text);
-    let text = text.as_str();
+/// The type of each parameter and variable `text` declares, and of `this`.
+fn variables<'a>(text: &str, words: &[(usize, &'a str)], known: View<'_>, within: Option<&'a str>) -> BTreeMap<&'a str, &'a str> {
     let after = |i: usize| text[i..].trim_start();
     let mut vars: BTreeMap<&str, &str> = within.map(|w| ("this", w)).into_iter().collect();
     for (k, (at, w)) in words.iter().enumerate() {
@@ -1192,53 +1228,64 @@ fn accesses(text: &str, words: &[(usize, &str)], known: View<'_>, within: Option
             vars.insert(name, w);
         }
     }
+    vars
+}
+
+/// The type of the expression that ends before byte `end`.
+fn ends(text: &str, end: usize, words: &[(usize, &str)], vars: &BTreeMap<&str, &str>, known: View<'_>, found: &BTreeMap<usize, String>) -> Option<String> {
+    let t = text[..end].trim_end();
+    let last = t.chars().last()?;
+    if last == ')' || last == ']' {
+        let (open, close) = if last == ')' { ('(', ')') } else { ('[', ']') };
+        let mut depth = 0;
+        let from = t.char_indices().rev().find(|(_, c)| {
+            depth += i32::from(*c == close) - i32::from(*c == open);
+            depth == 0
+        })?;
+        if last == ']' {
+            return ends(text, from.0, words, vars, known, found);
+        }
+        let before = t[..from.0].trim_end();
+        let word = before.rsplit(|c: char| !is_word(c)).next().unwrap_or_default();
+        if !["", "return", "case", "else", "do", "throw"].contains(&word) {
+            // `f(x)` is what f gives back, and `T(x)` a T.
+            if known.has(word).is_some() {
+                return Some(word.to_string());
+            }
+            return named(before.len(), words, vars, known, found);
+        }
+        let inner = t[from.0 + 1..t.len() - 1].trim();
+        if let Some(cast) = inner.strip_prefix('(').and_then(|c| c.split_once(')')) {
+            let name = cast.0.trim_end_matches(|c: char| c == '*' || c.is_whitespace()).trim();
+            if name.chars().all(is_word) && cast.0.ends_with('*') {
+                return known.has(name).is_some().then(|| name.to_string());
+            }
+        }
+        return ends(text, t.len() - 1, words, vars, known, found);
+    }
+    named(t.len(), words, vars, known, found)
+}
+/// The same for a name that ends there: a member, a variable or something of the program's.
+fn named(end: usize, words: &[(usize, &str)], vars: &BTreeMap<&str, &str>, known: View<'_>, found: &BTreeMap<usize, String>) -> Option<String> {
+    let k = words.partition_point(|(a, _)| *a < end).checked_sub(1)?;
+    let (at, w) = words[k];
+    if at + w.len() != end {
+        return None;
+    }
+    match found.get(&at) {
+        Some(of) => known.has(of)?.get(w).filter(|k| known.has(k).is_some()).cloned(),
+        None => vars.get(w).map(|s| (*s).to_string()).or_else(|| known.stands_for(w).cloned()),
+    }
+}
+
+/// Which type each member access in a C or C++ `text` is into: the member's place among `words`,
+/// and the type, where that can be told (`this`, a variable, a cast, another type's member).
+/// `within`: the type whose own code `text` is, when it is one's declaration.
+fn accesses(text: &str, words: &[(usize, &str)], known: View<'_>, within: Option<&str>) -> BTreeMap<usize, String> {
+    let text = quiet(text);
+    let text = text.as_str();
+    let vars = variables(text, words, known, within);
     let mut found: BTreeMap<usize, String> = BTreeMap::new();
-    // The type of the expression that ends before byte `end`.
-    fn ends(text: &str, end: usize, words: &[(usize, &str)], vars: &BTreeMap<&str, &str>, known: View<'_>, found: &BTreeMap<usize, String>) -> Option<String> {
-        let t = text[..end].trim_end();
-        let last = t.chars().last()?;
-        if last == ')' || last == ']' {
-            let (open, close) = if last == ')' { ('(', ')') } else { ('[', ']') };
-            let mut depth = 0;
-            let from = t.char_indices().rev().find(|(_, c)| {
-                depth += i32::from(*c == close) - i32::from(*c == open);
-                depth == 0
-            })?;
-            if last == ']' {
-                return ends(text, from.0, words, vars, known, found);
-            }
-            let before = t[..from.0].trim_end();
-            let word = before.rsplit(|c: char| !is_word(c)).next().unwrap_or_default();
-            if !["", "return", "case", "else", "do", "throw"].contains(&word) {
-                // `f(x)` is what f gives back, and `T(x)` a T.
-                if known.has(word).is_some() {
-                    return Some(word.to_string());
-                }
-                return named(before.len(), words, vars, known, found);
-            }
-            let inner = t[from.0 + 1..t.len() - 1].trim();
-            if let Some(cast) = inner.strip_prefix('(').and_then(|c| c.split_once(')')) {
-                let name = cast.0.trim_end_matches(|c: char| c == '*' || c.is_whitespace()).trim();
-                if name.chars().all(is_word) && cast.0.ends_with('*') {
-                    return known.has(name).is_some().then(|| name.to_string());
-                }
-            }
-            return ends(text, t.len() - 1, words, vars, known, found);
-        }
-        named(t.len(), words, vars, known, found)
-    }
-    // The same for a name that ends there: a member, a variable or something of the program's.
-    fn named(end: usize, words: &[(usize, &str)], vars: &BTreeMap<&str, &str>, known: View<'_>, found: &BTreeMap<usize, String>) -> Option<String> {
-        let k = words.partition_point(|(a, _)| *a < end).checked_sub(1)?;
-        let (at, w) = words[k];
-        if at + w.len() != end {
-            return None;
-        }
-        match found.get(&at) {
-            Some(of) => known.has(of)?.get(w).filter(|k| known.has(k).is_some()).cloned(),
-            None => vars.get(w).map(|s| (*s).to_string()).or_else(|| known.stands_for(w).cloned()),
-        }
-    }
     for (at, w) in words {
         let before = text[..*at].trim_end();
         // `Fire::Spread(` where it's defined.
@@ -1311,6 +1358,121 @@ impl<'a> View<'a> {
             }
         }
         of.to_string()
+    }
+}
+
+/// What a program's headers say of its types, to ask what a function's values are.
+#[derive(Debug)]
+pub struct Typing(Known, BTreeMap<String, Vec<Part>>);
+
+/// Something a type has at a place its name gives, and which type it is when that's a whole one.
+#[derive(Debug)]
+struct Part {
+    at: u32,
+    name: String,
+    whole: Option<String>,
+}
+
+/// The same for one function's text.
+pub struct Typed<'a> {
+    text: &'a str,
+    words: Vec<(usize, &'a str)>,
+    vars: BTreeMap<&'a str, &'a str>,
+    found: BTreeMap<usize, String>,
+    own: Known,
+    all: &'a Known,
+}
+
+impl std::fmt::Debug for Typed<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Typed({} names)", self.vars.len())
+    }
+}
+
+impl Typing {
+    pub fn new(headers: &[&str]) -> Self {
+        let known = member_types(headers);
+        let mut parts: BTreeMap<String, Vec<Part>> = BTreeMap::new();
+        for text in headers {
+            for i in items(text) {
+                let Some(name) = type_name(&i.key).filter(|_| i.kind == Kind::Declaration) else { continue };
+                let Some((_, body)) = text[i.start..i.end].split_once('{') else { continue };
+                let has = parts.entry(name.to_string()).or_default();
+                for s in statements(body.trim_end().trim_end_matches(';').trim_end_matches('}')) {
+                    let (member, of) = of_type(&s);
+                    let Some((true, at)) = offset_in(member).filter(|_| !s.contains('(')) else { continue };
+                    let whole = (!s.contains(['*', '['])).then(|| of.to_string()).filter(|t| known.types.contains_key(t));
+                    has.push(Part { at, name: member.to_string(), whole });
+                }
+            }
+        }
+        parts.values_mut().for_each(|p| p.sort_by_key(|p| p.at));
+        Self(known, parts)
+    }
+
+    /// What a type has at a distance, through the whole types in it, the nearest first:
+    /// `field_28.field_4`, each with which type that is when it's a whole one.
+    pub fn at(&self, of: &str, by: u32) -> Vec<(String, Option<String>)> {
+        let mut out = Vec::new();
+        let (mut of, mut by, mut path) = (of.to_string(), by, String::new());
+        for _ in 0..12 {
+            // What it's built on comes first in it.
+            let mut home = of.as_str();
+            let part = loop {
+                if let Some(p) = self.1.get(home).and_then(|p| p.iter().rev().find(|p| p.at <= by)) {
+                    break p;
+                }
+                match self.0.bases.get(home) {
+                    Some(b) => home = b,
+                    None => return out,
+                }
+            };
+            path = if path.is_empty() { part.name.clone() } else { format!("{path}.{}", part.name) };
+            by -= part.at;
+            if by == 0 {
+                out.push((path.clone(), part.whole.clone()));
+            }
+            match &part.whole {
+                Some(w) => of = w.clone(),
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Whether a type, or one it's built on, has a member.
+    pub fn has(&self, of: &str, member: &str) -> bool {
+        let none = Known::default();
+        let of = View { own: &none, all: &self.0 }.owner(of, member);
+        self.0.types.get(&of).is_some_and(|m| m.contains_key(member))
+    }
+
+    /// `text` is one function's, with nothing in its strings ([`quiet`]).
+    pub fn of<'a>(&'a self, text: &'a str) -> Typed<'a> {
+        let words = lookup::language("C++").map(|l| words_in(text, l)).unwrap_or_default();
+        let own = Known::default();
+        let (vars, found) = {
+            let view = View { own: &own, all: &self.0 };
+            (variables(text, &words, view, None), accesses(text, &words, view, None))
+        };
+        Typed { text, words, vars, found, own, all: &self.0 }
+    }
+}
+
+impl Typed<'_> {
+    /// Its words, each with where it is.
+    pub fn words(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.words.iter().copied()
+    }
+
+    /// The type whose member the word at `at` is.
+    pub fn owner_at(&self, at: usize) -> Option<&str> {
+        self.found.get(&at).map(String::as_str)
+    }
+
+    /// The type of the value that ends before `end`, or the one it points at.
+    pub fn type_at(&self, end: usize) -> Option<String> {
+        ends(self.text, end, &self.words, &self.vars, View { own: &self.own, all: self.all }, &self.found)
     }
 }
 

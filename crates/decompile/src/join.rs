@@ -196,7 +196,14 @@ impl Names {
             let (plain, takes) = name.rsplit_once('@')?;
             takes.bytes().all(|c| c.is_ascii_digit()).then(|| self.known.get(plain).copied())?
         };
-        let at = address_in(name).or_else(|| own.get(name).copied()).or_else(|| self.known.get(name).copied()).or_else(short)?;
+        // A callee put in front of its caller has the names it uses made its own: `_of_free_00401000` is `_free`.
+        let theirs = || {
+            let (before, rest) = name.split_once(crate::seen::OF)?;
+            let cut = rest.match_indices('_').map(|m| m.0).find(|k| rest.get(k + 1..k + 9).is_some_and(|h| h.bytes().all(|c| c.is_ascii_hexdigit())))?;
+            let whole = format!("{before}{}{}", &rest[..cut], &rest[cut + 9..]);
+            own.get(&whole).or_else(|| self.known.get(&whole)).copied()
+        };
+        let at = address_in(name).or_else(|| own.get(name).copied()).or_else(|| self.known.get(name).copied()).or_else(short).or_else(theirs)?;
         Some(self.doors.get(&at).copied().unwrap_or(at))
     }
 }

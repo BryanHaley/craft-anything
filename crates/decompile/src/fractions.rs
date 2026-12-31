@@ -45,6 +45,11 @@ fn joined(op: char, a: Made, b: Made) -> Made {
 /// Every number a function's code makes from two or more others, with how often. `constant` reads a
 /// number the program has at an address.
 pub fn made(code: &[Instruction], constant: &dyn Fn(&Instruction) -> Option<f64>) -> BTreeMap<Made, i32> {
+    made_of(code, constant, &|_| None)
+}
+
+/// [`made`] with what's loaded called by where it's from, as far as `from` says.
+fn made_of(code: &[Instruction], constant: &dyn Fn(&Instruction) -> Option<f64>, from: &dyn Fn(&Instruction) -> Option<u32>) -> BTreeMap<Made, i32> {
     let mut out = BTreeMap::new();
     let mut stack: Vec<Made> = Vec::new();
     let mut held: HashMap<(Register, Register, u32), Made> = HashMap::new();
@@ -64,7 +69,10 @@ pub fn made(code: &[Instruction], constant: &dyn Fn(&Instruction) -> Option<f64>
             if let Some(v) = constant(i).filter(|_| !whole) {
                 return format!("{v}");
             }
-            held.get(&place(i)).filter(|_| !whole).cloned().unwrap_or_else(|| format!("{}{}", if whole { 'n' } else { 'f' }, size(i)))
+            held.get(&place(i)).filter(|_| !whole).cloned().unwrap_or_else(|| {
+                let at = from(i).map(|a| format!("@{a:x}")).unwrap_or_default();
+                format!("{}{}{at}", if whole { 'n' } else { 'f' }, size(i))
+            })
         };
         let top = |stack: &mut Vec<Made>| stack.pop().unwrap_or_else(|| "?".into());
         let nth = |r: Register| r.number();
@@ -167,6 +175,25 @@ pub fn made(code: &[Instruction], constant: &dyn Fn(&Instruction) -> Option<f64>
 
 /// The numbers a function's code makes in the original, and in what was compiled for it.
 pub fn both(s: &Split, entry: u32, c: &Compiled) -> Option<(BTreeMap<Made, i32>, BTreeMap<Made, i32>)> {
+    both_of(s, entry, c, None)
+}
+
+/// The same told apart by where what's added is from, `known` saying where names are. `a + a + b`
+/// and `a + (a + b)` look alike otherwise. None where the two don't load from the same places: one
+/// may count from somewhere else then, which is no other sum.
+pub fn both_from(s: &Split, entry: u32, c: &Compiled, known: &dyn Fn(&str) -> Option<u32>) -> Option<(BTreeMap<Made, i32>, BTreeMap<Made, i32>)> {
+    let (a, b) = both_of(s, entry, c, Some(known))?;
+    let places = |m: &BTreeMap<Made, i32>| -> std::collections::BTreeSet<String> {
+        let ends = |c: char| !c.is_ascii_hexdigit();
+        m.keys().flat_map(|k| k.split('@').skip(1).map(move |x| x.split(ends).next().unwrap_or_default().to_string())).collect()
+    };
+    (places(&a) == places(&b)).then_some((a, b))
+}
+
+/// Where a name is.
+type Known<'a> = &'a dyn Fn(&str) -> Option<u32>;
+
+fn both_of(s: &Split, entry: u32, c: &Compiled, known: Option<Known<'_>>) -> Option<(BTreeMap<Made, i32>, BTreeMap<Made, i32>)> {
     let p = &s.program;
     let number = |b: &[u8]| match <[u8; 4]>::try_from(b) {
         Ok(b) => Some(f64::from(f32::from_le_bytes(b))),
@@ -186,8 +213,19 @@ pub fn both(s: &Split, entry: u32, c: &Compiled) -> Option<(BTreeMap<Made, i32>,
             None => fixed(crate::score::address_in(name)?, size),
         }
     };
+    // How far into something, or where in the program; nobody can say of a local.
+    let far = |i: &Instruction| (!matches!(i.memory_base(), Register::ESP | Register::EBP)).then(|| i.memory_displacement32());
+    let their_place = |i: &Instruction| known.and_then(|_| far(i));
+    let our_place = |i: &Instruction| {
+        let at = (i.ip32()..i.next_ip32()).find_map(|o| c.refs.get(&o));
+        match at.map(|a| &a.0) {
+            Some(crate::object::Refers::Symbol { name, add, .. }) => Some(known?(name)?.wrapping_add(*add)),
+            Some(crate::object::Refers::Inside(_)) => None,
+            None => known.and_then(|_| far(i)),
+        }
+    };
     let code: Vec<Instruction> = crate::score::compiled_tokens(c).iter().map(|t| t.text).collect();
-    Some((made(&p.instructions(p.functions.get(&entry)?), &theirs), made(&code, &ours)))
+    Some((made_of(&p.instructions(p.functions.get(&entry)?), &theirs, &their_place), made_of(&code, &ours, &our_place)))
 }
 
 /// Write again the functions whose numbers come out otherwise in their last bits than the
@@ -243,6 +281,17 @@ mod tests {
 
     fn of(bytes: &[u8]) -> BTreeMap<Made, i32> {
         made(&Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE).into_iter().collect::<Vec<_>>(), &|_| None)
+    }
+
+    #[test]
+    fn the_same_number_twice_and_another_have_an_order_too() {
+        // fld [ecx]; fadd [ecx]; fadd [ecx+4]; fstp [edx], and the second with the last two first
+        let of = |b: &[u8]| {
+            let code: Vec<_> = Decoder::with_ip(32, b, 0, DecoderOptions::NONE).into_iter().collect();
+            made_of(&code, &|_| None, &|i| Some(i.memory_displacement32()))
+        };
+        let (a, b) = unlike(&of(&[0xd9, 0x01, 0xd8, 0x01, 0xd8, 0x41, 0x04, 0xd9, 0x1a]), &of(&[0xd9, 0x01, 0xd8, 0x41, 0x04, 0xd8, 0x01, 0xd9, 0x1a]));
+        assert_eq!((a.len(), b.len()), (1, 1), "{a:?} {b:?}");
     }
 
     // fld [ecx]; fadd [ecx+4]; fadd [ecx+8]; fstp [edx]

@@ -24,9 +24,18 @@ pub struct Token {
 }
 
 impl Token {
-    /// What it is without what it refers to.
-    pub(crate) fn kind(&self) -> (&[u8], Option<u32>) {
-        (&self.bytes, self.branch.map(|b| b.0))
+    /// Whether a compiled one is the same but for what it refers to. The original may not say which
+    /// of its numbers are addresses; the object does.
+    pub(crate) fn like(&self, made: &Token) -> bool {
+        if self.branch.map(|b| b.0) != made.branch.map(|b| b.0) {
+            return false;
+        }
+        let bare = |t: &Token| {
+            let mut b = t.bytes.clone();
+            made.refs.iter().chain(&self.refs).for_each(|r| blank(&mut b, r.0 as usize));
+            b
+        };
+        self.bytes == made.bytes || self.bytes.len() == made.bytes.len() && bare(self) == bare(made)
     }
 
     /// What the four bytes at `at` in it say.

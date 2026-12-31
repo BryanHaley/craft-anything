@@ -257,8 +257,12 @@ impl Worker {
         let graded: BTreeMap<u64, Graded> = l.grade()?.into_iter().filter_map(|(e, g)| Some((e, g.ok()?))).collect();
         let which: BTreeSet<u64> = jobs.iter().flatten().map(|r| r.entry).collect();
         let behaved = l.behaves(&which)?.into_iter().map(|(e, v)| (e, v.0)).collect();
-        let apart: BTreeSet<u64> = which.iter().filter(|e| s.own_copies.contains(&key(**e))).copied().collect();
-        let was = Was { graded, behaved, apart };
+        // One that can't do with what's shared is written again with its own.
+        let mut was = Was { graded, behaved, apart: which.iter().filter(|e| s.own_copies.contains(&key(**e))).copied().collect() };
+        let own: Vec<&&Rough> = jobs.iter().flatten().filter(|r| was.apart.contains(&r.entry)).collect();
+        let tried: Vec<(u64, String)> = own.iter().map(|r| was.as_tried(r.entry, &r.text)).collect();
+        let can: BTreeSet<u64> = own.iter().zip(l.grade_these(&now, &tried)?).filter(|(_, g)| g.is_ok()).map(|(r, _)| r.entry).collect();
+        was.apart.retain(|e| can.contains(e));
         let note = smm::small_model_note(ws).map(|n| format!("\n\nThe person's note: {n}")).unwrap_or_default();
         let stop = Stop::for_tool(self.stop.clone());
         let cancel = self.stop.clone();

@@ -53,7 +53,7 @@ fn is_type(inside: &str) -> bool {
 }
 
 /// Where each cast of a text without comments starts and ends.
-fn casts(code: &str) -> Vec<(usize, usize)> {
+pub(super) fn casts(code: &str) -> Vec<(usize, usize)> {
     let b = code.as_bytes();
     let mut out = Vec::new();
     let mut quote = None;

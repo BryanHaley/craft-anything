@@ -34,6 +34,14 @@ const STEPS: usize = 60_000;
 /// The most instructions a function has that's run where it's called.
 const SMALL: usize = 24;
 pub const TRIALS: u32 = 12;
+/// The most runs of one function, with those where what it compares is just what it's held against.
+const RUNS: usize = 80;
+
+/// The last page there is.
+const LAST: u32 = 0xffff_f000;
+
+/// Something in memory before a run: where, how many bytes, and what.
+type Put = (u32, u32, u32);
 
 /// How a call is made: words on the stack, bytes the callee takes off, ecx and edx used, the
 /// registers of its own choosing, whether it gives a fraction, and whether it comes back.
@@ -74,6 +82,10 @@ struct State {
     over: bool,
     wrong: Option<String>,
     steps: usize,
+    /// Where what's in each register came from, how many bytes, and what it was then.
+    from: HashMap<Register, Put>,
+    /// What each comparison would take to come out just at its edge, by where it is.
+    edges: BTreeMap<(u32, u32), Put>,
 }
 
 /// What a run needs to know of the program.
@@ -285,6 +297,89 @@ fn thread(uc: &mut Emulator<'_>, i: &Instruction) {
     let _ = uc.reg_write(X::EIP, u64::from(i.next_ip32()));
 }
 
+/// The most cases of a table that are each tried.
+const CASES: u32 = 40;
+
+/// Whether what's at `at` goes elsewhere for a number above what it was held against, as before a table.
+fn above(uc: &Emulator<'_>, at: u32) -> bool {
+    let mut b = [0u8; 16];
+    let _ = uc.mem_read(u64::from(at), &mut b);
+    matches!(Decoder::with_ip(32, &b, u64::from(at), DecoderOptions::NONE).decode().mnemonic(), Mnemonic::Ja | Mnemonic::Jbe)
+}
+
+/// Keeps where numbers come from, and what a comparison would need in memory for its two to be equal:
+/// numbers made up without looking are next to never just there, and that's where `<` and `<=` part.
+fn note(uc: &mut Emulator<'_>, i: &Instruction) {
+    use iced_x86::InstructionInfoFactory;
+    let size = |n: u32| i.op_kind(n) == OpKind::Memory && matches!(i.memory_size().size(), 1 | 2 | 4) || i.op_kind(n) == OpKind::Register;
+    let wide = |n: u32| match i.op_kind(n) {
+        OpKind::Memory => i.memory_size().size() as u32,
+        _ => i.op_register(n).size() as u32,
+    };
+    let cut = |v: u32, n: u32| if n >= 4 { v } else { v & ((1 << (8 * n)) - 1) };
+    let place = |uc: &Emulator<'_>| {
+        let index = register(uc, i.memory_index()).wrapping_mul(i.memory_index_scale());
+        register(uc, i.memory_base()).wrapping_add(index).wrapping_add(i.memory_displacement32())
+    };
+    match i.mnemonic() {
+        Mnemonic::Mov | Mnemonic::Movsx | Mnemonic::Movzx if i.op0_kind() == OpKind::Register && size(1) => {
+            let to = i.op0_register().full_register32();
+            let got = if i.op1_kind() == OpKind::Memory {
+                let at = place(uc);
+                Some((at, wide(1), cut(word(uc, at), wide(1))))
+            } else {
+                uc.get_data().from.get(&i.op1_register().full_register32()).copied()
+            };
+            match got {
+                Some(p) => uc.get_data_mut().from.insert(to, p),
+                None => uc.get_data_mut().from.remove(&to),
+            };
+        }
+        Mnemonic::Cmp | Mnemonic::Test if size(0) => {
+            let value = |uc: &Emulator<'_>, n: u32| match i.op_kind(n) {
+                OpKind::Memory => cut(word(uc, place(uc)), wide(n)),
+                OpKind::Register => cut(register(uc, i.op_register(n)), wide(n)),
+                _ => cut(i.immediate(n) as u32, wide(0)),
+            };
+            let itself = i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register();
+            if i.mnemonic() == Mnemonic::Test && !itself {
+                return;
+            }
+            let (a, b) = (value(uc, 0), if i.mnemonic() == Mnemonic::Test { 0 } else { value(uc, 1) });
+            let origin = |uc: &Emulator<'_>, n: u32, now: u32, want: u32| -> Option<Put> {
+                match i.op_kind(n) {
+                    OpKind::Memory => Some((place(uc), wide(n), want)),
+                    OpKind::Register => {
+                        let (at, bytes, was) = *uc.get_data().from.get(&i.op_register(n).full_register32())?;
+                        // One more or less since it was read is as good.
+                        let since = cut(now, bytes).wrapping_sub(was) as i32;
+                        (since.abs() <= 16).then(|| (at, bytes, cut(want.wrapping_sub(since as u32), bytes)))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(p) = origin(uc, 0, a, b).or_else(|| (i.mnemonic() == Mnemonic::Cmp).then(|| origin(uc, 1, b, a)).flatten()) {
+                // Each of a table's cases is its own.
+                let cases =
+                    matches!(i.op1_kind(), OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate32) && p.2 <= CASES && above(uc, i.next_ip32());
+                for n in if cases { 0..=p.2 } else { p.2..=p.2 } {
+                    uc.get_data_mut().edges.entry((i.ip32(), n)).or_insert((p.0, p.1, n));
+                }
+            }
+        }
+        _ => {
+            let mut info = InstructionInfoFactory::new();
+            for r in info.info(i).used_registers() {
+                // What's counted up or down is still what was read, so far.
+                let counts = matches!(i.mnemonic(), Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Add | Mnemonic::Sub);
+                if !counts && !matches!(r.access(), iced_x86::OpAccess::Read | iced_x86::OpAccess::CondRead) {
+                    uc.get_data_mut().from.remove(&r.register().full_register32());
+                }
+            }
+        }
+    }
+}
+
 /// Each instruction: one that leaves the function's own code for another's is a call.
 fn step(uc: &mut Emulator<'_>, at: u32) {
     let d = uc.get_data_mut();
@@ -304,6 +399,9 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
     };
     if i.memory_segment() == Register::FS && i.op_kinds().any(|k| k == OpKind::Memory) {
         return thread(uc, &i);
+    }
+    if uc.get_data().before.is_none() {
+        note(uc, &i);
     }
     let call = matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
     let jump = matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::ConditionalBranch);
@@ -452,9 +550,47 @@ struct Outcome {
     esp: u32,
     kept: [u32; 4],
     pages: BTreeMap<u32, Vec<u8>>,
+    edges: BTreeMap<(u32, u32), Put>,
 }
 
-fn run(known: &Arc<Known>, (entry, start, again): (u32, u32, bool), own: Vec<Range<u32>>, fill: Fill, before: Option<Vec<Called>>) -> Option<Outcome> {
+/// An emulator that's used again and again, and what its registers are at the start.
+type Held = (Emulator<'static>, unicorn_engine::Context);
+
+fn held_new(state: State) -> Option<Held> {
+    let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, state).ok()?;
+    uc.add_code_hook(1, 0, |uc, at, _| step(uc, at as u32)).ok()?;
+    uc.add_mem_hook(HookType::MEM_READ_UNMAPPED | HookType::MEM_WRITE_UNMAPPED, 1, 0, |uc, _, at, size, _| {
+        let fill = uc.get_data().fill;
+        // Around the end of memory the emulator goes on for ever.
+        if at as u32 >= LAST {
+            return false;
+        }
+        for p in [at as u32 & !(PAGE - 1), (at as u32).wrapping_add(size as u32 - 1) & !(PAGE - 1)] {
+            if uc.get_data().lazy.len() < 64 && uc.mem_map(u64::from(p), u64::from(PAGE), Prot::ALL).is_ok() {
+                let _ = uc.mem_write(u64::from(p), &fill.page(p));
+                uc.get_data_mut().lazy.insert(p);
+            }
+        }
+        uc.get_data().lazy.len() < 64
+    })
+    .ok()?;
+    let start = uc.context_init().ok()?;
+    Some((uc, start))
+}
+
+thread_local! {
+    /// One for each thread, never closed: closing one frees what any other thread's fault may just
+    /// be going through (on Windows each emulator handles the whole process's faults).
+    static HELD: std::cell::RefCell<Option<std::mem::ManuallyDrop<Held>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn run(
+    known: &Arc<Known>,
+    (entry, start, again): (u32, u32, bool),
+    own: Vec<Range<u32>>,
+    (fill, puts): (Fill, &[Put]),
+    before: Option<Vec<Called>>,
+) -> Option<Outcome> {
     let state = State {
         own,
         itself: (entry, start),
@@ -468,8 +604,28 @@ fn run(known: &Arc<Known>, (entry, start, again): (u32, u32, bool), own: Vec<Ran
         over: false,
         wrong: None,
         steps: 0,
+        from: HashMap::new(),
+        edges: BTreeMap::new(),
     };
-    let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, state).ok()?;
+    HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        let (uc, start_registers) = &mut **match &mut *h {
+            Some(held) => {
+                *held.0.get_data_mut() = state;
+                held
+            }
+            none => none.insert(std::mem::ManuallyDrop::new(held_new(state)?)),
+        };
+        for r in uc.mem_regions().ok()? {
+            uc.mem_unmap(r.begin, r.end - r.begin + 1).ok()?;
+        }
+        uc.ctl_flush_tb().ok()?;
+        uc.context_restore(start_registers).ok()?;
+        ran(uc, known, (entry, start), (fill, puts))
+    })
+}
+
+fn ran(uc: &mut Emulator<'static>, known: &Arc<Known>, (entry, start): (u32, u32), (fill, puts): (Fill, &[Put])) -> Option<Outcome> {
     let t = fill.trial;
     let up = |n: u32| n.next_multiple_of(PAGE);
     let mut watched = Vec::new();
@@ -537,42 +693,41 @@ fn run(known: &Arc<Known>, (entry, start, again): (u32, u32, bool), own: Vec<Ran
             uc.mem_write(u64::from(TOP + 4 * (own.len() as u32 + k + 1)), &argument(k).to_le_bytes()).ok()?;
         }
     }
-    uc.reg_write(X::ESP, u64::from(TOP)).ok()?;
-    let saved = |uc: &Emulator<'_>| [Register::EBX, Register::ESI, Register::EDI, Register::EBP].map(|r| register(uc, r));
-    let kept = saved(&uc);
-    uc.add_code_hook(1, 0, |uc, at, _| step(uc, at as u32)).ok()?;
-    uc.add_mem_hook(HookType::MEM_READ_UNMAPPED | HookType::MEM_WRITE_UNMAPPED, 1, 0, |uc, _, at, size, _| {
-        let fill = uc.get_data().fill;
-        for p in [at as u32 & !(PAGE - 1), (at as u32).wrapping_add(size as u32 - 1) & !(PAGE - 1)] {
-            if uc.get_data().lazy.len() < 64 && uc.mem_map(u64::from(p), u64::from(PAGE), Prot::ALL).is_ok() {
-                let _ = uc.mem_write(u64::from(p), &fill.page(p));
+    for (at, bytes, what) in puts.iter().filter(|p| p.0 < LAST) {
+        // Where nothing is yet there's what the first look would have put there.
+        for p in [at & !(PAGE - 1), at.wrapping_add(bytes - 1) & !(PAGE - 1)] {
+            if uc.mem_read_as_vec(u64::from(p), 1).is_err() && uc.mem_map(u64::from(p), u64::from(PAGE), Prot::ALL).is_ok() {
+                uc.mem_write(u64::from(p), &fill.page(p)).ok()?;
                 uc.get_data_mut().lazy.insert(p);
             }
         }
-        uc.get_data().lazy.len() < 64
-    })
-    .ok()?;
+        uc.mem_write(u64::from(*at), &what.to_le_bytes()[..*bytes as usize]).ok()?;
+    }
+    uc.reg_write(X::ESP, u64::from(TOP)).ok()?;
+    let saved = |uc: &Emulator<'_>| [Register::EBX, Register::ESI, Register::EDI, Register::EBP].map(|r| register(uc, r));
+    let kept = saved(uc);
     let ran = uc.emu_start(u64::from(start), u64::from(END), 0, STEPS);
     let at = uc.reg_read(X::EIP).unwrap_or(0) as u32;
     let d = uc.get_data_mut();
-    let (over, steps, calls, wrong) = (d.over, d.steps, std::mem::take(&mut d.calls), d.wrong.take());
+    let (over, steps, calls, wrong, edges) = (d.over, d.steps, std::mem::take(&mut d.calls), d.wrong.take(), std::mem::take(&mut d.edges));
     watched.extend(d.lazy.iter().copied().filter(|p| *p != 0));
     let pages = watched.into_iter().filter_map(|p| Some((p, uc.mem_read_as_vec(u64::from(p), PAGE as usize).ok()?))).collect();
     let mut st = [0u8; 10];
     let _ = uc.reg_read_long(X::ST0).map(|b| st.copy_from_slice(&b[..10.min(b.len())]));
-    let now = saved(&uc);
+    let now = saved(uc);
     Some(Outcome {
         finished: ran.is_ok() && (over && wrong.is_none() || at == END),
         stopped: format!("{ran:?} at {at:x} after {steps} steps"),
         wrong,
         calls,
-        eax: register(&uc, Register::EAX),
-        edx: register(&uc, Register::EDX),
+        eax: register(uc, Register::EAX),
+        edx: register(uc, Register::EDX),
         st0: extended(&st),
         fractions: (8 - (uc.reg_read(X::FPSW).unwrap_or(0) as u32 >> 11 & 7)) % 8,
-        esp: register(&uc, Register::ESP),
+        esp: register(uc, Register::ESP),
         kept: if over { [0; 4] } else { std::array::from_fn(|k| now[k] ^ kept[k]) },
         pages,
+        edges,
     })
 }
 
@@ -628,10 +783,25 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
         Decoder::with_ip(32, code, u64::from(m.at), DecoderOptions::NONE).into_iter().filter(|i| i.is_call_near() && i.near_branch32() == m.at).count();
     let again = first != second;
     let (mut doubt, mut ran) = (None, 0);
-    for trial in 0..TRIALS {
+    let mut tries: Vec<(u32, Vec<Put>)> = (0..TRIALS).map(|t| (t, Vec::new())).collect();
+    let mut seen: BTreeMap<(u32, u32, usize), u32> = BTreeMap::new();
+    let mut next = 0;
+    while let Some((trial, puts)) = tries.get(next).cloned() {
+        next += 1;
         let fill = Fill { trial };
-        let Some(x) = run(known, (m.entry, m.entry, again), Vec::from([whole.clone()]), fill, None) else { continue };
-        let Some(y) = run(known, (m.entry, m.at, again), vec![m.at..m.object.end, m.object.start..m.at], fill, Some(x.calls.clone())) else { continue };
+        let Some(x) = run(known, (m.entry, m.entry, again), Vec::from([whole.clone()]), (fill, &puts), None) else { continue };
+        let Some(y) = run(known, (m.entry, m.at, again), vec![m.at..m.object.end, m.object.start..m.at], (fill, &puts), Some(x.calls.clone())) else {
+            continue;
+        };
+        // Again with each thing compared just what it's held against, from two different starts.
+        for (at, put) in &x.edges {
+            // With others already so, it's another matter.
+            let n = seen.entry((at.0, at.1, puts.len().min(2))).or_default();
+            if *n < 2 && tries.len() < RUNS && !puts.contains(put) {
+                *n += 1;
+                tries.push((trial, puts.iter().copied().chain([*put]).collect()));
+            }
+        }
         let mut places = BTreeMap::new();
         let list = |c: &[Called]| -> String {
             let one = |c: &Called| format!("{:x}({})", c.to, c.given.iter().map(|g| format!("{g:x}")).collect::<Vec<_>>().join(","));

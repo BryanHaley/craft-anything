@@ -77,10 +77,16 @@ fn native_match_check(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let sums: Vec<Value> = checked.sums.iter().map(|(e, (a, b))| json!({"entry": hex(*e), "original": a, "source": b})).collect();
     let mut different: Vec<Value> = Vec::new();
     let mut ran = BTreeMap::new();
+    let mut not: Vec<Value> = Vec::new();
     if p.beside {
         let open: BTreeSet<u64> = graded.keys().filter(|e| !exact.contains(e)).copied().collect();
         for (e, (v, why)) in l.behaves(&open)? {
             *ran.entry(said(v)).or_insert(0usize) += 1;
+            if v == Verdict::Unknown {
+                not.push(
+                    json!({"entry": format!("{e:#x}"), "why": if why.is_empty() { "the original gets nowhere on made-up numbers" } else { why.as_str() }}),
+                );
+            }
             if v == Verdict::Different {
                 different.push(json!({"entry": format!("{e:#x}"), "why": why}));
             }
@@ -101,6 +107,7 @@ fn native_match_check(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         "sums_in_another_order": cut(&sums),
         "beside_the_original": ran,
         "do_something_else": cut(&different),
+        "could_not_be_run": cut(&not),
         "reads": all,
         "files": files,
     });
@@ -146,6 +153,8 @@ fn uses(e: u32, o: &things::Other) -> Value {
         "named_wrong": o.wrong.iter().map(|(n, at, its)| json!({"name": n, "is": hex(at), "original_uses": hex(its)})).collect::<Vec<_>>(),
         // More than nothing: the original calls it that much oftener.
         "calls": o.calls.iter().map(|(a, n)| (hex(a), *n)).collect::<BTreeMap<_, _>>(),
+        "variables_only_in_the_original": all(&o.data.0),
+        "variables_only_in_the_source": all(&o.data.1),
         "numbers_only_in_the_original": all(&o.numbers.0),
         "numbers_only_in_the_source": all(&o.numbers.1),
     })

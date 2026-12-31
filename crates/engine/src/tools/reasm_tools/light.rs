@@ -124,6 +124,9 @@ fn deep<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     }
 }
 
+/// Objects held before [`Light::forget_tries`] lets go of them.
+const MOST_KEPT: usize = 20_000;
+
 /// A split's record and declarations as they are, read once for many trials.
 pub struct Now {
     rec: Record,
@@ -279,6 +282,14 @@ impl Light {
         Ok(keyed.into_iter().filter_map(|(e, k, ..)| Some((e, k.clone(), kept.get(&(u64::from(e), k))?.clone()))).collect())
     }
 
+    /// Let go of what was compiled only to be tried: thousands of texts are, one by one.
+    pub fn forget_tries(&self) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.len() > MOST_KEPT {
+            kept.clear();
+        }
+    }
+
     /// How each function built from source compares, or why it doesn't compile.
     pub fn grade(&self) -> Result<BTreeMap<u64, Result<Graded, String>>, ToolError> {
         deep(|| Ok(self.objects(&self.now()?, None)?.into_par_iter().map(|(e, _, o)| (u64::from(e), self.graded(e, o))).collect()))
@@ -383,7 +394,13 @@ impl Light {
                 out.other.insert(*e, o);
             }
             if let Some((a, b)) = fractions::both(s, *e, c) {
-                let (a, b) = fractions::unlike(&a, &b);
+                let (mut a, mut b) = fractions::unlike(&a, &b);
+                if a.is_empty() && b.is_empty() {
+                    let known = |n: &str| settled.get(n).copied().or_else(|| craft_anything_decompile::score::address_in(n));
+                    if let Some((x, y)) = fractions::both_from(s, *e, c, &known) {
+                        (a, b) = fractions::unlike(&x, &y);
+                    }
+                }
                 if !a.is_empty() || !b.is_empty() {
                     out.sums.insert(*e, (a, b));
                 }

@@ -917,6 +917,18 @@ impl Worker {
                 return Ok(line);
             }
         }
+        if !s.agreed {
+            s.agreed = true;
+            if let Some(l) = light::of(&folder) {
+                return Ok(Some(self.agree(split, &l, s)?));
+            }
+        }
+        if !s.plain {
+            s.plain = true;
+            if let Some(l) = light::of(&folder) {
+                return Ok(Some(self.plain(split, &l, s)?));
+            }
+        }
         if !s.grouped {
             let line = if movable {
                 self.group(split, s)?
@@ -1268,36 +1280,72 @@ impl Worker {
         ))
     }
 
-    /// Have the functions that were left out share what they can. Which still keep their own.
+    /// Have the functions that were left out share what they can. Which still keep their own: one that
+    /// comes out worse for what was added for another does then too.
     fn join(&self, folder: &Path, before: &BTreeMap<String, Made>, own: BTreeSet<u64>, lower: &mut BTreeMap<u64, String>) -> Result<BTreeSet<u64>, ToolError> {
         let was = Snapshot::take(folder)?;
-        let mut left = own.clone();
-        let mut trying = own.clone();
+        tidy::join(folder, &own)?;
+        let mut left = BTreeSet::new();
         for _ in 0..JOINS {
             self.stop.check()?;
-            tidy::join(folder, &trying)?;
-            let (mut worse, mut less) = (BTreeSet::new(), BTreeMap::new());
-            // Those that don't compile are known first, then those that do something else.
-            for _ in 0..JOINS {
-                let (w, l) = self.worse_or_lower(folder, before)?;
-                less = l;
-                if w.is_empty() {
-                    break;
-                }
-                tidy::own_again(folder, &w.iter().copied().filter(|e| trying.contains(e)).collect())?;
-                worse.extend(w);
-            }
-            if worse.iter().all(|e| trying.contains(e)) {
-                left.retain(|e| worse.contains(e));
+            let (worse, less) = self.worse_or_lower(folder, before)?;
+            if worse.is_empty() {
                 *lower = less;
                 return Ok(left);
             }
-            // What was added for one of them hurts another: without the ones that name it, none is known.
-            was.put_back()?;
-            trying.retain(|e| !worse.contains(e));
+            if worse.iter().filter(|e| !own.contains(e)).count() > before.len() / 50 {
+                break;
+            }
+            let worse: BTreeSet<u64> = worse.into_iter().collect();
+            if tidy::own_again(folder, &worse)?.len() < worse.len() || worse.is_subset(&left) {
+                break;
+            }
+            left.extend(worse);
         }
         was.put_back()?;
         Ok(own)
+    }
+
+    /// Declare members, data, parameters and results as what the whole program uses them as.
+    fn agree(&self, split: &Split, l: &light::Light, s: &mut Stages) -> Result<String, ToolError> {
+        use craft_anything_engine::tools::reasm_tools::agree;
+        let before = self.scores(&split.folder)?;
+        let was = Snapshot::take(&split.folder)?;
+        let mut agreed = agree::agree(l, &|| self.stop.is_cancelled())?;
+        if !self.worse(&split.folder, &before)?.is_empty() {
+            was.put_back()?;
+            agreed = agree::Agreed::default();
+        }
+        s.own_copies.extend(agreed.apart.iter().map(|e| key(*e)));
+        self.stop.check()?;
+        Ok(format!("{}: {} things are declared as what the program uses them as", split.module, agreed.changes))
+    }
+
+    /// Say what the functions do more plainly wherever the compiler makes the same of it.
+    fn plain(&self, split: &Split, l: &light::Light, s: &Stages) -> Result<String, ToolError> {
+        use craft_anything_engine::tools::reasm_tools::plain;
+        let was = Snapshot::take(&split.folder)?;
+        let all: Vec<st::Rough> = st::written(&split.folder).into_iter().filter(|r| s.works_on(r.entry)).collect();
+        let now = l.now()?;
+        let count = |r: &st::Rough, t: &str| {
+            lookup::language_of(&r.source.to_string_lossy(), true).map(|l| craft_anything_engine::tools::reasm_tools::reads::of(t, l)).unwrap_or_default()
+        };
+        let types = tidy::Typing::new(&[&craft_anything_engine::tools::reasm_tools::shared::text(&split.folder)]);
+        let new = plain::plainer(l, &now, &all, &types, &|| self.stop.is_cancelled())?;
+        let (mut before, mut after) = (0, 0);
+        for r in &all {
+            before += was.text_of(&r.source).and_then(|t| Some(count(r, &t[tidy::commented(&t, &r.symbol)?]).casts)).unwrap_or(0);
+            let Some(text) = new.get(&r.entry) else {
+                after += count(r, &r.text).casts;
+                continue;
+            };
+            after += count(r, text).casts;
+            let whole = std::fs::read_to_string(&r.source).map_err(|e| ToolError::io(r.source.display(), e))?;
+            let Some(own) = tidy::commented(&whole, &r.symbol) else { continue };
+            craft_anything_platform::fs::write_atomic(&r.source, format!("{}{}{}", &whole[..own.start], text.trim(), &whole[own.end..]).as_bytes())?;
+        }
+        self.stop.check()?;
+        Ok(format!("{}: {} of {} functions say the same more plainly: {after} casts, {before} before", split.module, new.len(), all.len()))
     }
 
     /// A round of names: the models each name the things in a few functions, and what they give is
