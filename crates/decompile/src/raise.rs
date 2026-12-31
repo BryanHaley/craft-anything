@@ -257,6 +257,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     let asked = (s.step > 1 && choices.habits.merges && !choices.habits.alone).then(|| crate::short::asked(&s, &p.image));
     let (anew, kept) = crate::short::stores(&s, &p.image);
     let source = Source {
+        consts: BTreeMap::new(),
         gathered: false,
         idle: false,
         turned: s.turned,

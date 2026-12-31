@@ -266,6 +266,10 @@ pub const PLAIN: Language = Language {
 
 impl Language {
     pub fn name(&self, t: Ty) -> &'static str {
+        // Where every address is alike, that's a pointer to anything.
+        if t == Ty::Far && !self.far {
+            return "void *";
+        }
         match t {
             Ty::Bool if !self.plus => "unsigned char",
             Ty::Int(1, true) => self.byte,

@@ -5,15 +5,19 @@ use crate::language::{Language, Own, Places, VISUAL};
 use crate::program::Program;
 use crate::scope::{NEW, assigned};
 use crate::tree::{Bin, Call, Expr, INT, Loop, PLAIN, RETURNED, Role, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole, each_expr, each_stmt};
-use crate::types::{Layout, THIS, Types, base};
+use crate::types::{Layout, THIS, Types, base, scaled};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 mod classes;
+pub mod made;
 mod short;
 
 use short::own_change;
+
+/// The program's class for an object, and what tells its constructor apart ([`made::Class`]).
+type Shared = (String, Option<String>);
 
 struct Printer<'a> {
     p: &'a Program,
@@ -74,6 +78,23 @@ struct Printer<'a> {
     back: Option<Var>,
     /// Where the destructors are of classes nobody knows, for a `delete` of one.
     ended: RefCell<BTreeSet<usize>>,
+    /// How each object with a destructor is made and ended.
+    notes: Vec<made::Note>,
+    /// The program's class for such an object, by its state.
+    shared: BTreeMap<usize, Shared>,
+    classes: &'a made::Made,
+    /// The constructors each has here.
+    makes: BTreeMap<String, String>,
+    /// Those written out, and their constructors.
+    written: BTreeSet<String>,
+    /// The same for each object passed by value, by its place among them.
+    passed_as: BTreeMap<usize, Shared>,
+    /// The members that do something with a value on the way, by its state, and of what structure.
+    done_as: BTreeMap<usize, (String, usize)>,
+    /// The function's own arguments that are such objects, and the structure each is.
+    objects: BTreeMap<Var, usize>,
+    /// And for the arguments of functions called here that are one.
+    passed_at: BTreeMap<(u32, usize), String>,
 }
 
 pub fn function_name(a: u32) -> String {
@@ -92,6 +113,10 @@ pub fn print(p: &Program, t: &Types, s: &Source) -> String {
 
 /// The same in another compiler's language.
 pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
+    if t.made.is_empty() { printed(p, t, s, l, &t.made).out } else { printed(p, t, &t.made.fitted(p, t, s, l), l, &t.made).out }
+}
+
+fn printed<'a>(p: &'a Program, t: &'a Types, s: &'a Source, l: &'a Language, classes: &'a made::Made) -> Printer<'a> {
     let mut pr = Printer {
         l,
         p,
@@ -124,9 +149,23 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         back: None,
         unlike: BTreeSet::new(),
         ended: RefCell::default(),
+        notes: Vec::new(),
+        shared: BTreeMap::new(),
+        classes,
+        written: BTreeSet::new(),
+        makes: BTreeMap::new(),
+        passed_as: BTreeMap::new(),
+        objects: BTreeMap::new(),
+        done_as: BTreeMap::new(),
+        passed_at: BTreeMap::new(),
     };
     for s in pr.sources() {
-        pr.vars.insert(s.entry, t.locals(s));
+        let mut vars = t.locals(s);
+        // A string that a constructor takes.
+        s.consts.keys().for_each(|v| _ = vars.0.remove(v));
+        let texts = s.consts.iter().filter(|c| matches!(c.1.1, Expr::Text(..)));
+        vars.0.extend(texts.filter_map(|c| Some((*c.0, t.plain_of(Ty::Int(1, true))?))));
+        pr.vars.insert(s.entry, vars);
         if pr.linked() {
             each_expr(&s.body, &mut |e| {
                 if let Expr::Call(c) = e
@@ -148,7 +187,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         pr.scalars = scalars(p, s);
     }
     pr.file();
-    pr.out
+    pr
 }
 
 /// The program's data that this function only reads and writes whole, as numbers of one size.
@@ -180,6 +219,34 @@ fn scalars(p: &Program, s: &Source) -> BTreeMap<u32, Ty> {
     // Where some data is known to be small, the rest is known not to be.
     let fits = |a: &u32| p.small.is_empty() || p.small.contains(a);
     seen.into_iter().filter(|(a, (all, own, _))| all == own && fits(a)).filter_map(|(a, (.., t))| Some((a, t?))).collect()
+}
+
+/// A constructor's arguments, with what tells it apart before them.
+fn marked(mark: Option<&String>, args: String) -> String {
+    match mark {
+        Some(m) if args.is_empty() => format!("({m}*)0"),
+        Some(m) => format!("({m}*)0, {args}"),
+        None => args,
+    }
+}
+
+/// A member's body from inside its class, a step further out. Its variables already are.
+fn nearer(t: &str) -> String {
+    let inner = |l: &str| l.starts_with("        ") || matches!(l.trim_start().chars().next(), Some('~' | '}'));
+    t.lines().map(|l| format!("{}\n", l.strip_prefix("    ").filter(|_| inner(l)).unwrap_or(l))).collect()
+}
+
+/// The constants that a constructor takes, by their number.
+fn make_consts(make: &[Stmt], s: &Source) -> Vec<(usize, Expr)> {
+    let mut out: BTreeMap<Var, (usize, Expr)> = BTreeMap::new();
+    each_expr(make, &mut |e| {
+        if let Expr::Var(v) = e
+            && let Some(c) = s.consts.get(v)
+        {
+            out.insert(*v, c.clone());
+        }
+    });
+    out.into_values().collect()
 }
 
 /// A callee's declarations are told apart by how many arguments each takes, and by the classes
@@ -252,6 +319,17 @@ impl<'a> Printer<'a> {
             t @ Ty::Int(1 | 2, _) if !matches!(e, Expr::Num(..)) => t,
             _ => INT,
         }
+    }
+
+    /// The same for what's called through a table or a pointer, whose types only the call says: a
+    /// pointer to anything for an address.
+    fn slot_type(&self, e: &Expr) -> Ty {
+        let pointer = self.linked() && (e.is_address() || matches!(e, Expr::This) || matches!(e, Expr::Var(v) if self.declared(*v).is_some()));
+        if pointer { Ty::Far } else { self.arg_type(e) }
+    }
+
+    fn slot_types(&self, c: &Call, from: usize) -> Vec<Ty> {
+        c.args.iter().skip(from).map(|a| self.slot_type(a)).collect()
     }
 
     /// The function's source, and the destructors written out with it.
@@ -402,12 +480,16 @@ impl<'a> Printer<'a> {
                 }
             }
             if let Who::Virtual(k) = c.who {
-                let t = (k, types.get(1..).unwrap_or(&[]).to_vec(), c.gives);
+                let t = (k, self.slot_types(c, 1), c.gives);
                 if !self.tables.contains(&t) {
                     self.tables.push(t);
                 }
             }
         }
+        self.known_objects();
+        let from = self.out.len();
+        self.passed_classes();
+        let passed = self.out.split_off(from);
         let mut o = String::new();
         for (n, d) in KNOWN {
             if named.contains(n) {
@@ -515,9 +597,9 @@ impl<'a> Printer<'a> {
         if self.known_classes().is_some() {
             let known = |c: &Call| self.class_call(c).is_some();
             let mut cast: Vec<(u32, Vec<Ty>, Ty)> = Vec::new();
-            for (c, types) in calls.iter().filter(|(c, _)| matches!(c.who, Who::Virtual(_)) && !known(c)) {
+            for (c, _) in calls.iter().filter(|(c, _)| matches!(c.who, Who::Virtual(_)) && !known(c)) {
                 if let Who::Virtual(k) = c.who {
-                    cast.push((k, types.get(1..).unwrap_or(&[]).to_vec(), c.gives));
+                    cast.push((k, self.slot_types(c, 1), c.gives));
                 }
             }
             self.tables.retain(|t| cast.contains(t));
@@ -552,7 +634,10 @@ impl<'a> Printer<'a> {
                 Who::At { member: true, .. } => {
                     let class = self.class(*k);
                     let member = format!("{}{gives} {name}({}); ", self.quiet(), self.takes(*k, &types, 1, c.varargs));
-                    self.members.entry(class).or_default().push_str(&member);
+                    let all = self.members.entry(class).or_default();
+                    if self.passed_at.is_empty() || !all.contains(&member) {
+                        all.push_str(&member);
+                    }
                 }
                 Who::At { fast, stdcall, .. } => {
                     let (never, after) = if c.returns { ("", "") } else { self.l.never };
@@ -561,14 +646,8 @@ impl<'a> Printer<'a> {
                     let _ = writeln!(o, "{}{}{never}{}{gives} {}{name}({takes}){after};", self.linkage(*k), self.owned(*k), self.quiet(), how(*fast, *stdcall));
                 }
                 Who::Import { fast, stdcall, .. } => {
-                    let _ = writeln!(
-                        o,
-                        "{}__declspec(dllimport) {gives} {}{}({});",
-                        self.l.linkage(),
-                        how(*fast, *stdcall),
-                        self.import(*k),
-                        self.l.list(&types, c.varargs)
-                    );
+                    let takes = if self.linked() { self.takes(*k, &types, 0, c.varargs) } else { self.l.list(&types, c.varargs) };
+                    let _ = writeln!(o, "{}__declspec(dllimport) {gives} {}{}({takes});", self.l.linkage(), how(*fast, *stdcall), self.import(*k));
                 }
                 Who::New { at, size, .. } => {
                     let ways: Vec<Ty> = std::iter::once(INT).chain(types.iter().copied()).collect();
@@ -619,11 +698,15 @@ impl<'a> Printer<'a> {
         for (k, why) in &self.s.left {
             let _ = writeln!(self.out, "// State {k}: {why}.");
         }
+        self.out.push_str(&passed);
         self.by_value();
         self.steps();
         self.own_members = self.between_parts();
         self.classes();
         self.function();
+        for name in self.written.iter().filter(|w| w.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+            self.out = self.out.replacen(&Self::made_here(name), self.makes.get(name).map_or("", |m| m), 1);
+        }
         let used = std::mem::take(&mut *self.used.borrow_mut());
         let mut top = String::new();
         for n in self.named.borrow().iter() {
@@ -675,8 +758,26 @@ impl<'a> Printer<'a> {
     }
 
     fn points(&self, e: &Expr) -> Option<usize> {
+        if let Some((_, l)) = self.done_on(e) {
+            return Some(*l);
+        }
         let (vars, more) = self.vars.get(&self.s.entry)?;
         self.t.points(e, self.s, vars, more)
+    }
+
+    /// The member that does something with a value on the way, where that's what an expression is and
+    /// it gives the object back.
+    fn done_on(&self, e: &Expr) -> Option<&(String, usize)> {
+        let Expr::Call(c) = e else { return None };
+        let Who::Then(k) = c.who else { return None };
+        self.done_as.get(&k).filter(|_| c.gives.size() == 4 && !self.ended_by(k))
+    }
+
+    /// Whether what's done with a value gives something of its own.
+    fn ended_by(&self, k: usize) -> bool {
+        let mut all = BTreeMap::new();
+        steps(&self.s.body, &mut all);
+        all.get(&k).is_some_and(|m| crate::structure::ends(m))
     }
 
     /// What a function is called in the source.
@@ -885,7 +986,12 @@ impl<'a> Printer<'a> {
         }
         let fits = |l: &usize| self.layout(*l).is_some_and(|x| x.plain.is_none() && x.size() <= bytes as i32 && !x.name.is_empty());
         let found = match t.at {
-            Where::Local(v) => self.vars.get(&self.s.entry)?.0.get(&v).copied(),
+            // What only this function looks at says less than the class does.
+            Where::Local(v) => {
+                let own = self.vars.get(&self.s.entry)?.0.get(&v).copied();
+                let class = self.t.class(t.by).filter(|c| fits(c) && self.layout(*c).is_some_and(|x| x.size() == bytes as i32));
+                if own.is_none_or(|l| l >= self.t.layouts.len()) { class.or(own) } else { own }
+            }
             Where::Member(off) => {
                 let l = self.t.class(self.s.entry)?;
                 self.layout(l)?.parts.get(&off).map(|p| p.0)
@@ -934,12 +1040,15 @@ impl<'a> Printer<'a> {
             Expr::Var(v) if self.l.wide && !self.inside && self.declared(*v).is_some_and(|k| self.star(k) == self.star(l)) => return self.var(*v),
             Expr::Cast(t, x) if self.l.wide && t.size() == 8 && x.is_address() => return self.ptr(x, l, rank),
             Expr::Call(c) if matches!(c.who, Who::At { at, .. } if self.gives(at, c.gives) == Some(l)) => return self.call(c),
+            Expr::Call(c) if self.done_on(e).is_some_and(|s| s.1 == l) => return self.call(c),
             Expr::Call(c) if let Some(new) = self.new_object(c, l) => return new,
             Expr::Made(k, c) if self.linked() && self.t.handed_by(*k, c) == Some(l) => {
                 let s = format!("&{}", self.calling(c, true));
                 return if rank > 11 { format!("({s})") } else { s };
             }
             Expr::This if self.this().is_some_and(|k| k == l || self.derives(k, l)) => return "this".to_string(),
+            Expr::Outer if self.making && self.outer_this() == Some(l) => return "me".to_string(),
+            Expr::Local(v, 0) if self.making && !self.within.contains(v) && self.outer_type(*v) == Some(l) => return format!("p{v}"),
             Expr::Var(v) if self.declared(*v).is_some_and(|k| self.derives(k, l)) => return self.var(*v),
             Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s, self.l.returns),
             Expr::At(t, a) if t.size() == self.l.word().size() && !t.is_float() => {
@@ -970,7 +1079,7 @@ impl<'a> Printer<'a> {
             {
                 format!("({}){f}", self.star(l))
             }
-            Expr::Local(v, 0) if self.linked() && self.built_on(*v) == Some(l) => format!("&{}", self.var(*v)),
+            Expr::Local(v, 0) if self.linked() && (self.built_on(*v) == Some(l) || self.objects.get(v) == Some(&l)) => format!("&{}", self.var(*v)),
             Expr::Local(v, 0) if let Some(o) = self.object(*v) => {
                 let own = format!("&{}", self.var(*v));
                 if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
@@ -1046,6 +1155,7 @@ impl<'a> Printer<'a> {
         self.making
             && match from {
                 Expr::This => self.this().is_none(),
+                Expr::Outer => self.outer_this().is_none(),
                 Expr::Local(v, _) => !self.within.contains(v),
                 _ => true,
             }
@@ -1132,6 +1242,15 @@ impl<'a> Printer<'a> {
         }
         let from = base(a);
         if let Expr::Local(v, 0) = a
+            && let Some(l) = self.objects.get(v)
+            && !self.making
+            && !self.ending
+        {
+            let f = self.t.field(*l, &[], 0)?;
+            self.full(*l);
+            return Some((format!("{}.{}", self.var(*v), self.t.path(*l, &[], 0)), f.ty, f.to));
+        }
+        if let Expr::Local(v, 0) = a
             && self.is_param(*v)
             && !self.making
         {
@@ -1140,16 +1259,25 @@ impl<'a> Printer<'a> {
         if self.making && matches!(from, Expr::This) && self.this().is_none() {
             return None;
         }
+        if let Some(s) = self.indexed(a, from) {
+            return Some(s);
+        }
         let (vars, more) = self.vars.get(&self.s.entry)?;
         let (l, k) = self.t.within(a, self.s, vars, more)?;
         let layout = self.layout(l)?;
-        let f = self.t.field(l, more, k).filter(|_| layout.plain != Some(Ty::Void))?;
+        let f = match self.t.field(l, more, k).filter(|_| layout.plain != Some(Ty::Void)) {
+            Some(f) => f,
+            None if self.linked() => return self.unknown(from, l, k),
+            None => return None,
+        };
         if layout.plain.is_some() {
             return (from == a).then(|| (format!("*{}", self.ptr(from, l, 11)), f.ty, None));
         }
         if let Expr::Local(v, _) = from {
             if self.making && !(self.linked() && self.within.contains(v)) {
-                return None;
+                self.outer_type(*v).filter(|x| *x == l)?;
+                self.full(l);
+                return Some((format!("p{v}->{}", self.t.path(l, more, k)), f.ty, f.to));
             }
             let Role::Object(b) = self.s.vars.get(*v)?.role else { return None };
             Some(()).filter(|()| self.is_object(*v, l) && k + f.ty.bytes(self.l.short) as i32 <= b as i32 && self.t.among(l, more, k, b as i32))?;
@@ -1157,6 +1285,62 @@ impl<'a> Printer<'a> {
         }
         self.full(l);
         Some((format!("{}{}", self.reach(from, l, k), self.t.path(l, more, k)), f.ty, f.to))
+    }
+
+    /// One of several values in a row, the first of which has a name.
+    fn indexed(&self, a: &Expr, from: &Expr) -> Option<(String, Ty, Option<usize>)> {
+        let Expr::Bin(Bin::Add, x, n) = from else { return None };
+        if !self.linked() || self.making || !scaled(n) || self.ty(n).size() != 4 {
+            return None;
+        }
+        let (index, size) = match &**n {
+            Expr::Bin(Bin::Mul, i, n) if let Expr::Num(n, _) = **n => (i, n),
+            Expr::Bin(Bin::Shl, i, n) if let Expr::Num(n @ 0..31, _) = **n => (i, 1i64 << n),
+            _ => return None,
+        };
+        let k = i64::from(crate::types::apart(a).1);
+        let first = if k == 0 { (**x).clone() } else { Expr::bin(Bin::Add, (**x).clone(), Expr::num(k)) };
+        let (s, ty, to) = self.lvalue(&first)?;
+        // An array in a structure is reached from the first of them on.
+        (i64::from(ty.size()) == size && self.ty(index).size() == 4).then(|| (format!("(&{s})[{}]", self.e(index, 0)), ty, to))
+    }
+
+    /// A word of a structure that nothing's known of, by its place there.
+    fn unknown(&self, from: &Expr, l: usize, k: i32) -> Option<(String, Ty, Option<usize>)> {
+        let (_, more) = self.vars.get(&self.s.entry)?;
+        if let Expr::Local(v, _) = from {
+            let Role::Object(b) = self.s.vars.get(*v)?.role else { return None };
+            if self.hidden(from) || self.thing(*v).is_some() || !self.is_object(*v, l) {
+                return None;
+            }
+            return Some((format!("{}.{}", self.var(*v), self.t.unknown(l, more, k, Some(b as i32))?), INT, None));
+        }
+        let path = self.t.unknown(l, more, k, None)?;
+        if self.hidden(from) || *from == Expr::This && self.s.whole != Whole::Plain {
+            return None;
+        }
+        self.full(l);
+        Some((format!("{}{path}", self.reach(from, l, k)), INT, None))
+    }
+
+    /// The structure an object of the function is, as a constructor that's given where it is says.
+    fn outer_type(&self, v: Var) -> Option<usize> {
+        if !self.linked() {
+            return None;
+        }
+        let thing = self.thing(v).and_then(|k| self.s.things.get(&k)).filter(|t| t.at == Where::Local(v));
+        let l = match (thing, self.s.vars.get(v)?.role.clone()) {
+            (Some(t), Role::Object(b)) => self.structure_of(t, b),
+            (None, Role::Object(b)) => self.points(&Expr::Local(v, 0)).filter(|l| self.layout(*l).is_some_and(|x| x.size() <= b as i32)),
+            _ => self.objects.get(&v).copied(),
+        };
+        l.filter(|l| *l < self.t.layouts.len() && self.layout(*l).is_some_and(|x| x.plain.is_none() && !x.name.is_empty() && x.size() > 0))
+    }
+
+    /// The same for the function's own object.
+    fn outer_this(&self) -> Option<usize> {
+        let l = self.t.class(self.s.entry).filter(|_| self.linked())?;
+        self.layout(l).is_some_and(|x| x.plain.is_none() && x.class.is_none() && x.size() > 0).then_some(l)
     }
 
     /// The class a member function is declared in.
@@ -1186,7 +1370,10 @@ impl<'a> Printer<'a> {
             .iter()
             .enumerate()
             .skip(from)
-            .map(|(k, t)| self.arg(at, k, *t).map_or_else(|| t.class().unwrap_or_else(|| self.l.name(*t).to_string()), |l| self.star(l)))
+            .map(|(k, t)| match (self.passed_at.get(&(at, k)), t) {
+                (Some(class), Ty::Class(..)) => class.clone(),
+                _ => self.arg(at, k, *t).map_or_else(|| t.class().unwrap_or_else(|| self.l.name(*t).to_string()), |l| self.star(l)),
+            })
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -1230,6 +1417,9 @@ impl<'a> Printer<'a> {
         crate::passed::all(&s.body, &mut all);
         for class in crate::passed::classes(&s.body) {
             let (Ty::Class(size, by), Some(name)) = (class, class.class()) else { continue };
+            if !self.passed_at.is_empty() && !self.still_passed(class) {
+                continue;
+            }
             if by != 0 {
                 let types = self.args.iter().find(|a| a.0.0 == by).map(|a| a.1.clone()).unwrap_or_default();
                 let takes = self.takes(by, &types, 1, false);
@@ -1252,7 +1442,7 @@ impl<'a> Printer<'a> {
                 self.out,
                 "struct {name} {{\n    {fields}\n    {name}(const {name}&);\n    ~{name}();\n    __forceinline {name}(int a) {{ {first} = a; }}"
             );
-            for (k, x) in all.iter().enumerate() {
+            for (k, x) in all.iter().enumerate().filter(|x| !self.passed_as.contains_key(&x.0)).collect::<Vec<_>>() {
                 let Stmt::Pass(v, make) = x else { continue };
                 if self.words(*v) != size || crate::passed::handed_back(make).is_some() {
                     continue;
@@ -1267,6 +1457,103 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// The function's own arguments that the program has a class for.
+    fn known_objects(&mut self) {
+        for t in self.s.things.values() {
+            let Where::Param(v) = t.at else { continue };
+            let Some(k) = self.s.params.iter().position(|p| p.1 == Some(v)) else { continue };
+            if let Some((on, _)) = self.classes.passed(self.s.entry, k as u32 + u32::from(self.s.member)) {
+                self.is_object_of(v, on);
+            }
+        }
+    }
+
+    /// An argument is an object of a structure.
+    fn is_object_of(&mut self, v: Var, on: &str) {
+        let Some(l) = self.t.layouts.iter().position(|l| l.name == *on) else { return };
+        self.objects.insert(v, l);
+        // What's read from it is what's at its start.
+        if let Some(to) = self.t.field(l, &[], 0).and_then(|f| f.to)
+            && let Some(vars) = self.vars.get_mut(&self.s.entry)
+        {
+            vars.0.insert(v, to);
+        }
+    }
+
+    /// The program's classes for the objects passed by value here, where what's called says which
+    /// they are.
+    fn passed_classes(&mut self) {
+        let s: &'a Source = self.s;
+        if !self.linked() {
+            return;
+        }
+        let mut to: BTreeMap<Var, (u32, usize, u32)> = BTreeMap::new();
+        // Arguments given something else, too.
+        let mut other: BTreeSet<(u32, usize)> = BTreeSet::new();
+        each_expr(&s.body, &mut |e| {
+            if let Expr::Call(c) = e
+                && let Who::At { at, .. } = c.who
+            {
+                let mut word = 0;
+                for (k, a) in c.args.iter().enumerate() {
+                    if let Expr::Passed(v, n, _) = a {
+                        to.insert(*v, (at, k, word));
+                        word += n - 1;
+                    } else {
+                        other.insert((at, k));
+                    }
+                    word += 1;
+                }
+            }
+        });
+        let mut all = Vec::new();
+        crate::passed::all(&s.body, &mut all);
+        let (mut found, mut lost) = (Vec::new(), other);
+        for (j, x) in all.iter().enumerate() {
+            let Stmt::Pass(v, make) = x else { continue };
+            let Some((at, k, word)) = to.get(v).copied() else { continue };
+            let Some((on, end)) = self.classes.passed(at, word) else { continue };
+            let l = self.t.layouts.iter().position(|l| l.name == *on);
+            let bytes = 4 * self.words(*v) as i32;
+            let l = l.filter(|l| self.t.layouts[*l].size() == bytes && crate::passed::handed_back(make).is_none());
+            match l.and_then(|l| self.class_made(l, make, end)) {
+                Some(class) => found.push((j, (at, k), class)),
+                None => _ = lost.insert((at, k)),
+            }
+        }
+        for (j, at, class) in found.into_iter().filter(|f| !lost.contains(&f.1)) {
+            self.named.borrow_mut().insert(class.0.clone());
+            self.passed_at.insert(at, class.0.clone());
+            self.passed_as.insert(j, class);
+        }
+    }
+
+    /// Whether an object of a class of the function's own is passed yet.
+    fn still_passed(&self, class: Ty) -> bool {
+        let mut found = false;
+        each_expr(&self.s.body, &mut |e| {
+            if let Expr::Call(c) = e {
+                let shared = |k: usize| matches!(c.who, Who::At { at, .. } if self.passed_at.contains_key(&(at, k)));
+                found |= c.args.iter().enumerate().any(|(k, a)| matches!(a, Expr::Passed(_, n, by) if Ty::Class(*n, *by) == class) && !shared(k));
+            }
+            found |= matches!(e, Expr::Call(c) if c.gives == class);
+        });
+        found
+    }
+
+    /// The program's class for an object made so, written out, where how it ends is known.
+    fn class_made(&mut self, l: usize, make: &'a [Stmt], end: &str) -> Option<Shared> {
+        self.built = Some(l);
+        let on = self.full(l);
+        let from = self.out.len();
+        let takes = self.taken(make);
+        self.maker(make, false);
+        let body = self.out.split_off(from);
+        self.built = None;
+        // What's passed is ended by the function it's passed to.
+        self.noted(&on, end.to_string(), &takes, Some(&body), make, None, false)
+    }
+
     /// Classes for what's done with a value on the way: a member of each does it.
     fn steps(&mut self) {
         let s: &'a Source = self.s;
@@ -1274,6 +1561,11 @@ impl<'a> Printer<'a> {
         steps(&s.body, &mut all);
         let of = self.stepped_on();
         for (k, make) in all {
+            if let Some(l) = of.get(&k)
+                && self.step_shared(k, make, *l)
+            {
+                continue;
+            }
             let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
             self.built = of.get(&k).copied();
             let on = self.built.map_or_else(String::new, |l| format!(" : {}", self.full(l)));
@@ -1283,6 +1575,43 @@ impl<'a> Printer<'a> {
             self.built = None;
             self.out.push_str(if crate::structure::ends(make) { "    }\n};\n" } else { "        return (int)this;\n    }\n};\n" });
         }
+    }
+
+    /// Write what's done with a value on the way as a member of its structure, as the whole program
+    /// has it.
+    fn step_shared(&mut self, k: usize, make: &'a [Stmt], l: usize) -> bool {
+        let from = self.out.len();
+        self.built = Some(l);
+        let on = self.full(l);
+        let takes = self.taken(make);
+        self.maker(make, false);
+        self.built = None;
+        let mut body = nearer(&self.out.split_off(from));
+        let ends = crate::structure::ends(make);
+        if !ends {
+            body.push_str("    return this;\n");
+        }
+        let list = takes.iter().map(|(t, n, _)| format!("{t} {n}")).collect::<Vec<_>>().join(", ");
+        let way = made::Way {
+            on: on.clone(),
+            end: made::STEP.to_string(),
+            takes: takes.iter().map(|t| t.0.clone()).collect::<Vec<_>>().join(", "),
+            make: made::settled(&format!("({list})\n{{\n{body}}}\n")),
+        };
+        if on.is_empty() || made::is_apart(&on) || made::is_apart(&way.takes) || made::is_apart(&way.make) {
+            return false;
+        }
+        let given = make_consts(make, self.s);
+        self.notes.push(made::Note { way: way.clone(), given: given.into_iter().map(|(k, e)| (k, format!("{e:?}"))).collect(), argument: None });
+        let Some(name) = self.classes.step(&way) else { return false };
+        let gives = if ends { "int".to_string() } else { format!("{on}*") };
+        if self.written.insert(format!("{on}::{name}")) {
+            self.name_types(&way.takes);
+            self.members.entry(on.clone()).or_default().push_str(&format!("{gives} {name}({}); ", way.takes));
+            let _ = write!(self.out, "__forceinline {gives} {on}::{name}{}", way.make);
+        }
+        self.done_as.insert(k, (name, l));
+        true
     }
 
     /// What structure each value something's done with on the way is an address of.
@@ -1305,6 +1634,7 @@ impl<'a> Printer<'a> {
                 let l = match x {
                     Expr::Call(c) if let Who::Then(j) = c.who => out.get(&j).copied(),
                     Expr::Made(n, _) => self.s.things.get(n).and_then(|t| self.t.class(t.by)),
+                    Expr::Local(v, 0) if let Some(l) = self.built_on(*v) => Some(l),
                     x => self.points(x),
                 };
                 if let Some(l) = l.filter(|l| self.layout(*l).is_some_and(|x| x.plain.is_none() && x.class.is_none() && x.size() > 0)) {
@@ -1328,6 +1658,11 @@ impl<'a> Printer<'a> {
         let name = Ty::Class(size, by).class().unwrap_or_default();
         let mut all = Vec::new();
         crate::passed::all(&self.s.body, &mut all);
+        if let Some((class, mark)) = self.passing.get(&v).and_then(|k| self.passed_as.get(k))
+            && let Some(Stmt::Pass(_, make)) = self.passing.get(&v).and_then(|k| all.get(*k))
+        {
+            return format!("{class}({})", marked(mark.as_ref(), self.pass(make)));
+        }
         match self.passing.get(&v).and_then(|k| Some((k, all.get(*k)?))) {
             Some((_, Stmt::Pass(_, make))) if let ([Stmt::Do(Expr::Call(c))], true) = (&make[..], by != 0) => format!("{name}({})", self.passed(c, false, 1)),
             Some((_, Stmt::Pass(_, make))) if let Some(c) = crate::passed::handed_back(make) => self.call(c),
@@ -1544,6 +1879,10 @@ impl<'a> Printer<'a> {
             } else if let Some(l) = self.structure_of(t, bytes) {
                 self.built = Some(l);
                 let on = self.full(l);
+                if self.shared_class(*k, t, makes.get(k).copied(), &on, bytes as i32 == self.layout(l).map_or(0, Layout::size)) {
+                    self.built = None;
+                    continue;
+                }
                 let _ = writeln!(self.out, "struct T{k} : {on} {{");
                 let more = bytes as i32 - self.layout(l).map_or(0, Layout::size);
                 if more > 0 {
@@ -1569,6 +1908,94 @@ impl<'a> Printer<'a> {
             self.built = None;
             self.out.push_str("};\n");
         }
+    }
+
+    /// Write an object's class as the program has it, when it has one that's made and ended so.
+    fn shared_class(&mut self, k: usize, t: &'a Thing, make: Option<&'a Vec<Stmt>>, on: &str, whole: bool) -> bool {
+        if !whole || matches!(t.at, Where::Placed(_)) || t.by == 0 && t.code.is_none() {
+            return false;
+        }
+        let from = self.out.len();
+        // One that's only ended here, or was made by a caller, is of whichever class ends so.
+        let begun = matches!(t.at, Where::Local(_)) || matches!(t.at, Where::Member(_)) && matches!(self.s.whole, Whole::Constructor(_));
+        let ended = make.is_none() && !begun;
+        let make = make.map_or(&[][..], |m| m);
+        let takes = self.taken(make);
+        self.maker(make, false);
+        let body = self.out.split_off(from);
+        self.destructor("", t);
+        let end = made::settled(&nearer(&self.out.split_off(from)));
+        let argument = match t.at {
+            Where::Param(v) => self.s.params.iter().position(|p| p.1 == Some(v)).map(|k| (self.s.entry, k as u32 + u32::from(self.s.member))),
+            _ => None,
+        };
+        let Some(name) = self.noted(on, end, &takes, (!ended).then_some(&body), make, argument, true) else { return false };
+        self.shared.insert(k, name);
+        if let Where::Param(v) = t.at {
+            self.is_object_of(v, on);
+        }
+        true
+    }
+
+    /// Take down how an object is made and ended, and write the program's class for it out, if
+    /// there is one.
+    #[expect(clippy::too_many_arguments, reason = "each says another thing of the object")]
+    fn noted(
+        &mut self,
+        on: &str,
+        end: String,
+        takes: &[(String, String, String)],
+        body: Option<&String>,
+        make: &[Stmt],
+        argument: Option<(u32, u32)>,
+        ends: bool,
+    ) -> Option<Shared> {
+        let list = takes.iter().map(|(t, n, _)| format!("{t} {n}")).collect::<Vec<_>>().join(", ");
+        let way = made::Way {
+            on: on.to_string(),
+            end,
+            takes: takes.iter().map(|t| t.0.clone()).collect::<Vec<_>>().join(", "),
+            make: body.map_or_else(String::new, |b| made::settled(&format!("({list})\n{{\n{}}}\n", nearer(b)))),
+        };
+        if made::is_apart(on) || [&way.end, &way.takes, &way.make].iter().any(|t| made::is_apart(t)) {
+            return None;
+        }
+        let given = make_consts(make, self.s);
+        self.notes.push(made::Note { way: way.clone(), given: given.into_iter().map(|(k, e)| (k, format!("{e:?}"))).collect(), argument });
+        let class = self.classes.class(&way)?;
+        let name = &class.name;
+        if !self.written.contains(name) {
+            self.written.insert(name.clone());
+            // The constructors that are used here go where that line is, once they're known.
+            let _ = writeln!(self.out, "struct {name} : {on} {{\n{}    {name}(const {name}&);\n    ~{name}();\n}};", Self::made_here(name));
+        }
+        if ends && self.written.insert(format!("~{name}")) {
+            let end = way.end.trim_start().replacen('~', &format!("~{name}"), 1);
+            let _ = writeln!(self.out, "inline {name}::{}", end.trim_end());
+        }
+        let mark = class.marked(&way);
+        let rest = match (&mark, way.make.strip_prefix('(')) {
+            (Some(m), Some(rest)) => format!("({m}*{}{rest}", if rest.starts_with(')') { "" } else { ", " }),
+            _ => way.make.clone(),
+        };
+        let definition = format!("__forceinline {name}::{name}{rest}");
+        if body.is_some() && self.written.insert(definition.clone()) {
+            let takes: Vec<String> = mark.iter().map(|m| format!("{m}*")).chain(Some(way.takes.clone()).filter(|t| !t.is_empty())).collect();
+            let takes = takes.join(", ");
+            self.name_types(&takes);
+            self.makes.entry(name.clone()).or_default().push_str(&format!("    {name}({takes});\n"));
+            self.out.push_str(&definition);
+        }
+        Some((name.clone(), mark))
+    }
+
+    fn made_here(name: &str) -> String {
+        format!("// {name}'s\n")
+    }
+
+    /// What the class of an object with a destructor is called.
+    fn thing_name(&self, k: usize) -> String {
+        self.shared.get(&k).map_or_else(|| format!("T{k}"), |s| s.0.clone())
     }
 
     fn bytes(&self, t: &Thing) -> u32 {
@@ -1653,12 +2080,28 @@ impl<'a> Printer<'a> {
         });
         let mut out = Vec::new();
         if outer {
-            out.push(("int".to_string(), "me".to_string(), if self.inside { "(int)self" } else { "(int)this" }.to_string()));
+            out.push(match self.outer_this() {
+                Some(l) => {
+                    let own = if self.inside { "self" } else { "this" };
+                    let given = if !self.inside && self.this() == Some(l) { own.to_string() } else { format!("({}){own}", self.star(l)) };
+                    (self.star(l), "me".to_string(), given)
+                }
+                None => ("int".to_string(), "me".to_string(), if self.inside { "(int)self" } else { "(int)this" }.to_string()),
+            });
         }
         for v in vars {
-            out.push((self.var_type(v), self.var(v), self.var(v)));
+            let given = match self.s.consts.get(&v) {
+                Some((_, Expr::Text(s, _))) => quoted(s, self.l.returns),
+                Some((_, e)) => self.e(e, 1),
+                None => self.var(v),
+            };
+            out.push((self.var_type(v), self.own_name(v), given));
         }
         for v in places {
+            if let Some(l) = self.outer_type(v) {
+                out.push((self.star(l), format!("p{v}"), self.ptr(&Expr::Local(v, 0), l, 0)));
+                continue;
+            }
             out.push(("int".to_string(), format!("p{v}"), self.e(&Expr::Local(v, 0), 1)));
         }
         out
@@ -1691,6 +2134,14 @@ impl<'a> Printer<'a> {
     }
 
     fn var(&self, v: usize) -> String {
+        // Outside a constructor there's nothing that takes it.
+        if let (Some((_, given)), false) = (self.s.consts.get(&v), self.making) {
+            return self.e(given, 11);
+        }
+        self.own_name(v)
+    }
+
+    fn own_name(&self, v: usize) -> String {
         let Some(s) = self.s.vars.get(v) else { return format!("v{v}") };
         if let Some(n) = self.place(v).and_then(|k| self.l.habits.names.get(k)) {
             return format!("v{n}");
@@ -1791,8 +2242,9 @@ impl<'a> Printer<'a> {
             .enumerate()
             .map(|(k, (t, v))| match v.and_then(|v| self.thing(v)) {
                 Some(n) => {
-                    self.named.borrow_mut().insert(format!("T{n}"));
-                    format!("T{n} a{}", k + 1)
+                    let name = self.thing_name(n);
+                    self.named.borrow_mut().insert(name.clone());
+                    format!("{name} a{}", k + 1)
                 }
                 None => {
                     let far = v.is_some_and(|v| s.far.contains(&v));
@@ -1862,7 +2314,7 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(self.out, "\nstruct C_{k:08x} {{\n    virtual void slot_0();\n    C_{k:08x}({});\n}};", self.takes(*k, &types, 1, false));
             }
             let below = s.things.iter().find(|t| s.table.is_some() && t.1.at == Where::Member(0)).map(|t| *t.0);
-            let on = base.as_ref().map(|b| format!(" : C_{:08x}", b.1)).or(below.map(|k| format!(" : T{k}"))).unwrap_or_default();
+            let on = base.as_ref().map(|b| format!(" : C_{:08x}", b.1)).or(below.map(|k| format!(" : {}", self.thing_name(k)))).unwrap_or_default();
             let _ = writeln!(self.out, "\nstruct {class}{on} {{");
             let mut parts: Vec<(i32, usize)> = s.things.iter().filter_map(|(k, t)| if let Where::Member(o) = t.at { Some((o, *k)) } else { None }).collect();
             parts.sort_unstable();
@@ -1901,7 +2353,7 @@ impl<'a> Printer<'a> {
                     continue;
                 }
                 if below != Some(*k) {
-                    let _ = writeln!(self.out, "    T{k} m{k};");
+                    let _ = writeln!(self.out, "    {} m{k};", self.thing_name(*k));
                 }
                 at = parts.get(n + 1).map_or(o + 4, |p| p.0);
             }
@@ -1910,15 +2362,21 @@ impl<'a> Printer<'a> {
             }
             if let Whole::Constructor(made) = &s.whole {
                 let first = base.as_ref().map(|(c, k)| format!("C_{k:08x}({})", self.passed(c, false, 1)));
+                // Parts nothing's done to make still say which constructor that is.
+                let bare = self.shared.iter().filter(|(k, s)| {
+                    s.1.is_some() && matches!(self.s.things.get(*k).map(|t| t.at), Some(Where::Member(_))) && !made.iter().any(|m| m.0 == **k)
+                });
+                let bare: Vec<String> = bare.map(|(k, s)| format!("m{k}({})", marked(s.1.as_ref(), String::new()))).collect();
                 let list: Vec<String> = first
                     .into_iter()
                     .chain(
                         made.iter()
                             .filter(|(k, _)| s.things.get(k).is_none_or(|t| t.many.is_none()))
-                            .map(|(k, m)| (k, self.pass(m)))
+                            .map(|(k, m)| (k, marked(self.shared.get(k).and_then(|s| s.1.as_ref()), self.pass(m))))
                             .filter(|m| !m.1.is_empty())
-                            .map(|(k, m)| format!("{}{k}({m})", if below == Some(*k) { "T" } else { "m" })),
+                            .map(|(k, m)| if below == Some(*k) { format!("{}({m})", self.thing_name(*k)) } else { format!("m{k}({m})") }),
                     )
+                    .chain(bare)
                     .collect();
                 let _ = writeln!(
                     self.out,
@@ -2097,7 +2555,7 @@ impl<'a> Printer<'a> {
             if matches!(self.thing(v), Some(k) if matches!(s.things[&k].at, Where::Local(_))) {
                 continue;
             }
-            let Some(slot) = s.vars.get(v) else { continue };
+            let Some(slot) = s.vars.get(v).filter(|_| !s.consts.contains_key(&v)) else { continue };
             let n = self.var(v);
             let _ = match slot.role {
                 Role::Param(_) => continue,
@@ -2350,7 +2808,7 @@ impl<'a> Printer<'a> {
                     Some(Where::Local(v)) => self.var(v),
                     _ => "o".to_string(),
                 };
-                let args = self.pass(make);
+                let args = marked(self.shared.get(k).and_then(|s| s.1.as_ref()), self.pass(make));
                 if self.s.things.get(k).is_some_and(|t| t.inline) {
                     let from = self.out.len();
                     self.body(body, depth + 1);
@@ -2360,17 +2818,24 @@ impl<'a> Printer<'a> {
                     // By its address, or a member of it.
                     let (alone, after) = (|c: char| c.is_ascii_alphanumeric() || c == '_', format!("{object}."));
                     if let Some(i) = text.match_indices(&after).map(|m| m.0).find(|i| !text[..*i].ends_with(alone)) {
-                        self.out.push_str(&format!("{}T{k}({args}){}", &text[..i], &text[i + object.len()..]));
+                        self.out.push_str(&format!("{}{}({args}){}", &text[..i], self.thing_name(*k), &text[i + object.len()..]));
                         self.line(depth, "}");
                         return;
                     }
                     if let Some(i) = text.match_indices(&name).map(|m| m.0).find(whole) {
-                        self.out.push_str(&format!("{}T{k}({args}).at(){}", &text[..i], &text[i + name.len()..]));
+                        let made = match self.shared.get(k) {
+                            Some((n, _)) => format!("&{n}({args})"),
+                            None => format!("T{k}({args}).at()"),
+                        };
+                        self.out.push_str(&format!("{}{made}{}", &text[..i], &text[i + name.len()..]));
                         self.line(depth, "}");
                         return;
                     }
                 }
-                self.line(depth + 1, &if args.is_empty() { format!("T{k} {object};") } else { format!("T{k} {object}({args});") });
+                self.line(
+                    depth + 1,
+                    &if args.is_empty() { format!("{} {object};", self.thing_name(*k)) } else { format!("{} {object}({args});", self.thing_name(*k)) },
+                );
                 self.body(body, depth + 1);
                 self.line(depth, "}");
             }
@@ -2479,9 +2944,30 @@ impl<'a> Printer<'a> {
             Some((s, own, None)) if own == t => s,
             Some((s, ..)) => format!("*({} *)&{s}", self.l.name(t)),
             None if self.l.short => self.at_short(t, a),
+            None if self.linked()
+                && let Some(s) = self.counted_off(t, a) =>
+            {
+                s
+            }
             None if !self.l.wide => format!("*({} *){}", self.l.name(t), self.loose(a)),
             None => format!("*({} *){}", self.l.name(t), self.away(a).unwrap_or_else(|| self.tight(a))),
         }
+    }
+
+    /// Memory so many of its own size from where a pointer points.
+    fn counted_off(&self, t: Ty, a: &Expr) -> Option<String> {
+        let Expr::Bin(Bin::Add, x, n) = a else { return None };
+        let size = i64::from(t.size());
+        let index = match &**n {
+            Expr::Num(n, _) if *n > 0 && n % size == 0 => (n / size).to_string(),
+            Expr::Bin(Bin::Mul, i, n) if **n == Expr::num(size) && self.ty(i).size() == 4 => self.e(i, 0),
+            Expr::Bin(Bin::Shl, i, n) if matches!(**n, Expr::Num(n @ 0..31, _) if 1i64 << n == size) && self.ty(i).size() == 4 => self.e(i, 0),
+            _ => return None,
+        };
+        if self.ty(x).size() != 4 || self.ty(x).is_float() {
+            return None;
+        }
+        Some(format!("(({} *){})[{index}]", self.l.name(t), self.loose(x)))
     }
 
     /// The type something has as it's declared.
@@ -2546,15 +3032,16 @@ impl<'a> Printer<'a> {
             Expr::This => wrap(if self.inside { "(int)self" } else { "(int)this" }.to_string(), 11),
             // A function in place that gives its address would have it made before what's around it.
             Expr::Made(_, c) => wrap(format!("(int)&{}", self.calling(c, true)), 11),
+            Expr::Outer if self.making && self.outer_this().is_some() => wrap("(int)me".to_string(), 11),
             Expr::Outer if self.making => "me".to_string(),
             Expr::Outer => wrap("(int)this".to_string(), 11),
             Expr::Passed(v, n, by) => self.handed(*v, *n, *by),
             Expr::Local(v, k) if self.making && !self.within.contains(v) => {
-                if *k == 0 {
-                    format!("p{v}")
-                } else {
-                    wrap(format!("p{v} + {k}"), 9)
+                if self.outer_type(*v).is_some() {
+                    let n = format!("(int)p{v}");
+                    return if *k == 0 { wrap(n, 11) } else { wrap(format!("{n} + {k}"), 9) };
                 }
+                if *k == 0 { format!("p{v}") } else { wrap(format!("p{v} + {k}"), 9) }
             }
             // Right after the last one that has a name.
             Expr::Local(v, k) if self.p.visual && self.s.vars.get(*v).is_some_and(|x| x.role == Role::Rest) => {
@@ -2726,6 +3213,7 @@ impl<'a> Printer<'a> {
                 _ => self.e(x, rank),
             },
             Expr::Call(c) => match &c.who {
+                Who::Then(_) if self.done_on(e).is_some() => wrap(format!("({word}){}", self.call(c)), 11),
                 Who::At { at, .. } if self.known(at).is_some_and(|k| k.gives_pointer()) || self.gives(*at, c.gives).is_some() => {
                     wrap(format!("({word}){}", self.call(c)), 11)
                 }
@@ -2788,19 +3276,27 @@ impl<'a> Printer<'a> {
                     (None, a) => self.as_type(a, known.takes(self.l.word().size()).get(k).copied().unwrap_or_else(|| self.arg_type(a))),
                 };
             }
-            if let (Who::At { at, .. }, false) = (&c.who, c.varargs)
+            if let (Who::At { at, .. } | Who::Import { at, .. }, false) = (&c.who, c.varargs)
                 && (!made || self.linked())
                 && !self.loose.contains(at)
                 && let Some(l) = self.arg(*at, if made { Self::counted(c, k) } else { k }, types.and_then(|t| t.get(k)).copied().unwrap_or(INT))
             {
                 return self.ptr(a, l, 0);
             }
+            // Those without a type go as what they are.
+            if c.varargs && k > from && self.linked() && self.slot_type(a) == Ty::Far {
+                return self.any_pointer(a);
+            }
             if let Some(t) = types.and_then(|t| t.get(k)) {
                 let t = if let (true, Who::At { at, .. }, false) = (made, &c.who, c.varargs) { self.made_takes(*at, c, k, *t) } else { *t };
                 return self.as_type(a, t);
             }
             match &c.who {
-                Who::Virtual(_) | Who::Pointer { .. } => self.as_type(a, self.arg_type(a)),
+                Who::Virtual(_) if made => self.as_type(a, self.arg_type(a)),
+                Who::Virtual(_) | Who::Pointer { .. } => match self.slot_type(a) {
+                    Ty::Far if !self.l.far => self.any_pointer(a),
+                    t => self.as_type(a, t),
+                },
                 Who::Named("strlen" | "strcmp" | "strcpy" | "strcat") => match a {
                     Expr::Text(s, _) if self.l.visual => quoted(s, self.l.returns),
                     a if self.l.visual && self.points(a).is_some_and(|l| self.star(l) == "char*") => self.ptr(a, self.points(a).unwrap_or(0), 0),
@@ -2858,6 +3354,9 @@ impl<'a> Printer<'a> {
             Who::Then(k) => {
                 let mut all = BTreeMap::new();
                 steps(&self.s.body, &mut all);
+                if let (Some((name, l)), Some(o)) = (self.done_as.get(k), c.args.first()) {
+                    return format!("{}{name}({})", Self::on(self.ptr(o, *l, 20)), all.get(k).map(|m| self.pass(m)).unwrap_or_default());
+                }
                 format!("{}then({})", me(format!("H{k}")), all.get(k).map(|m| self.pass(m)).unwrap_or_default())
             }
             Who::Import { at, .. } => format!("{}({})", self.import(*at), args(0)),
@@ -2867,12 +3366,12 @@ impl<'a> Printer<'a> {
                 format!("{}call({})", me(format!("W{n}")), args(1))
             }
             Who::Virtual(k) => {
-                let types: Vec<Ty> = c.args.iter().skip(1).map(|a| self.arg_type(a)).collect();
+                let types = self.slot_types(c, 1);
                 let n = self.tables.iter().position(|t| *t == (*k, types.clone(), c.gives)).unwrap_or(0);
                 format!("{}call({})", me(format!("V{n}")), args(1))
             }
             Who::Pointer { at, stdcall } => {
-                let types: Vec<Ty> = c.args.iter().map(|a| self.arg_type(a)).collect();
+                let types = self.slot_types(c, 0);
                 format!("(({} ({}*)({})){})({})", self.l.named(c.gives), how(false, *stdcall), self.l.list(&types, false), self.tight(at), args(0))
             }
             Who::Named(n) if crate::sums::HIGH.contains(n) => {

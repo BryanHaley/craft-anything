@@ -30,6 +30,8 @@ impl Objects {
     pub fn of(p: &Program, plain: &[Source], whole: &[Source]) -> Self {
         let mut out: BTreeMap<(u32, u32), Vec<i32>> = BTreeMap::new();
         let mut parts = BTreeSet::new();
+        // The room there is for each class's objects in others, where none stands by itself.
+        let mut gaps: BTreeMap<(u32, u32), i32> = BTreeMap::new();
         // An object may be read as two where something else is known of a part of it, or as one with
         // what's next to it, and a function of a base class works on larger ones.
         let mut sizes_of: BTreeMap<(u32, u32), BTreeMap<i32, u32>> = BTreeMap::new();
@@ -48,6 +50,22 @@ impl Objects {
                     Where::Member(at) if s.member && t.by != 0 => _ = parts.insert((s.entry, at, t.by)),
                     _ => {}
                 }
+            }
+            let mut within: Vec<(i32, u32)> = Vec::new();
+            for t in s.things.values().filter(|_| s.member) {
+                match (t.at, t.many) {
+                    (_, Some(m)) => {
+                        note((m.make, 0), m.size as i32);
+                        note((m.end, 0), m.size as i32);
+                    }
+                    (Where::Member(at), None) if t.by != 0 => within.push((at, t.by)),
+                    _ => {}
+                }
+            }
+            within.sort_unstable();
+            for n in within.windows(2).filter(|n| n[1].0 > n[0].0) {
+                let gap = n[1].0 - n[0].0;
+                gaps.entry((n[0].1, 0)).and_modify(|g| *g = gap.min(*g)).or_insert(gap);
             }
             each_expr(&s.body, &mut |e| {
                 let Expr::Call(c) = e else { return };
@@ -106,6 +124,11 @@ impl Objects {
                     _ => {}
                 }
             });
+        }
+        for (at, gap) in gaps {
+            if let std::collections::btree_map::Entry::Vacant(e) = sizes_of.entry(at) {
+                e.insert(BTreeMap::from([(gap, 1)]));
+            }
         }
         out.extend(sizes_of.into_iter().map(|(at, n)| {
             let all: u32 = n.values().sum();

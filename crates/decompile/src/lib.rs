@@ -133,7 +133,7 @@ pub struct Writer<'a> {
 impl<'a> Writer<'a> {
     pub fn new(s: &'a Studied) -> Self {
         let destructors = Destructors::of(s);
-        let types = types_of(s, &destructors);
+        let types = whole_types(s, &destructors);
         Self { s, destructors, types }
     }
 
@@ -146,6 +146,25 @@ impl<'a> Writer<'a> {
             Some((e, print::print(&self.s.program, &self.types, &x)))
         })
     }
+}
+
+/// The program's structures, with the classes of its objects.
+pub fn whole_types(s: &Studied, destructors: &Destructors) -> types::Types {
+    let mut types = types_of(s, destructors);
+    if s.program.visual && !s.program.object {
+        types.made = made_of(s, destructors, &types);
+    }
+    types
+}
+
+/// The classes of the program's objects, as its functions make and end them.
+pub fn made_of(s: &Studied, destructors: &Destructors, types: &types::Types) -> print::made::Made {
+    let sources = in_parallel(&s.list, |e, l| {
+        let mut x = source(s, e, l, destructors, CHOICES, true)?;
+        handed::apply(&mut x, &types.handed);
+        Some(x)
+    });
+    print::made::Made::of(&s.program, types, &sources, &language::VISUAL)
 }
 
 /// The program's structures, from the first draft of every function.

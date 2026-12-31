@@ -122,6 +122,12 @@ fn plain(c: &mut Code) -> u32 {
 }
 
 /// A last call with the function's own arguments is a jump, unless the function has more of them.
+/// Whether an object of a class with a destructor is declared, by the start of its name.
+fn has(s: &str, name: &str) -> bool {
+    let of = |l: &str| l.split_once(' ').is_some_and(|(class, n)| (class.starts_with("Made_") || class == "T0" || class == "T1") && n.starts_with(name));
+    s.lines().any(|l| of(l.trim()))
+}
+
 #[test]
 fn a_last_call_that_is_no_jump_leaves_an_argument_unread() {
     let mut c = Code::default();
@@ -592,7 +598,7 @@ fn what_was_made_before_the_object_is_passed_to_its_call() {
     // mov ecx, [esp+4]; mov fs:[0], ecx; add esp, 0x10; ret
     c.put(&[0x8b, 0x4c, 0x24, 4, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
     let s = c.source(f);
-    assert!(s.contains("T0().sub_00401030(sub_00401000())"), "{s}");
+    assert!(s.contains("Made_00401010().sub_00401030(sub_00401000())"), "{s}");
 }
 
 /// A function only tables have the address of gives back where it was told to put an object.
@@ -884,7 +890,7 @@ fn a_frame_nothing_uses_was_for_something_taken_out() {
     // mov dword [ecx+4], 1; mov eax, ecx; mov ecx, [esp]; mov fs:[0], ecx; add esp, 12; ret
     c.put(&[0xc7, 0x41, 4, 1, 0, 0, 0, 0x8b, 0xc1, 0x8b, 0x0c, 0x24, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 12, 0xc3]);
     let s = c.source(f);
-    assert!(s.contains("throw") && s.contains("T0 m0;"), "{s}");
+    assert!(s.contains("throw") && has(&s, "m0"), "{s}");
 }
 
 /// The state is stored from a register that's cleared on each of the ways that meet before it.
@@ -911,7 +917,7 @@ fn a_state_stored_from_a_register_is_known_where_ways_meet() {
     // mov ecx, [esp+8]; mov eax, esi; pop esi; mov fs:[0], ecx; add esp, 0x10; ret
     c.put(&[0x8b, 0x4c, 0x24, 8, 0x8b, 0xc6, 0x5e, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
     let s = c.source(f);
-    assert!(s.contains("T0 m0;"), "{s}");
+    assert!(has(&s, "m0"), "{s}");
 }
 
 /// The place of an object that's ended is the same one, though it was worked out on two ways.
@@ -935,7 +941,7 @@ fn an_object_ended_where_ways_meet_is_one() {
     c.put(&[0xc7, 0x44, 0x24, 0x0c, 0xff, 0xff, 0xff, 0xff]).call(gone);
     c.put(&[0x8b, 0x4c, 0x24, 4, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
     let s = c.source(f);
-    assert!(s.contains("T0 o0") && s.matches(&format!("sub_{gone:08x}();")).count() == 2, "{s}");
+    assert!(has(&s, "o0") && s.matches(&format!("sub_{gone:08x}();")).count() == 2, "{s}");
 }
 
 /// The last part's destructor, put where it ends, leaves the function on each of its ways.
@@ -964,7 +970,7 @@ fn a_last_part_ends_on_every_way_out() {
     // l: mov ecx, esi; call free; mov ecx, [esp+8]; pop esi; mov fs:[0], ecx; add esp, 0x10; ret
     c.put(&[0x8b, 0xce]).call(free).put(&[0x8b, 0x4c, 0x24, 8, 0x5e, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
     let s = c.source(f);
-    assert!(s.contains("T0 m0;") && s.contains(&format!("C_{f:08x}::~C_{f:08x}()")), "{s}");
+    assert!(has(&s, "m0") && s.contains(&format!("C_{f:08x}::~C_{f:08x}()")), "{s}");
 }
 
 /// A class with a table built on one with a destructor and a table of its own.
@@ -1037,7 +1043,7 @@ fn a_function_that_ends_one_part_ends_them_all() {
     // lea ecx, [esi+8]; mov byte [esp+0x10], 0; call gone; mov dword [esi], DATA;
     c.put(&[0x8d, 0x4e, 8, 0xc6, 0x44, 0x24, 0x10, 0]).call(gone).put(&[0xc7, 0x06]).put(&DATA.to_le_bytes()).put(&LEAVE);
     let s = c.source(f);
-    assert!(s.contains("T0 m0;") && s.contains("T1 m1;") && s.contains(&format!("::~C_{f:08x}()")), "{s}");
+    assert!(has(&s, "m0") && has(&s, "m1") && s.contains(&format!("::~C_{f:08x}()")), "{s}");
 }
 
 /// Two texts compared, with what follows written after each way it ends.
@@ -1090,8 +1096,8 @@ fn an_object_is_there_from_the_call_that_makes_it() {
         c.put(&[0x8d, 0x4c, 0x24, 4, 0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff]).call(gone).put(&LEAVE);
         let s = c.source(f);
         // Through what the call gave back it's a temporary, which works on itself.
-        let object = if before.len() == 2 { "&C_00401010())->then()" } else { "T0 o" };
-        assert!(s.contains(object) && !s.contains("// State"), "{s}");
+        let object = before.len() == 2 && s.contains("&C_00401010())->then_1()");
+        assert!((object || before.len() != 2 && has(&s, "o")) && !s.contains("// State"), "{s}");
     }
 }
 
@@ -1126,7 +1132,7 @@ fn a_destructor_in_the_functions_own_code_is_found() {
     rest(&mut c);
     c.put(&LEAVE);
     let s = c.source(f);
-    assert!(s.contains("T0 m0;") && s.contains(&format!("::~C_{f:08x}()")), "{s}");
+    assert!(has(&s, "m0") && s.contains(&format!("::~C_{f:08x}()")), "{s}");
 
     // add ecx, 4; jmp work
     let gone = c.function();
@@ -1139,7 +1145,7 @@ fn a_destructor_in_the_functions_own_code_is_found() {
     // add esi, 4; mov ecx, esi; mov dword [esp+0x10], -1; call work;
     c.put(&[0x83, 0xc6, 4, 0x8b, 0xce, 0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff]).call(work).put(&LEAVE);
     let s = c.source(f);
-    assert!(s.contains("T0 m0;") && s.contains(&format!("::~C_{f:08x}()")), "{s}");
+    assert!(has(&s, "m0") && s.contains(&format!("::~C_{f:08x}()")), "{s}");
 }
 
 /// An object's end noted once before a test is on both ways from there, and an end that shares
@@ -1179,7 +1185,7 @@ fn an_end_the_compiler_moved_or_shared_is_found() {
     // xor eax, eax
     c.put(&[0x33, 0xc0]).put(&LEAVE);
     let s = c.source(f);
-    assert!(s.contains("T0 o") && !s.contains("// State"), "{s}");
+    assert!(has(&s, "o") && !s.contains("// State"), "{s}");
 
     let f = c.framed(vec![(-1, end)]);
     // push ecx; push esi; mov esi, ecx; cmp dword [DATA], 0; je on; mov ecx, esi; jmp last;
@@ -1190,7 +1196,7 @@ fn an_end_the_compiler_moved_or_shared_is_found() {
     inside(&mut c);
     c.put(&LEAVE);
     let s = c.source(f);
-    assert!(s.contains("T0 o") && !s.contains("// State"), "{s}");
+    assert!(has(&s, "o") && !s.contains("// State"), "{s}");
 }
 
 /// What's passed on was moved on in the register it was loaded over itself in: a variable was.
@@ -1518,7 +1524,7 @@ fn parts_are_known_without_their_states() {
     let s = c.source(0x401080);
     // template<class T> struct P { P() { p = get(sizeof(T)); memset(p, 0, sizeof(T)); p->n = 1; p->c = 1; } ~P(); }; struct H { P<X> x; P<Y> y; };
     let (parts, body) = s.split_once("struct C_00401080").unwrap_or_default();
-    assert!(parts.contains("T0() {") && parts.contains("sub_00401120(36)") && body.contains("sub_00401120(24)"), "{s}");
+    assert!(parts.contains("Made_00401130::Made_00401130()") && parts.contains("sub_00401120(36)") && body.contains("sub_00401120(24)"), "{s}");
     assert!(!body.contains("sub_00401120(36)") && body.contains("if (0) throw 0;"), "{s}");
 }
 
@@ -1595,8 +1601,8 @@ fn a_temporary_is_used_through_itself() {
     c.guards.insert(0x4010e8, ExceptionTable { unwind: vec![(-1, 0x4010e0)], ..ExceptionTable::default() });
     let s = c.source(0x401060);
     // void say(int a) { if (a) Log3(4).all(a); }, with all() { put(a); put(now()); end(2); }
-    let (inner, outer) = s.split_once("->then(").unwrap_or_default();
-    assert!(inner.contains("then(int a1)") && inner.contains("sub_00401140(2)") && outer.starts_with("a1)"), "{s}");
+    let (inner, outer) = s.split_once(")->then_1(").unwrap_or_default();
+    assert!(inner.contains("then_1(int a0)") && inner.contains("sub_00401140(2)") && outer.starts_with("a1)"), "{s}");
 }
 
 /// Two ways that end with an object each share the destructor's call; each has it back.
@@ -1633,7 +1639,7 @@ fn a_new_object_has_what_was_put_in_it() {
     // The compiler has it in ecx too when the object is there, and goes on with that.
     // Str s(a); if (same(s.p[3], 5)) s.add(6); return find(s.p[3]);
     let (make, body) = s.split_once("Class_00401020::").or_else(|| s.split_once("int sub_00401020(")).unwrap_or_default();
-    assert!(make.contains("__forceinline T0(") && make.contains("!= &DAT_00409000"), "{s}");
+    assert!(make.contains("__forceinline Made_004010e0::Made_004010e0(") && make.contains("!= &DAT_00409000"), "{s}");
     assert!(!body.contains("DAT_00409000") && !s.contains("// State"), "{s}");
 }
 
@@ -1760,7 +1766,7 @@ fn an_object_passed_on_is_made_first() {
     c.guards.insert(0x401128, ExceptionTable { unwind: vec![(-1, 0x401120)], ..ExceptionTable::default() });
     let s = c.source(0x4010a0);
     // for (int i = 0; i < n; i++) { Str s = at(i); put(s); }
-    assert!(s.contains("T0 o") && !s.contains("// State"), "{s}");
+    assert!(has(&s, "o") && !s.contains("// State"), "{s}");
 }
 
 /// A string that's known is compared in bytes by `strcmp`, where `memcmp` takes words.
@@ -1966,7 +1972,7 @@ fn the_object_of_a_passed_result_is_read_in_place() {
     // Log("f", 3).add(in->name().quoted(..)).add(sort().quoted(..)).send(1);
     let chain = s.lines().find(|l| l.contains("sub_00401400(1)")).unwrap_or_default();
     assert_eq!(chain.matches("sub_004013f0(").count(), 2, "{s}");
-    assert!(chain.contains("(int)this + 8"), "{s}");
+    assert!(chain.contains("this)->field_8"), "{s}");
 }
 
 /// A place in a list worked out before a call and used after it was kept in the source.
@@ -2231,7 +2237,7 @@ fn how_many_a_global_array_has_is_in_it() {
     let s = c.source_as(0x4012d0, ACCESSORS);
     // for (i = 0; i < all.n; i++) if (all.at(i)->x == k) return (int)all.at(i);
     let rest = s.rsplit_once("\nint ").unwrap_or_default().1;
-    assert!(rest.contains("->then(") && rest.contains("DAT_00409040") && !rest.contains("DAT_00409044"), "{s}");
+    assert!(rest.contains(".then_1(") && rest.contains("DAT_00409040") && !rest.contains("DAT_00409044"), "{s}");
 }
 
 /// A result turned round on every way out, a constant too, is another function's, put in place.

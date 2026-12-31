@@ -128,7 +128,7 @@ type Calls = BTreeMap<u32, Vec<u32>>;
 /// sources put together are good ones.
 pub fn fronted(s: &Split, entries: &[u32]) -> Vec<(u32, Result<Score, String>)> {
     let destructors = Destructors::of(s);
-    let types = crate::types_of(s, &destructors);
+    let types = crate::whole_types(s, &destructors);
     let (inner, _, known) = callees(s, entries, &destructors, &types);
     let callers: Vec<u32> = entries.iter().copied().filter(|e| inner.get(e).is_some_and(|l| !l.is_empty())).collect();
     let made = in_parallel(&callers, |e, l| {
@@ -431,7 +431,7 @@ fn readings() -> Vec<(Choices, bool)> {
 pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, usize, usize) -> bool) -> Vec<Found> {
     let start = Instant::now();
     let destructors = Destructors::of(s);
-    let types = crate::types_of(s, &destructors);
+    let types = crate::whole_types(s, &destructors);
     let drafts = in_parallel(entries, |e, l| {
         let mut seen = HashSet::new();
         let mut all = Vec::new();

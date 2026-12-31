@@ -8,7 +8,7 @@
 
 use super::permuter::{self, Hooks, QuickScore, Rng};
 use super::small_model::{self as smm, Built, SmallModel, Split};
-use super::stages::{Line, NAMING_BYTES, fence_of, on_all, talk};
+use super::stages::{Line, NAMING_BYTES, TALKS, fence_of, on_all, talk};
 use super::*;
 use crate::model::{Effort, Stop};
 use craft_anything_engine::tool::{Ctx, Effects, Requires, ToolSpec, Toolset, parse_params, schema_of};
@@ -221,6 +221,7 @@ impl Worker {
         let stop = Stop::for_tool(self.stop.clone());
         let cancel = self.stop.clone();
         let (say, spent) = self.told_to(small);
+        let talks = ws.root.join(TALKS);
         let (done, error) = on_all(small, &jobs, &|_, slot, level, job: &Vec<&Rough>| {
             let mut taken: BTreeMap<u64, Taken> = BTreeMap::new();
             let mut less: BTreeMap<u64, (String, Graded)> = BTreeMap::new();
@@ -236,46 +237,54 @@ impl Worker {
                 }
             }
             let mut open: BTreeSet<u64> = job.iter().map(|r| r.entry).collect();
-            talk(slot, level.or(Some(Effort::Low)), WRITING, ask, WRITING_ANSWERS, &Line { stop: &stop, say: &say, spent: &spent }, &mut |text| {
-                let Some(code) = smm::code_block(text) else {
-                    return Ok(Some("There was no source in that answer. Give the functions in one fenced block.".into()));
-                };
-                let given = texts_in(&code, job);
-                let mut wrong = Vec::new();
-                let asked = open.clone();
-                for r in job.iter().filter(|r| asked.contains(&r.entry)) {
-                    let Some(text) = given.get(&r.entry) else {
-                        wrong.push(format!("{} isn't there", r.symbol));
-                        continue;
+            talk(
+                slot,
+                level.or(Some(Effort::Low)),
+                WRITING,
+                ask,
+                WRITING_ANSWERS,
+                &Line { stop: &stop, say: &say, kept: &talks, spent: &spent },
+                &mut |text| {
+                    let Some(code) = smm::code_block(text) else {
+                        return Ok(Some("There was no source in that answer. Give the functions in one fenced block.".into()));
                     };
-                    match judge(l, &now, r, &was, text.clone())? {
-                        Came::Kept(t) => {
-                            open.remove(&r.entry);
-                            less.remove(&r.entry);
-                            taken.insert(r.entry, t);
-                        }
-                        Came::No => _ = open.remove(&r.entry),
-                        Came::Less(g) => {
-                            let before = &was.graded[&r.entry];
-                            let better = less.get(&r.entry).is_none_or(|(_, b)| g.matched > b.matched);
-                            if before.exact {
-                                wrong.push(format!(
+                    let given = texts_in(&code, job);
+                    let mut wrong = Vec::new();
+                    let asked = open.clone();
+                    for r in job.iter().filter(|r| asked.contains(&r.entry)) {
+                        let Some(text) = given.get(&r.entry) else {
+                            wrong.push(format!("{} isn't there", r.symbol));
+                            continue;
+                        };
+                        match judge(l, &now, r, &was, text.clone())? {
+                            Came::Kept(t) => {
+                                open.remove(&r.entry);
+                                less.remove(&r.entry);
+                                taken.insert(r.entry, t);
+                            }
+                            Came::No => _ = open.remove(&r.entry),
+                            Came::Less(g) => {
+                                let before = &was.graded[&r.entry];
+                                let better = less.get(&r.entry).is_none_or(|(_, b)| g.matched > b.matched);
+                                if before.exact {
+                                    wrong.push(format!(
                                     "{} compiled to exactly the original's instructions and no longer does ({} of {} now): say it in a way nearer to how it was, with what reads better kept",
                                     r.symbol, g.matched, g.out_of
                                 ));
-                            } else {
-                                open.remove(&r.entry);
+                                } else {
+                                    open.remove(&r.entry);
+                                }
+                                if better {
+                                    less.insert(r.entry, (text.clone(), g));
+                                }
                             }
-                            if better {
-                                less.insert(r.entry, (text.clone(), g));
-                            }
+                            Came::Wrong(why) => wrong.push(why),
                         }
-                        Came::Wrong(why) => wrong.push(why),
                     }
-                }
-                Ok((!wrong.is_empty())
-                    .then(|| format!("Not taken:\n- {}\n\nGive only these again, whole, in one block. The others are taken.", wrong.join("\n- "))))
-            })?;
+                    Ok((!wrong.is_empty())
+                        .then(|| format!("Not taken:\n- {}\n\nGive only these again, whole, in one block. The others are taken.", wrong.join("\n- "))))
+                },
+            )?;
             for r in job {
                 let Some((text, g)) = less.get(&r.entry).filter(|_| !taken.contains_key(&r.entry)) else { continue };
                 let (before, old, new) = (&was.graded[&r.entry], reads(r, &r.text), reads(r, text));

@@ -863,15 +863,22 @@ pub fn made_up(text: &str, language: &Language) -> Vec<String> {
     let from_number = |w: &str| {
         let after = |p: &str| w.strip_prefix(p);
         ["sub_", "DAT_", "FUN_"].iter().any(|p| after(p).is_some_and(|r| hex(r, 4)))
-            || ["Class_", "Data_", "C_", "R_"].iter().any(|p| after(p).is_some_and(|r| hex(r.split('_').next().unwrap_or_default(), 8)))
+            || ["Class_", "Data_", "Made_", "MadeData_", "C_", "R_"].iter().any(|p| after(p).is_some_and(|r| hex(r.split('_').next().unwrap_or_default(), 8)))
             || (w.len() > 9 && w.as_bytes()[1] == b'_' && w.starts_with(|c: char| "EHKNPSTVW".contains(c)) && hex(w[2..].split('_').next().unwrap_or_default(), 8))
             || w.strip_prefix("Local_").is_some_and(|r| hex(r.split('_').next().unwrap_or_default(), 8))
             || after("field_").is_some_and(|r| hex(r, 1))
             // What stands in for a piece of code or a type nobody has named: `T0`, `P1_0`, `S12`.
             || (w.len() >= 2 && w.starts_with(|c: char| "EHKPTVW".contains(c)) && w[1..].split('_').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
-            || (w.len() >= 2 && w.starts_with(|c: char| "acdfiosuS".contains(c)) && w[1..].chars().all(|c| c.is_ascii_digit()))
+            || after("Way").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            || is_variable(w)
+            || (w.len() >= 2 && w.starts_with('S') && w[1..].chars().all(|c| c.is_ascii_digit()))
     };
     words_of(text, language).into_iter().filter(|w| from_number(w)).collect()
+}
+
+/// Whether a word is a decompiler's name for a parameter or a variable: `a1`, `i2`.
+pub fn is_variable(w: &str) -> bool {
+    w.len() >= 2 && w.starts_with(|c: char| "acdfiosu".contains(c)) && w[1..].chars().all(|c| c.is_ascii_digit())
 }
 
 /// `text` with the words at `at` replaced.

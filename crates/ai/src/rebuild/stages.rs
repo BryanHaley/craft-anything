@@ -20,6 +20,8 @@ use craft_anything_engine::tools::reasm_tools::whole_files::FILES_TOOL;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering as Order};
 
+/// Where the conversations of the steps are kept, in the project.
+pub(super) const TALKS: &str = "talks";
 /// Answers a function's tests get to be written in, before what was written is taken as it is.
 const TEST_ANSWERS: u32 = 5;
 /// How much of the original's code a function's tests are asked to run.
@@ -51,6 +53,8 @@ const NAMING: &str = "You give names to the parts of a program that was rebuilt 
 pub(super) struct Line<'a> {
     pub stop: &'a Stop,
     pub say: &'a (dyn Fn(String) + Sync),
+    /// Where what's said is kept.
+    pub kept: &'a Path,
     pub spent: &'a (dyn Fn(&Usage, &str, bool) + Sync),
 }
 
@@ -65,8 +69,16 @@ pub(super) fn talk(
     line: &Line<'_>,
     judge: &mut dyn FnMut(&str) -> Result<Option<String>, ToolError>,
 ) -> Result<bool, ToolError> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let mut messages = vec![Msg::user_text(&first)];
     let name = slot.name.clone();
+    let log = line.kept.join(format!("{}-{}.md", craft_anything_engine::inbox::now_ms(), NEXT.fetch_add(1, Order::Relaxed)));
+    let mut said = format!("# Asked\n\n{first}\n");
+    let keep = |said: &str| {
+        // Only for whoever wants to read it.
+        let _ = std::fs::create_dir_all(line.kept).and_then(|()| std::fs::write(&log, said));
+    };
+    keep(&said);
     for _ in 0..answers {
         let own = slot.model.keeps_thinking_level();
         let request = TurnRequest {
@@ -78,12 +90,17 @@ pub(super) fn talk(
             reasoning: level,
         };
         let wait = smm::Wait { name: &name, stall: slot.stall.unwrap_or(crate::agent::STALL_LIMIT), say: line.say };
+        let began = Instant::now();
         let Some((r, _)) = smm::ask(slot.model.as_mut(), &request, line.stop, &wait, None)? else { return Ok(false) };
         (line.spent)(&r.usage, &r.model, slot.local);
         let text = r.message.text();
+        said.push_str(&format!("\n# Answered in {} s, {} tokens\n\n{text}\n", began.elapsed().as_secs(), r.usage.output_tokens));
+        keep(&said);
         let told =
             if text.trim().is_empty() { Some("That answer had nothing in it. Answer with only the block asked for.".to_string()) } else { judge(&text)? };
         let Some(told) = told else { return Ok(true) };
+        said.push_str(&format!("\n# Told\n\n{told}\n"));
+        keep(&said);
         messages.push(r.message);
         messages.push(Msg::user_text(&told));
     }
@@ -589,7 +606,8 @@ impl Worker {
         );
         let stop = Stop::for_tool(self.stop.clone());
         let (say, spent) = self.told_to(small);
-        let line = Line { stop: &stop, say: &say, spent: &spent };
+        let talks = ws.root.join(TALKS);
+        let line = Line { stop: &stop, say: &say, kept: &talks, spent: &spent };
         let level = small.level;
         let answers = small.attempts;
         let mended = talk(&mut small.slot, level, REPAIR, first, answers, &line, &mut |text| {
@@ -669,6 +687,7 @@ impl Worker {
         }
         let stop = Stop::for_tool(self.stop.clone());
         let (say, spent) = self.told_to(small);
+        let talks = ws.root.join(TALKS);
         let answers = small.attempts;
         let cancel = self.stop.clone();
         let base = split.folder.clone();
@@ -682,7 +701,7 @@ impl Worker {
                 engines[lane].call(tool, params, CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted).with_cancel(cancel.clone()))
             };
             let b = Bench { call: &call, folder, module: &split.module, answers };
-            let mut own = mend(slot, level, &b, &Draft { source, ..d.clone() }, &Line { stop: &stop, say: &say, spent: &spent })?;
+            let mut own = mend(slot, level, &b, &Draft { source, ..d.clone() }, &Line { stop: &stop, say: &say, kept: &talks, spent: &spent })?;
             own.draft = d.clone();
             Ok(own)
         });
@@ -918,9 +937,10 @@ impl Worker {
         let note = smm::small_model_note(ws).map(|n| format!("\n\nThe person's note: {n}")).unwrap_or_default();
         let stop = Stop::for_tool(self.stop.clone());
         let (say, spent) = self.told_to(small);
+        let talks = ws.root.join(TALKS);
         let (done, error) = on_all(small, &jobs, &|_, slot, level, job: &&st::Rough| {
             let mut given = None;
-            talk(slot, level, READABLE, readable_text(job, &shared) + &note, 2, &Line { stop: &stop, say: &say, spent: &spent }, &mut |text| {
+            talk(slot, level, READABLE, readable_text(job, &shared) + &note, 2, &Line { stop: &stop, say: &say, kept: &talks, spent: &spent }, &mut |text| {
                 Ok(match rewritten(text, job) {
                     Ok(code) => {
                         given = Some(code);
@@ -1218,13 +1238,13 @@ impl Worker {
     fn name(&mut self, ws: &Workspace, small: &mut SmallModel, split: &Split, s: &mut Stages) -> Result<String, ToolError> {
         let folder = split.folder.clone();
         let mut left: Vec<st::Unnamed> =
-            st::unnamed(&folder).into_iter().filter(|u| s.works_on(u.entry) && s.sessions.get(&key(u.entry)).copied().unwrap_or(0) < NAMING_SESSIONS).collect();
+            unnamed(&folder).into_iter().filter(|u| s.works_on(u.entry) && s.sessions.get(&key(u.entry)).copied().unwrap_or(0) < NAMING_SESSIONS).collect();
         // A file's functions together, those that had fewer turns first.
         left.sort_by_cached_key(|u| (s.sessions.get(&key(u.entry)).copied().unwrap_or(0), u.file.clone(), u.entry));
         if left.is_empty() {
             s.named = true;
             s.sessions.clear();
-            let more: Vec<st::Unnamed> = st::unnamed(&folder).into_iter().filter(|u| s.works_on(u.entry)).collect();
+            let more: Vec<st::Unnamed> = unnamed(&folder).into_iter().filter(|u| s.works_on(u.entry)).collect();
             let rest: BTreeSet<&String> = more.iter().flat_map(|u| &u.left).collect();
             return Ok(format!("{}: every function has been named; {} made-up names are left that nobody could tell a meaning for", split.module, rest.len()));
         }
@@ -1248,10 +1268,11 @@ impl Worker {
         let note = smm::small_model_note(ws).map(|n| format!("\n\nThe person's note: {n}")).unwrap_or_default();
         let stop = Stop::for_tool(self.stop.clone());
         let (say, spent) = self.told_to(small);
+        let talks = ws.root.join(TALKS);
         let (done, error) = on_all(small, &jobs, &|_, slot, level, job: &Vec<&st::Unnamed>| {
             let mut given = Value::Null;
             let first = naming_text(&split.module, job, &shared) + &note;
-            talk(slot, level.or(Some(Effort::Low)), NAMING, first, 2, &Line { stop: &stop, say: &say, spent: &spent }, &mut |text| {
+            talk(slot, level.or(Some(Effort::Low)), NAMING, first, 2, &Line { stop: &stop, say: &say, kept: &talks, spent: &spent }, &mut |text| {
                 Ok(match json_in(text).filter(Value::is_object) {
                     Some(v) => {
                         given = v;
@@ -1375,6 +1396,19 @@ impl Worker {
     }
 }
 
+/// The functions with made-up names left to give a real one. Where whole files are written again,
+/// a function's own variables are named then.
+fn unnamed(folder: &Path) -> Vec<st::Unnamed> {
+    let mut out = st::unnamed(folder);
+    if light::of(folder).is_some() {
+        for u in &mut out {
+            u.left.retain(|n| !tidy::is_variable(n));
+        }
+        out.retain(|u| !u.left.is_empty());
+    }
+    out
+}
+
 /// What a naming request shows: a few functions whole, and what is known of the types they use.
 fn naming_text(module: &str, job: &[&st::Unnamed], shared: &str) -> String {
     let left: BTreeSet<&String> = job.iter().flat_map(|u| &u.left).collect();
@@ -1389,10 +1423,14 @@ fn naming_text(module: &str, job: &[&st::Unnamed], shared: &str) -> String {
         .collect();
     let file = job.first().map(|u| u.file.as_str()).filter(|f| tidy::is_made_up_file(f));
     let extension = file.and_then(|f| f.rsplit('.').next()).unwrap_or_default();
+    // With none of them in the lists, a function's own variables aren't asked for.
+    let own = left.iter().any(|n| tidy::is_variable(n));
+    let locals = if own { ", \"locals\": {\"0x401000\": {\"a1\": \"seconds\", \"i2\": \"next\"}}" } else { "" };
+    let of_locals = if own { " locals: parameters and variables, by the function's address." } else { " Leave out parameters and variables." };
     let asked = if file.is_some() { format!(", \"file\": \"Fire.{extension}\"") } else { String::new() };
     let last = if file.is_some() { "\n- file: what their source file should be called, for its subject." } else { "" };
     format!(
-        "These functions of {module} still have names made up from addresses and numbers.\n\nWhat the program declares of them:\n{}\n{functions}\nGive each made-up name a real one. Answer with one ```json block:\n{{\"names\": {{\"sub_00401000\": \"Fire_Spread\", \"Class_00402000\": \"Fire\", \"DAT_00502b04\": \"g_spreadRate\"}}, \"members\": {{\"Class_00402000\": {{\"field_4\": \"heat\"}}}}, \"locals\": {{\"0x401000\": {{\"a1\": \"seconds\", \"i2\": \"next\"}}}}{asked}}}\n- names: functions, types and data, which the whole program shares. A name must not be used for two things anywhere, so make a function's say what it is of (Fire_Spread, not Update).\n- members: by the type that has them, under its name above. locals: parameters and variables, by the function's address.\n- Follow the names already given. Use the text and the calls in the code to tell what things are. Name a thing whose meaning you can't tell for how it's used: every made-up name in the lists needs one.{last}",
+        "These functions of {module} still have names made up from addresses and numbers.\n\nWhat the program declares of them:\n{}\n{functions}\nGive each made-up name a real one. Answer with one ```json block:\n{{\"names\": {{\"sub_00401000\": \"Fire_Spread\", \"Class_00402000\": \"Fire\", \"DAT_00502b04\": \"g_spreadRate\"}}, \"members\": {{\"Class_00402000\": {{\"field_4\": \"heat\"}}}}{locals}{asked}}}\n- names: functions, types and data, which the whole program shares. A name must not be used for two things anywhere, so make a function's say what it is of (Fire_Spread, not Update).\n- members: by the type that has them, under its name above.{of_locals}\n- Follow the names already given. Use the text and the calls in the code to tell what things are. Name a thing whose meaning you can't tell for how it's used: every made-up name in the lists needs one.{last}",
         smm::cut(&types, NAMING_BYTES)
     )
 }
@@ -1494,7 +1532,9 @@ mod tests {
     fn a_model_is_told_what_is_wrong_until_an_answer_is_taken() {
         let (mut s, heard) = slot(&["no block", "```json\n{\"returns\": \"int32\"}\n```", "never asked for"]);
         let stop = Stop::default();
-        let line = Line { stop: &stop, say: &|_| {}, spent: &|_, _, _| {} };
+        let kept = tempfile::tempdir().unwrap();
+        let talks = kept.path();
+        let line = Line { stop: &stop, say: &|_| {}, kept: talks, spent: &|_, _, _| {} };
         let taken = talk(&mut s, None, REPAIR, "first".into(), 3, &line, &mut |t| Ok(json_in(t).is_none().then(|| "not JSON".to_string()))).unwrap();
         assert!(taken);
         assert_eq!(*heard.lock().unwrap(), ["first", "not JSON"]);
@@ -1546,8 +1586,10 @@ mod tests {
         };
         let stop = Stop::default();
         let jobs = [1, 2, 3];
+        let kept = tempfile::tempdir().unwrap();
+        let talks = kept.path();
         let (done, error) = on_all(&mut small, &jobs, &|_, slot, level, _: &i32| {
-            talk(slot, level, NAMING, "name it".into(), 1, &Line { stop: &stop, say: &|_| {}, spent: &|_, _, _| {} }, &mut |_| Ok(None))
+            talk(slot, level, NAMING, "name it".into(), 1, &Line { stop: &stop, say: &|_| {}, kept: talks, spent: &|_, _, _| {} }, &mut |_| Ok(None))
         });
         assert!(error.is_none(), "the worker has credit: {error:?}");
         assert!(done.len() >= 2 && small.out == [0].into(), "what the lead had taken waits for the next round: {} done", done.len());

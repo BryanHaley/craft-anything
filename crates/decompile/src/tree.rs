@@ -451,6 +451,9 @@ pub struct Source {
     pub mirrored: Vec<Var>,
     /// States whose objects are left as plain code, and why.
     pub left: Vec<(usize, &'static str)>,
+    /// Constants that variables stand for in what makes an object, each with its number
+    /// ([`crate::print::made`]).
+    pub consts: BTreeMap<Var, (usize, Expr)>,
     /// Labels something jumps to.
     pub notes: BTreeMap<u32, String>,
 }

@@ -246,7 +246,7 @@ impl Graph {
 const WHOLE: u32 = 64;
 
 /// Whether an expression is how far into an array something is: a number of whole elements.
-fn scaled(e: &Expr) -> bool {
+pub fn scaled(e: &Expr) -> bool {
     match e {
         Expr::Cast(t, x) => !t.is_float() && scaled(x),
         Expr::Bin(Bin::Mul, _, n) => matches!(**n, Expr::Num(3.., _)),
@@ -274,7 +274,7 @@ pub fn slots(p: &Program, at: u32) -> Vec<u32> {
 }
 
 /// An address as a place and a distance from it.
-fn apart(e: &Expr) -> (&Expr, i32) {
+pub fn apart(e: &Expr) -> (&Expr, i32) {
     if let Expr::Bin(o @ (Bin::Add | Bin::Sub), a, b) = e
         && let Expr::Num(k, _) = &**b
     {
@@ -446,6 +446,8 @@ pub struct Types {
     of_class: Vec<usize>,
     /// How many arguments each function takes, without the object.
     pub takes: BTreeMap<u32, usize>,
+    /// The classes of its objects with destructors.
+    pub made: crate::print::made::Made,
 }
 
 impl Types {
@@ -1208,6 +1210,7 @@ impl Types {
             Expr::Var(v) => vars.get(v).copied(),
             Expr::Local(v, 0) if matches!(s.vars.get(*v)?.role, Role::Object(_)) => vars.get(v).copied(),
             Expr::This => vars.get(&THIS).map_or_else(|| self.class(s.entry), |l| Some(*l).filter(|l| *l != THIS)),
+            Expr::Outer => self.class(s.entry),
             Expr::Global(a) => self.globals.get(a).copied(),
             Expr::Cast(t, x) if t.size() == self.word && !t.is_float() => self.points(x, s, vars, more),
             Expr::Bin(Bin::Add, x, y) if scaled(y) => self.points(x, s, vars, more),
@@ -1256,6 +1259,22 @@ impl Types {
             return Some((self.points(&Expr::Local(*v, 0), s, vars, more)?, j + k));
         }
         Some((self.points(x, s, vars, more)?, k))
+    }
+
+    /// A word that nothing's known of in a structure of so many bytes, by its name there.
+    pub fn unknown(&self, l: usize, more: &[Layout], at: i32, most: Option<i32>) -> Option<String> {
+        let x = self.layout(l, more).filter(|x| x.plain.is_none() && x.class.is_none())?;
+        if let Some((k, (to, size))) = x.parts.range(..=at).next_back()
+            && at < k + size
+        {
+            return Some(format!("field_{k:x}.{}", self.unknown(*to, more, at - k, Some(*size))?));
+        }
+        let ends = |k: &i32, f: &Field| k + f.ty.bytes(self.short) as i32;
+        let before = x.fields.range(..=at).next_back().map_or(0, |(k, f)| ends(k, f)).max(x.parts.range(..=at).next_back().map_or(0, |(k, p)| k + p.1));
+        let next = x.fields.range(at + 1..).next().map(|f| *f.0).into_iter().chain(x.parts.range(at + 1..).next().map(|p| *p.0)).min();
+        let next = next.or(most.or(x.room))?;
+        let from = (before + 3) / 4 * 4;
+        (at % 4 == 0 && from <= at && at + 4 <= next && most.is_none_or(|m| at + 4 <= m)).then(|| format!("unknown_{from:x}[{}]", (at - from) / 4))
     }
 
     pub fn layout<'a>(&'a self, l: usize, more: &'a [Layout]) -> Option<&'a Layout> {
