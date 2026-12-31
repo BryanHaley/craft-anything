@@ -622,7 +622,8 @@ impl Shapes {
             let mut pops = None;
             for i in c {
                 match i.flow_control() {
-                    FlowControl::Return => pops = Some(if i.op_count() > 0 { u32::from(i.immediate16()) } else { 0 }),
+                    // What catches has a return of its own, which takes nothing off.
+                    FlowControl::Return => pops = pops.max(Some(if i.op_count() > 0 { u32::from(i.immediate16()) } else { 0 })),
                     FlowControl::UnconditionalBranch => {
                         let f = &p.functions[e];
                         if i.near_branch32() < f.entry || i.near_branch32() >= f.end {
@@ -814,7 +815,9 @@ impl Shapes {
                             let left = st.words.iter().rev().take_while(|w| **w == Word::Taken).count();
                             st.words.iter_mut().rev().take(left).for_each(|w| *w = Word::Pushed);
                             // A call of any number was taken to have what's taken off here: one more was for it.
-                            let more = k > 0 && code[k - 1].is_call_near() && matches!(st.words.last(), Some(Word::Pushed));
+                            let mut before = code[..k].iter().rev().take(4);
+                            let near = before.find(|i| i.is_call_near() || i.stack_pointer_increment() != 0 || i.flow_control() != FlowControl::Next);
+                            let more = near.is_some_and(Instruction::is_call_near) && matches!(st.words.last(), Some(Word::Pushed));
                             if left > 0 || more {
                                 sh.left.insert(at, 4 * left.max(1) as i32);
                             }
@@ -904,7 +907,7 @@ impl Shapes {
                             } else if c.varargs {
                                 // Those of earlier calls were counted as taken there.
                                 let n = st.pending();
-                                cleaned(code.get(k + 1..).unwrap_or(&[])).unwrap_or(n).min(n)
+                                cleaned_of_any(code.get(k + 1..).unwrap_or(&[])).unwrap_or(n).min(n)
                             } else {
                                 c.stack - c.pops / 4
                             };
@@ -1590,6 +1593,14 @@ pub fn by_number(i: &Instruction) -> Option<i32> {
 /// `add esp, n` soon after a call: how many words the caller takes off.
 pub fn cleaned(after: &[Instruction]) -> Option<u32> {
     cleaned_within(after, 6)
+}
+
+/// How many words were for a call of a function that takes any number: what's taken off after it, and
+/// the one that's left there as the room for an object.
+pub fn cleaned_of_any(after: &[Instruction]) -> Option<u32> {
+    let n = cleaned(after)?;
+    let k = after.iter().position(|i| i.mnemonic() == Mnemonic::Add && by_number(i).is_some())?;
+    Some(n + u32::from(room_follows(&after[k + 1..])))
 }
 
 fn cleaned_within(after: &[Instruction], most: usize) -> Option<u32> {

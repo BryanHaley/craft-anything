@@ -486,7 +486,9 @@ fn given_back(body: &mut Vec<Stmt>, locals: &BTreeSet<Var>) {
             let Stmt::Set(v, e) = s else { continue };
             *sets.entry(*v).or_default() += 1;
             let Expr::Call(c) = e else { continue };
-            let Some(o) = locals.iter().find(|o| makes(c, **o) || (matches!(c.who, Who::Virtual(_)) && c.args.get(1) == Some(&Expr::Local(**o, 0)))) else {
+            // The room for what it hands back says it, before the object it's a member of.
+            let there = room(c).and_then(|k| locals.iter().find(|o| c.args.get(k) == Some(&Expr::Local(**o, 0))));
+            let Some(o) = there.or_else(|| locals.iter().find(|o| makes(c, **o))).or_else(|| locals.iter().find(|o| (matches!(c.who, Who::Virtual(_)) && c.args.get(1) == Some(&Expr::Local(**o, 0))))) else {
                 continue;
             };
             // Noted as there right after, but for what's only worked out.
@@ -1053,6 +1055,11 @@ pub fn chained(s: &mut Source, which: &BTreeSet<usize>) -> bool {
     let mut body = std::mem::take(&mut s.body);
     let mut left = which.clone();
     let mut steps = 0;
+    each_stmt(&body, &mut |s| {
+        if let Stmt::Then(k, _) = s {
+            steps = steps.max(k + 1);
+        }
+    });
     let mut also = BTreeSet::new();
     each_body_mut(&mut body, &mut |list| {
         let mut i = 0;

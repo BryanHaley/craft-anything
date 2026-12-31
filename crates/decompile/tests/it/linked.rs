@@ -236,7 +236,7 @@ fn an_address_worked_out_before_it_is_used_is_a_pointer() {
     c.call(gives).put(&[0x8b, 0x4c, 0x24, 0x04, 0x83, 0xc0, 0x0c, 0x89, 0x08, 0xc3]);
     let s = c.source(f);
     let store = s.lines().find(|l| l.contains("= a1;")).unwrap_or_default();
-    assert!(!store.contains("12") && !store.contains("field_c") && s.contains("12"), "{s}");
+    assert!(!store.contains("12") && !store.contains("field_c") && s.contains("field_c;"), "{s}");
 }
 
 /// The bits of a whole number loaded as a fraction aren't the number turned into one.
@@ -592,7 +592,7 @@ fn what_was_made_before_the_object_is_passed_to_its_call() {
     // mov ecx, [esp+4]; mov fs:[0], ecx; add esp, 0x10; ret
     c.put(&[0x8b, 0x4c, 0x24, 4, 0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xc3]);
     let s = c.source(f);
-    assert!(s.contains(").at()"), "{s}");
+    assert!(s.contains("T0().sub_00401030(sub_00401000())"), "{s}");
 }
 
 /// A function only tables have the address of gives back where it was told to put an object.
@@ -729,7 +729,7 @@ fn an_object_goes_on_to_the_base_it_shares() {
     // lea ecx, [esp+0x20]; call gone; add esp, 0x40; ret
     c.put(&[0x8d, 0x4c, 0x24, 0x20]).call(gone).put(&[0x83, 0xc4, 0x40, 0xc3]);
     let s = c.source(f);
-    assert!(s.contains("&o0 + 32") && !s.contains("o1"), "{s}");
+    assert!(s.contains("o0.field_20.sub_00401010()") && !s.contains("o1"), "{s}");
 }
 
 /// A number at an odd place is a part of the packed structure before it.
@@ -754,7 +754,7 @@ fn a_stub_moves_this_on_for_a_function_outside() {
     // add ecx, 0x20; jmp outside
     c.put(&[0x83, 0xc1, 0x20]).jump(outside);
     let s = c.source(f);
-    assert!(s.contains("this + 32"), "{s}");
+    assert!(s.contains("this->field_20.sub_00401000()"), "{s}");
 }
 
 /// `or eax, -1` puts a number in the register; it doesn't take what a call gave.
@@ -1090,7 +1090,7 @@ fn an_object_is_there_from_the_call_that_makes_it() {
         c.put(&[0x8d, 0x4c, 0x24, 4, 0xc7, 0x44, 0x24, 0x10, 0xff, 0xff, 0xff, 0xff]).call(gone).put(&LEAVE);
         let s = c.source(f);
         // Through what the call gave back it's a temporary, which works on itself.
-        let object = if before.len() == 2 { "&C_00401010()))->then()" } else { "T0 o" };
+        let object = if before.len() == 2 { "&C_00401010())->then()" } else { "T0 o" };
         assert!(s.contains(object) && !s.contains("// State"), "{s}");
     }
 }
@@ -1211,8 +1211,8 @@ fn a_pointer_moved_on_before_it_is_passed_is_a_variable() {
     // lea ecx, [eax+12]; push ecx
     let summed = passes(&mut c, &[0x8d, 0x48, 12, 0x51]);
     let call = |f: u32| c.source(f).lines().rfind(|l| l.contains(&format!("sub_{g:08x}("))).unwrap_or_default().to_string();
-    assert!(!call(moved).contains("12"), "{}", c.source(moved));
-    assert!(call(summed).contains("12"), "{}", c.source(summed));
+    assert!(!call(moved).contains("field_c") && c.source(moved).contains("field_c;"), "{}", c.source(moved));
+    assert!(call(summed).contains("field_c)"), "{}", c.source(summed));
 }
 
 /// Tests that take a little more off each time, from nothing on, are a `switch`.
@@ -1295,7 +1295,7 @@ fn a_part_is_asked_through_its_own_address() {
     let s = c.source(0x401010);
     // struct Arr { int *d; int n; void clear() { if (n != 0) size(0); } }; void Sum::g() { a.clear(); x[0] = 1; }
     let test = s.lines().find(|l| l.trim().starts_with("if (")).unwrap_or_default();
-    assert!(!test.contains("field_14") && s.contains("this + 16"), "{s}");
+    assert!(!test.contains("field_14") && !test.contains("field_10") && s.contains("= &this->field_10;"), "{s}");
 }
 
 /// One that leads to the next by how far away it is, or by nothing, is found by one expression each time.
@@ -1440,7 +1440,7 @@ fn a_checked_read_of_a_global_is_a_function() {
     );
     let s = c.source(0x401050);
     // int &at(int i) { if (i < 0 || i >= n) { Err e; ... complain(&e); } return d[i]; } ... part(all.at(k));
-    assert!(s.contains("H0 *)((int)DAT_00409040))->then("), "{s}");
+    assert!(s.contains("H0 *)DAT_00409040)->then("), "{s}");
 }
 
 /// A walk along a list reads the next through the one it's at, not through a copy.
@@ -1464,7 +1464,7 @@ fn a_loop_over_arrays_has_an_index() {
     // for (int i = 0; i < n; i++) put(&d->e[i], &from->e[i]); d->n = n;
     let index = s.lines().find(|l| l.contains("sub_00401000(") && l.contains(" * 24")).unwrap_or_default();
     assert!(index.matches(" * 24").count() == 2 && s.contains("while (") && !s.contains("- 1"), "{s}");
-    assert!(s.lines().filter(|l| l.trim().starts_with("*this->field_4 = ")).count() == 1, "what comes after it is there once: {s}");
+    assert!(s.lines().filter(|l| l.trim().starts_with("this->field_4->field_0 = ")).count() == 1, "what comes after it is there once: {s}");
 }
 
 /// What a call hands back in room of its caller's is a value, there until the expression ends.
@@ -1632,7 +1632,7 @@ fn a_new_object_has_what_was_put_in_it() {
     // The compiler has it in ecx too when the object is there, and goes on with that.
     // Str s(a); if (same(s.p[3], 5)) s.add(6); return find(s.p[3]);
     let (make, body) = s.split_once("Class_00401020::").or_else(|| s.split_once("int sub_00401020(")).unwrap_or_default();
-    assert!(make.contains("__forceinline T0(") && make.contains("!= (int)DAT_00409000"), "{s}");
+    assert!(make.contains("__forceinline T0(") && make.contains("!= (void *)&DAT_00409000"), "{s}");
     assert!(!body.contains("DAT_00409000") && !s.contains("// State"), "{s}");
 }
 
@@ -2071,7 +2071,7 @@ fn part_of_a_result_is_kept_before_arguments() {
     let s = c.source(0x401110);
     // Item &i = *(lookup(x) + 1); i.add(&s);
     let looked = s.lines().find(|l| l.contains("sub_00401210(") && !l.contains("struct")).unwrap_or_else(|| panic!("{s}"));
-    assert!(looked.contains("+ 16") && !looked.contains("sub_00401220"), "{s}");
+    assert!(looked.contains("->field_10") && !looked.contains("sub_00401220"), "{s}");
 }
 
 /// Two checks in a row are for the two reads after them, each through the function that checks.
@@ -2346,7 +2346,7 @@ fn what_has_the_object_in_it_was_kept() {
     // mov eax, [g]; mov eax, [eax+16]; push 3; lea ecx, [local]; push ecx; lea ecx, [eax+16]; call
     let s = c.source(0x401000);
     let call = s.lines().find(|l| l.contains("sub_00401040(") && !l.contains("struct")).unwrap_or_default();
-    assert!(call.contains("+ 16") && !call.contains("DAT_"), "{s}");
+    assert!(call.contains("field_10.sub_00401040(") && !call.contains("DAT_"), "{s}");
 }
 
 /// What's only ever `this`, put back in a register, is `this`.

@@ -33,6 +33,8 @@ pub const REPEATED: u32 = 8;
 pub const SAME: u32 = 16;
 /// A form: what a call takes is read before the call is written ([`Choices::before`]).
 pub const BEFORE: u32 = 32;
+/// What the original never makes a `float` on the way is a `double`, so that no compiler does.
+pub const WIDE: u32 = 64;
 /// All of them: each is tried alone, and then with those that did some good.
 pub const FORMS: [u32; 6] = [BEFORE, ACCESSORS, COMPARED, APART, REPEATED, SAME];
 
@@ -687,7 +689,8 @@ pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instr
     let mut k = 0;
     while k < body.len() {
         if let Stmt::Set(v, e) = &body[k]
-            && !matches!(e, Expr::At(..) | Expr::Call(_))
+            && !matches!(e, Expr::At(..))
+            && !has_call(e)
             && !led.contains(v)
         {
             let (v, e) = (*v, e.clone());
@@ -722,6 +725,12 @@ pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instr
         }
         k += 1;
     }
+}
+
+fn has_call(e: &Expr) -> bool {
+    let mut found = false;
+    e.each(&mut |x| found |= matches!(x, Expr::Call(_)));
+    found
 }
 
 /// The stores of a value the code goes on with a copy of, in another register: that's what's left
@@ -1370,7 +1379,9 @@ impl<'a> Raise<'a> {
             Kind::Gave(_) => {
                 let c = &self.s.nodes[n.ins[0] as usize];
                 let (at, block) = (c.at, c.block);
-                phi || !self.reaches(id, at, block, &points) || self.p.visual && !self.p.object && self.read_between(at, block, &points)
+                // A call whose other register is looked at too is made once, by itself.
+                let twice = self.users[n.ins[0] as usize].iter().filter(|u| matches!(u, User::Node(g) if matches!(self.node(*g).kind, Kind::Gave(_)))).count() > 1;
+                phi || twice || !self.reaches(id, at, block, &points) || self.p.visual && !self.p.object && self.read_between(at, block, &points)
             }
             Kind::Op(_) if phi => true,
             // Its bits are read as a fraction: they have to be somewhere.
@@ -2580,7 +2591,7 @@ impl<'a> Raise<'a> {
                     return Ty::Float(4);
                 }
                 // As wide as the widest number that goes in.
-                return Ty::Float(if all.iter().any(|m| self.width(*m, 0) == 8) { 8 } else { 4 });
+                return Ty::Float(if self.choices.forms & WIDE != 0 || all.iter().any(|m| self.width(*m, 0) == 8) { 8 } else { 4 });
             }
             return Ty::Float(4);
         }
@@ -3167,6 +3178,8 @@ impl<'a> Raise<'a> {
                 {
                     Expr::bin(Bin::Shr, self.unsigned(self.arg(part, 0)), Expr::num(8))
                 }
+                // No number has three bytes: it's four without the last.
+                IntOp::Extension(IntSign::Unsigned) if n.size == 4 && self.node(n.ins[0]).size == 3 => Expr::bin(Bin::And, a(), Expr::num(0xff_ffff)),
                 IntOp::Extension(s) => {
                     let x = a();
                     let t = x.ty(&self.vars);

@@ -2477,7 +2477,7 @@ impl Build<'_> {
                 // Where this function's own were is all there can be for it.
                 self.shapes.protos.get(&self.f.entry).map_or(0, |p| p.stack)
             } else {
-                crate::shape::cleaned(self.s.code.get(k..).unwrap_or(&[])).map_or(n, |c| c.min(n))
+                crate::shape::cleaned_of_any(self.s.code.get(k..).unwrap_or(&[])).map_or(n, |c| c.min(n))
             };
         }
         // The caller takes off fewer than the callee looks at: the last ones have defaults it

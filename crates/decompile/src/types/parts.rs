@@ -226,7 +226,7 @@ impl Graph {
     /// `part` is in `whole`, so far from its start.
     pub(super) fn put(&mut self, whole: usize, at: i32, part: usize) {
         let (whole, part) = (self.find(whole), self.find(part));
-        if at < 0 || at >= 0x10000 || whole == part || self.has(part, whole) {
+        if !(0..0x10000).contains(&at) || whole == part || self.has(part, whole) {
             return;
         }
         if self.nodes[whole].room.is_some_and(|n| at >= n) {

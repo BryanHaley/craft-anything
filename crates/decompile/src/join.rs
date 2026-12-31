@@ -161,6 +161,8 @@ pub(crate) struct Names {
     known: HashMap<String, u32>,
     /// By function, where it's called with all its arguments on the stack.
     doors: BTreeMap<u32, u32>,
+    /// A function that does nothing.
+    nothing: Option<u32>,
 }
 
 impl Names {
@@ -174,7 +176,10 @@ impl Names {
             known.entry(n.clone()).or_insert(*at);
             known.entry(format!("_{n}")).or_insert(*at);
         }
-        Self { known, doors: BTreeMap::new() }
+        for (at, n) in crate::whole::library_names(&s.program, &s.libraries.known) {
+            known.entry(n).or_insert(at);
+        }
+        Self { known, doors: BTreeMap::new(), nothing: None }
     }
 
     /// Where a name is, by what's known of the function that uses it first.
@@ -211,6 +216,8 @@ pub fn join(s: &Split, file: &[u8], objects: &[(u32, Vec<u8>)]) -> Option<Joined
     let start = end.next_multiple_of(step);
     let mut names = Names::of(s);
     let (mut new, mut left, mut jumps) = (Vec::new(), BTreeMap::new(), Vec::new());
+    new.extend([0xc3, 0xcc, 0xcc, 0xcc]);
+    names.nothing = Some(start);
     let own = |e: &u32| s.shapes.protos.get(e).filter(|p| p.chosen != 0 && s.program.functions.contains_key(e));
     for e in s.program.functions.keys() {
         if let Some(p) = own(e) {
@@ -252,7 +259,7 @@ pub fn join(s: &Split, file: &[u8], objects: &[(u32, Vec<u8>)]) -> Option<Joined
             None => _ = left.insert(entry, "no room for a jump".into()),
         }
     }
-    while out.len() % unit as usize != 0 {
+    while !out.len().is_multiple_of(unit as usize) {
         out.push(0);
     }
     let raw = out.len() as u32;
@@ -280,6 +287,7 @@ fn put(s: &Split, names: &Names, entry: u32, bytes: &[u8], at: u32) -> Result<(V
     let read = crate::object::Object::read(bytes.to_vec()).ok_or("not an object")?;
     let own_name = read.functions().find(|n| address_in(n) == Some(entry)).or_else(|| read.functions().next()).ok_or("no function")?.to_string();
     let own: HashMap<String, u32> = s.names_used(entry, &read);
+    let tables = s.compiled(entry, &read).map(|c| s.tables_in_order(entry, &c)).unwrap_or_default();
     let mut out: Vec<u8> = Vec::new();
     let mut where_: BTreeMap<i16, u32> = BTreeMap::new();
     for (k, p) in &o.parts {
@@ -296,9 +304,11 @@ fn put(s: &Split, names: &Names, entry: u32, bytes: &[u8], at: u32) -> Result<(V
             return where_.get(&y.section).map(|w| w + y.value).ok_or_else(|| format!("{} is left out", y.name));
         }
         if y.name.starts_with("??_7") {
-            return s.table_like(entry, &read.held(&y.name)).ok_or_else(|| format!("no table is like {}", y.name));
+            return s.table_like(entry, &read.held(&y.name)).or_else(|| tables.get(&y.name).copied()).ok_or_else(|| format!("no table is like {}", y.name));
         }
-        names.find(&y.name, &own).ok_or_else(|| format!("where {} is isn't known", y.name))
+        // An object that's handed over is ended by who gets it: what ends it is only named.
+        let ends = || names.nothing.filter(|_| y.name.starts_with("??1"));
+        names.find(&y.name, &own).or_else(ends).ok_or_else(|| format!("where {} is isn't known", y.name))
     };
     for (k, p) in &o.parts {
         let from = where_[k];

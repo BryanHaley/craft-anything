@@ -36,7 +36,7 @@ fn main() {
         "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
         "join" => join(&split, Path::new(arg(2)), Path::new(arg(3)), arg(4)),
         "check" => check(&split, Path::new(arg(2))),
-        "link" => link(&split, Path::new(arg(2)), Path::new(arg(3))),
+        "link" => link(&split, Path::new(arg(2)), Path::new(arg(3)), arg(4)),
         "mend" => mend(&split, Path::new(arg(2))),
         "beside" => run_beside(&split, arg(2), arg(3), arg(4)),
         "show" => show(&split, arg(2), arg(3)),
@@ -306,7 +306,11 @@ fn write(s: &Split, dir: &Path, file: &str, forms: u32) {
     let want = if let Some(one) = file.strip_prefix('=') { vec![u32::from_str_radix(one, 16).unwrap_or(0)] } else { entries(s, file) };
     let _ = std::fs::create_dir_all(dir);
     let start = std::time::Instant::now();
-    let made = craft_anything_decompile::decompile_as(s, &want, forms);
+    let w = craft_anything_decompile::Writer::new(s);
+    let mut made = w.write(&want, forms, true);
+    if forms == 0 {
+        println!("{} functions' numbers are rounded as the original's again", craft_anything_decompile::fractions::mend(s, &w, &mut made));
+    }
     eprintln!("written in {:.1}s", start.elapsed().as_secs_f32());
     for (e, t) in &made {
         let _ = std::fs::write(dir.join(format!("{e:08x}.cpp")), t);
@@ -408,13 +412,6 @@ fn check(s: &Split, dir: &Path) {
     for c in &clashes {
         println!("name {} {:x?}", c.name, c.places);
     }
-    let theirs = |i: &iced_x86::Instruction| {
-        let at = i.memory_displacement32();
-        let none = i.memory_base() == iced_x86::Register::None && i.memory_index() == iced_x86::Register::None;
-        let fixed = s.program.image.section(at).is_some_and(|s| !s.writable);
-        let b = s.program.image.read(at, i.memory_size().size()).filter(|_| none && fixed)?;
-        if let Ok(b) = b.try_into() { Some(f64::from(f32::from_le_bytes(b))) } else { Some(f64::from_le_bytes(b.try_into().ok()?)) }
-    };
     let (mut others, mut sums) = (0, 0);
     for (e, c) in made.iter().filter(|m| !exact.contains(m.0)) {
         let Some(f) = s.program.functions.get(e) else { continue };
@@ -423,21 +420,8 @@ fn check(s: &Split, dir: &Path) {
             others += 1;
             println!("uses {e:08x} {o:x?}");
         }
-        let code: Vec<_> = craft_anything_decompile::score::compiled_tokens(c).iter().map(|t| t.text).collect();
-        let ours = |i: &iced_x86::Instruction| {
-            let at = (i.ip32()..i.next_ip32()).find_map(|o| c.refs.get(&o))?;
-            let craft_anything_decompile::object::Refers::Symbol { content, name, .. } = &at.0 else { return None };
-            let size = i.memory_size().size();
-            let b = match content {
-                Some(b) => b.get(..size)?.to_vec(),
-                None => {
-                    let at = settled.get(name).copied().filter(|a| s.program.image.section(*a).is_some_and(|s| !s.writable))?;
-                    s.program.image.read(at, size)?.to_vec()
-                }
-            };
-            if let Ok(b) = <[u8; 4]>::try_from(&b[..]) { Some(f64::from(f32::from_le_bytes(b))) } else { Some(f64::from_le_bytes(b.try_into().ok()?)) }
-        };
-        let (a, b) = fractions::unlike(&fractions::made(&s.program.instructions(f), &theirs), &fractions::made(&code, &ours));
+        let Some((a, b)) = fractions::both(s, *e, c) else { continue };
+        let (a, b) = fractions::unlike(&a, &b);
         if !a.is_empty() || !b.is_empty() {
             sums += 1;
             println!("sums {e:08x} {a:?} {b:?}");
@@ -448,7 +432,7 @@ fn check(s: &Split, dir: &Path) {
 
 /// Put a folder of sources together with the toolchain's own linker, and nothing of the original's:
 /// `link <folder> <program to write>`.
-fn link(s: &Split, dir: &Path, out: &Path) {
+fn link(s: &Split, dir: &Path, out: &Path, only: &str) {
     use craft_anything_decompile::whole;
     let want: Vec<(u32, Unit)> = s
         .own()
@@ -456,7 +440,21 @@ fn link(s: &Split, dir: &Path, out: &Path) {
         .filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(dir.join(format!("{e:08x}.cpp"))).ok()?, cpp: true })))
         .collect();
     let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
-    let made: Vec<(u32, Vec<u8>)> = want.iter().zip(s.compiler.compile(&texts)).filter_map(|(w, m)| Some((w.0, m.ok()?.bytes().to_vec()))).collect();
+    // Functions to take from the original, to find a draft that's at fault.
+    let asked: BTreeSet<u32> = std::fs::read_to_string(only).unwrap_or_default().lines().filter_map(|l| u32::from_str_radix(l.trim(), 16).ok()).collect();
+    let tables: Vec<(u32, u32)> = s.cover().iter().filter(|c| c.what == craft_anything_decompile::cover::What::Table).map(|c| (c.from, c.to)).collect();
+    let bound = whole::bound(s);
+    let whole_group = bound.iter().all(|e| asked.contains(e) || !want.iter().any(|w| w.0 == *e));
+    let theirs: BTreeMap<u32, Vec<u8>> = asked.iter().filter(|e| whole_group || !bound.contains(e)).filter_map(|e| Some((*e, whole::theirs(s, *e, &tables)?))).collect();
+    if !asked.is_empty() {
+        let not: Vec<String> = asked.iter().filter(|e| !theirs.contains_key(e)).map(|e| format!("{e:08x}")).collect();
+        println!("{} of the original's own; not {}", theirs.len(), not.join(" "));
+    }
+    let made: Vec<(u32, Vec<u8>)> = want
+        .iter()
+        .zip(s.compiler.compile(&texts))
+        .filter_map(|(w, m)| Some((w.0, theirs.get(&w.0).cloned().or_else(|| Some(m.ok()?.bytes().to_vec()))?)))
+        .collect();
     let mut libraries = s.libraries.clone();
     let mut kit = whole::kit(s, &made, &libraries);
     // What a library's function is called says what those it calls are.
@@ -501,7 +499,7 @@ fn link(s: &Split, dir: &Path, out: &Path) {
         Err(e) => eprintln!("{e}"),
     }
     // Where everything is now: `original new`, and `c` for a function that has other code.
-    let same: Vec<u32> = made.iter().filter(|m| craft_anything_decompile::object::Object::read(m.1.clone()).is_some_and(|o| s.score(m.0, &o).is_some_and(|n| n.exact))).map(|m| m.0).collect();
+    let same: Vec<u32> = made.iter().filter(|m| theirs.contains_key(&m.0) || craft_anything_decompile::object::Object::read(m.1.clone()).is_some_and(|o| s.score(m.0, &o).is_some_and(|n| n.exact))).map(|m| m.0).collect();
     let text = std::fs::read_to_string(out.with_extension("map")).unwrap_or_default();
     let mut places: BTreeMap<u32, String> = BTreeMap::new();
     for l in text.lines() {

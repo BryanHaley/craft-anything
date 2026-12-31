@@ -5,6 +5,7 @@
 //! Each number that is stored, passed, compared or given back is written as how it was made, from
 //! what was loaded, wherever that was.
 
+use crate::{compiler::Unit, object::Compiled, raise::WIDE, split::Split};
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, HashMap};
 
@@ -157,6 +158,70 @@ pub fn made(code: &[Instruction], constant: &dyn Fn(&Instruction) -> Option<f64>
         }
     }
     out
+}
+
+/// The numbers a function's code makes in the original, and in what was compiled for it.
+pub fn both(s: &Split, entry: u32, c: &Compiled) -> Option<(BTreeMap<Made, i32>, BTreeMap<Made, i32>)> {
+    let p = &s.program;
+    let number = |b: &[u8]| match <[u8; 4]>::try_from(b) {
+        Ok(b) => Some(f64::from(f32::from_le_bytes(b))),
+        Err(_) => Some(f64::from_le_bytes(b.try_into().ok()?)),
+    };
+    let fixed = |at: u32, size: usize| p.image.section(at).filter(|s| !s.writable).and_then(|_| number(p.image.read(at, size)?));
+    let theirs = |i: &Instruction| {
+        let none = i.memory_base() == Register::None && i.memory_index() == Register::None;
+        fixed(i.memory_displacement32(), i.memory_size().size()).filter(|_| none)
+    };
+    let ours = |i: &Instruction| {
+        let at = (i.ip32()..i.next_ip32()).find_map(|o| c.refs.get(&o))?;
+        let crate::object::Refers::Symbol { content, name, .. } = &at.0 else { return None };
+        let size = i.memory_size().size();
+        match content {
+            Some(b) => number(b.get(..size)?),
+            None => fixed(crate::score::address_in(name)?, size),
+        }
+    };
+    let code: Vec<Instruction> = crate::score::compiled_tokens(c).iter().map(|t| t.text).collect();
+    Some((made(&p.instructions(p.functions.get(&entry)?), &theirs), made(&code, &ours)))
+}
+
+/// Write again the functions whose numbers come out otherwise in their last bits than the
+/// original's, where another way to write them mends that: how a number is rounded is no matter of
+/// taste.
+pub fn mend(s: &Split, w: &crate::Writer<'_>, drafts: &mut [(u32, String)]) -> usize {
+    let some = |e: u32| {
+        let f = s.program.functions.get(&e);
+        f.is_some_and(|f| !made(&s.program.instructions(f), &|_| None).is_empty())
+    };
+    let wrong = |list: &[(u32, String)]| -> Vec<Option<usize>> {
+        let units: Vec<Unit> = list.iter().map(|x| Unit { text: x.1.clone(), cpp: true }).collect();
+        let of = |k: usize, r: Result<crate::object::Object, crate::compiler::Failure>| {
+            let (e, o) = (list[k].0, r.ok()?);
+            if s.score(e, &o).is_some_and(|n| n.exact) {
+                return Some(0);
+            }
+            let (a, b) = both(s, e, &s.compiled(e, &o)?)?;
+            let (a, b) = unlike(&a, &b);
+            Some(a.len() + b.len())
+        };
+        s.compiler.compile_each(&units, &of)
+    };
+    let (places, list): (Vec<usize>, Vec<(u32, String)>) = drafts.iter().enumerate().filter(|(_, d)| some(d.0)).map(|(k, d)| (k, d.clone())).unzip();
+    let mut open: Vec<(usize, u32, usize)> = wrong(&list).into_iter().enumerate().filter_map(|(k, n)| Some((places[k], list[k].0, n.filter(|n| *n > 0)?))).collect();
+    let mut mended = 0;
+    for forms in [WIDE] {
+        let entries: Vec<u32> = open.iter().map(|o| o.1).collect();
+        let made = w.write(&entries, forms, true);
+        for ((e, text), n) in made.iter().zip(wrong(&made)) {
+            let (Some(o), Some(n)) = (open.iter_mut().find(|o| o.1 == *e), n) else { continue };
+            if n < o.2 {
+                mended += usize::from(n == 0);
+                (drafts[o.0].1, o.2) = (text.clone(), n);
+            }
+        }
+        open.retain(|o| o.2 > 0);
+    }
+    mended
 }
 
 /// How two functions' numbers are made otherwise: only the first has it so, and only the second.

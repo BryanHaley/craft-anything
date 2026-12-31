@@ -172,9 +172,12 @@ pub fn library_names(p: &Program, known: &[Known]) -> BTreeMap<u32, String> {
     out
 }
 
+/// A new name, and what those that use it use instead.
+type Renamed = (String, Option<String>);
+
 /// `b` with its symbols named by `name`: None leaves one as it is, else its new name, and what those
 /// that use it use instead when that's from elsewhere.
-fn renamed(b: &[u8], o: &Whole<'_>, name: &mut dyn FnMut(&crate::join::Symbol) -> Option<(String, Option<String>)>) -> Option<Vec<u8>> {
+fn renamed(b: &[u8], o: &Whole<'_>, name: &mut dyn FnMut(&crate::join::Symbol) -> Option<Renamed>) -> Option<Vec<u8>> {
     let symptr = u32_at(b, 8)? as usize;
     let count = u32_at(b, 12)?;
     let strings = symptr + 18 * count as usize;
@@ -218,6 +221,66 @@ fn renamed(b: &[u8], o: &Whole<'_>, name: &mut dyn FnMut(&crate::join::Symbol) -
     Some(out)
 }
 
+/// The functions that are called in a way only the original's compiler knows, and those that call
+/// them: all of them have to be the drafts, or none.
+pub fn bound(s: &Split) -> BTreeSet<u32> {
+    let own_way = |a: &u32| s.shapes.protos.get(a).is_some_and(|p| p.chosen != 0);
+    let calls = |f: &crate::program::Function| s.program.instructions(f).iter().any(|i| (i.is_call_near() || i.is_jmp_near()) && own_way(&i.near_branch32()));
+    s.program.functions.iter().filter(|(e, f)| own_way(e) || calls(f)).map(|f| *f.0).collect()
+}
+
+/// The original's own code of a function as an object, to find which of the drafts is at fault: a
+/// program with it isn't free of the original's.
+pub fn theirs(s: &Split, entry: u32, tables: &[(u32, u32)]) -> Option<Vec<u8>> {
+    let cleanup = |a: u32| s.program.exceptions.contains_key(&a);
+    let p = &s.program;
+    let f = p.functions.get(&entry)?;
+    let code = p.instructions(f);
+    let mut end = code.last()?.next_ip32();
+    for t in tables {
+        if t.0 >= end && t.0 < end + 16 {
+            end = t.1;
+        }
+    }
+    let mut w = Writer::default();
+    let text = w.section(".text$at", CODE);
+    let mut bytes = p.image.read(entry, (end - entry) as usize)?.to_vec();
+    w.names.insert(name_of(entry), (text, 0));
+    let mut put = |at: u32, to: u32, relative: bool| {
+        let k = (at - entry) as usize;
+        let inside = (entry..end).contains(&to);
+        if relative && inside || k + 4 > bytes.len() {
+            return;
+        }
+        bytes[k..k + 4].copy_from_slice(&if inside { to - entry } else { 0 }.to_le_bytes());
+        w.sections[text].places.push((k as u32, name_of(if inside { entry } else { to }), if relative { REL32 } else { DIR32 }));
+    };
+    let last = code.last()?.next_ip32();
+    for i in &code {
+        let b = p.image.read(i.ip32(), i.len())?;
+        let mut d = iced_x86::Decoder::with_ip(32, b, i.ip(), iced_x86::DecoderOptions::NONE);
+        let i = d.decode();
+        let o = d.get_constant_offsets(&i);
+        if i.is_call_near() || i.is_jmp_near() || i.is_jcc_near() {
+            put(i.next_ip32() - 4, i.near_branch32(), true);
+            continue;
+        }
+        for (at, size) in [(o.displacement_offset(), o.displacement_size()), (o.immediate_offset(), o.immediate_size())] {
+            let to = u32_at(b, at).unwrap_or(0);
+            if size == 4 && p.image.mapped(to) && (!p.image.is_code(to) || (entry..end).contains(&to) || p.functions.contains_key(&to) || cleanup(to)) {
+                put(i.ip32() + at as u32, to, false);
+            }
+        }
+    }
+    for at in (last.next_multiple_of(4)..end.saturating_sub(3)).step_by(4) {
+        if let Some(to) = p.image.u32(at).filter(|t| (entry..end).contains(t)) {
+            put(at, to, false);
+        }
+    }
+    w.sections[text].bytes = bytes;
+    Some(w.write())
+}
+
 /// Everything the linker needs for the program `s` was made from, but for the library.
 pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit {
     let mut out = Kit::default();
@@ -229,9 +292,22 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
     let have: BTreeSet<u32> = objects.iter().map(|o| o.0).collect();
     let wanted: RefCell<BTreeSet<u32>> = RefCell::default();
     let mut imports: BTreeSet<u32> = BTreeSet::new();
+    // The original's own functions, which come with what their exceptions run.
+    let its = |o: &&&(u32, Vec<u8>)| Whole::read(&o.1).is_some_and(|w| w.symbols.values().any(|y| y.name == name_of(o.0)));
+    let taken: BTreeSet<u32> = objects.iter().filter(its).map(|o| o.0).collect();
+    let mut ends: Vec<(u32, u32)> = Vec::new();
+    for c in s.cover().iter().filter(|c| !taken.is_empty() && c.what == crate::cover::What::Cleanup) {
+        match ends.last_mut() {
+            Some(l) if l.1 == c.from => l.1 = c.to,
+            _ => ends.push((c.from, c.to)),
+        }
+    }
     // What the name of a place in the original is, for the linker.
     let called = |at: u32, imports: &mut BTreeSet<u32>| -> String {
         if let Some(n) = library.get(&at) {
+            return n.clone();
+        }
+        if let Some(n) = libraries.imports.get(&at) {
             return n.clone();
         }
         if p.image.imports.contains_key(&at) {
@@ -246,6 +322,15 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
             out.left.insert(*entry, "not an object".into());
             continue;
         };
+        if o.symbols.values().any(|y| y.name == name_of(*entry)) {
+            // The original's own, which names places by where they are.
+            let new = renamed(bytes, &o, &mut |y| {
+                let at = u32::from_str_radix(y.name.strip_prefix("_at_")?, 16).ok().filter(|at| at != entry)?;
+                Some((called(at, &mut imports), None))
+            });
+            out.objects.extend(new.map(|b| (*entry, b)));
+            continue;
+        }
         let Some(own_name) = read.functions().find(|n| address_in(n) == Some(*entry)).or_else(|| read.functions().next()).map(str::to_string) else {
             out.left.insert(*entry, "no function".into());
             continue;
@@ -309,6 +394,14 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
             _ => parts.push((t.from, t.to - t.from, t.to - t.from)),
         }
     }
+    // A piece of a function that something else leads to starts where nothing goes on from above: a
+    // short text can look like an address too.
+    let piece = |f: &crate::program::Function, to: u32| {
+        let all = p.instructions(f);
+        let k = all.partition_point(|i| i.ip32() < to);
+        all.get(k).is_some_and(|i| i.ip32() == to)
+            && k.checked_sub(1).is_some_and(|k| !matches!(all[k].flow_control(), iced_x86::FlowControl::Next | iced_x86::FlowControl::ConditionalBranch))
+    };
     let table = |a: u32| parts.iter().any(|t| (t.0..t.0 + t.1).contains(&a));
     for (va, raw, size) in &parts {
         let k = w.section(".data$at", DATA);
@@ -318,6 +411,17 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
             let code = p.image.section(to).is_some_and(|s| s.code);
             // The end of a text can look like an address.
             let text = i > 3 && b[i - 4..i + 3].iter().all(|c| (b' '..0x7f).contains(c));
+            if ends.iter().any(|e| (e.0..e.1).contains(&to)) {
+                w.sections[k].places.push((i as u32, called(to, &mut imports), DIR32));
+                b[i..i + 4].fill(0);
+                continue;
+            }
+            let within = p.functions.range(..=to).next_back().filter(|f| code && !text && taken.contains(f.0) && *f.0 != to && f.1.contains(to) && piece(f.1, to));
+            if let Some((e, _)) = within {
+                w.sections[k].places.push((i as u32, name_of(*e), DIR32));
+                b[i..i + 4].copy_from_slice(&(to - e).to_le_bytes());
+                continue;
+            }
             if text || !p.image.mapped(to) || p.image.imports.contains_key(&(va + i as u32)) || code && !functions(to) && !library.contains_key(&to) && !table(to) {
                 continue;
             }
@@ -345,6 +449,25 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
                 w.sections[k].places.push((off, name_of(f), DIR32));
             }
         }
+    }
+    for (from, to) in &ends {
+        let start = w.sections[text].bytes.len() as u32;
+        let mut b = p.image.read(*from, (to - from) as usize).unwrap_or(&[]).to_vec();
+        let all: Vec<_> = iced_x86::Decoder::with_ip(32, &b.clone(), u64::from(*from), iced_x86::DecoderOptions::NONE).into_iter().collect();
+        for i in &all {
+            w.names.entry(name_of(i.ip32())).or_insert((text, start + i.ip32() - from));
+            let (at, k) = (start + i.next_ip32() - 4 - from, (i.next_ip32() - 4 - from) as usize);
+            if (i.is_call_near() || i.is_jmp_near()) && !(*from..*to).contains(&i.near_branch32()) {
+                let n = called(i.near_branch32(), &mut imports);
+                w.sections[text].places.push((at, n, REL32));
+                b[k..k + 4].fill(0);
+            } else if i.op_count() == 2 && i.op1_kind() == iced_x86::OpKind::Immediate32 && p.image.mapped(i.immediate32()) {
+                let n = called(i.immediate32(), &mut imports);
+                w.sections[text].places.push((at, n, DIR32));
+                b[k..k + 4].fill(0);
+            }
+        }
+        w.sections[text].bytes.extend(b);
     }
     // Jumps to what's imported.
     let stubs: Vec<u32> = wanted.borrow().iter().copied().filter(|a| crate::cover::stubs(p).contains(a)).collect();
@@ -403,7 +526,7 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
     }
     let mut wanted = wanted.into_inner();
     wanted.extend(data.iter().map(|d| d.1));
-    out.names = library.iter().map(|(at, n)| (n.clone(), *at)).chain(wanted.iter().chain(&have).map(|at| (name_of(*at), *at))).collect();
+    out.names = library.iter().chain(&libraries.imports).map(|(at, n)| (n.clone(), *at)).chain(wanted.iter().chain(&have).map(|at| (name_of(*at), *at))).collect();
     for at in wanted.iter().filter(|a| !have.contains(a) || !out.objects.iter().any(|o| o.0 == **a)) {
         if let Some((k, a, _)) = data.iter().find(|d| (d.1..d.2).contains(at) || d.2 == *at && !p.image.is_code(*at)) {
             w.names.insert(name_of(*at), (*k, at - a));
@@ -429,6 +552,8 @@ pub struct Libraries {
     pub defined: BTreeSet<String>,
     /// The program's functions that are theirs.
     pub known: Vec<Known>,
+    /// What the linker calls what's imported from a file the toolchain has a library for.
+    pub imports: BTreeMap<u32, String>,
     objects: Vec<Vec<u8>>,
 }
 
@@ -462,6 +587,32 @@ impl Libraries {
             out.defined.extend(all.into_values().filter(|y| y.class == EXTERNAL && (y.section > 0 || y.section == 0 && y.value > 0 || y.section == -1)).map(|y| y.name));
         }
         out
+    }
+
+    /// Take what the program imports from the toolchain's own libraries for that, in `folders`.
+    pub fn import(&mut self, image: &Image, folders: &[std::path::PathBuf]) {
+        let mut texts: BTreeMap<String, Option<(std::path::PathBuf, Vec<u8>)>> = BTreeMap::new();
+        for (at, i) in &image.imports {
+            let stem = i.library.rsplit_once('.').map_or(i.library.as_str(), |s| s.0).to_ascii_lowercase();
+            let file = texts.entry(stem.clone()).or_insert_with(|| {
+                let path = folders.iter().map(|f| f.join(format!("{stem}.lib"))).find(|p| p.is_file())?;
+                let b = std::fs::read(&path).ok()?;
+                Some((path, b))
+            });
+            let Some((path, b)) = file else { continue };
+            let start = format!("__imp__{}", i.name);
+            let same = |k: usize| {
+                let rest = &b[k + start.len()..];
+                let end = rest.iter().position(|c| *c == 0)?;
+                let more = std::str::from_utf8(&rest[..end]).ok()?;
+                (more.is_empty() || more.strip_prefix('@').is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit()))).then(|| format!("{start}{more}"))
+            };
+            let found = b.windows(start.len()).enumerate().filter(|w| w.1 == start.as_bytes()).find_map(|w| same(w.0));
+            if let Some(n) = found {
+                self.files.insert(path.clone());
+                self.imports.insert(*at, n);
+            }
+        }
     }
 
     /// Leave out what was taken for the libraries' by a few bytes, where what it calls isn't what
@@ -500,6 +651,46 @@ impl Libraries {
         out
     }
 
+    /// Some of a library's functions have the same code, and only what comes after them in their
+    /// object, or the data they use, says which is which. Gives the names that were another's.
+    pub fn settle(&mut self, image: &Image) -> BTreeMap<u32, String> {
+        let read: Vec<Whole<'_>> = self.objects.iter().filter_map(|b| Whole::read(b)).collect();
+        let mut by: HashMap<u8, Vec<(usize, &crate::join::Symbol)>> = HashMap::new();
+        for (k, o) in read.iter().enumerate() {
+            for y in o.symbols.values().filter(|y| y.class == EXTERNAL && y.section > 0) {
+                if let Some(b) = o.parts.get(&y.section).filter(|x| x.code).and_then(|x| x.bytes.get(y.value as usize)) {
+                    by.entry(*b).or_default().push((k, y));
+                }
+            }
+        }
+        let mut better = Vec::new();
+        for (i, k) in self.known.iter().enumerate() {
+            let Some(first) = image.read(k.at, 1).map(|b| b[0]) else { continue };
+            let mut best = Whole::read(&k.object)
+                .and_then(|o| o.symbols.values().find(|y| y.name == k.name && y.section > 0).and_then(|y| fits(image, &o, y, k.at, 3)))
+                .unwrap_or(SURE - CHANCE);
+            let mut found = None;
+            for (j, y) in by.get(&first).into_iter().flatten().filter(|c| c.1.name != k.name) {
+                if let Some(n) = fits(image, &read[*j], y, k.at, 3).filter(|n| *n >= best + CHANCE) {
+                    best = n;
+                    found = Some((*j, y.name.clone()));
+                }
+            }
+            better.extend(found.map(|(j, name)| (i, j, name)));
+        }
+        let whose: Vec<(usize, Vec<u8>, String)> = {
+            let kept: Vec<&Vec<u8>> = self.objects.iter().filter(|b| Whole::read(b).is_some()).collect();
+            better.into_iter().filter_map(|(i, j, name)| Some((i, (*kept.get(j)?).clone(), name))).collect()
+        };
+        let mut out = BTreeMap::new();
+        for (i, object, name) in whose {
+            let k = &mut self.known[i];
+            out.insert(k.at, name.clone());
+            (k.name, k.object) = (name, object);
+        }
+        out
+    }
+
     /// Which of the libraries' functions are at places the program uses that nothing says what they
     /// are, by their code, of which at least `least` bytes are the same.
     pub fn look(&mut self, p: &Program, places: &BTreeSet<u32>, least: usize) -> usize {
@@ -528,6 +719,8 @@ impl Libraries {
 
 /// As many bytes the same as this are no chance.
 pub const SURE: usize = 24;
+/// As few more as this may be.
+const CHANCE: usize = 8;
 
 /// How many bytes of a library's function are the same as what's at `at`, with those of what it
 /// calls in its own object; None when some aren't.
@@ -548,6 +741,18 @@ fn fits(image: &Image, o: &Whole<'_>, y: &crate::join::Symbol, at: u32, deep: u3
     // What comes next in the object says which it is of those that start alike.
     let next = o.symbols.values().find(|z| z.section == y.section && z.value == end && z.class == EXTERNAL).filter(|_| deep > 0);
     n += next.and_then(|z| fits(image, o, z, at + end - y.value, deep - 1)).unwrap_or(0);
+    // So does data it uses that's the same.
+    for (off, sym, _) in refs.iter().filter(|r| deep > 0 && r.2 == DIR32) {
+        let Some(z) = o.symbols.get(sym).filter(|z| z.section > 0) else { continue };
+        let Some(x) = o.parts.get(&z.section).filter(|x| !x.code) else { continue };
+        let k = (off - y.value) as usize;
+        let to = u32_at(theirs, k)?.wrapping_sub(u32_at(code, k)?);
+        let end = o.symbols.values().filter(|w| w.section == z.section && w.value > z.value).map(|w| w.value).min().unwrap_or(x.size);
+        let end = x.places.iter().map(|p| p.0).filter(|p| *p >= z.value).min().map_or(end, |p| p.min(end));
+        if let Some(b) = x.bytes.get(z.value as usize..end as usize).filter(|b| image.read(to, b.len()).is_some_and(|a| a == *b)) {
+            n += b.len();
+        }
+    }
     for (off, sym, kind) in refs.into_iter().filter(|r| deep > 0 && r.2 == REL32) {
         let Some(z) = o.symbols.get(sym).filter(|z| z.section > 0 && (z.section, z.value) != (y.section, y.value)) else { continue };
         let k = (off - y.value) as usize;

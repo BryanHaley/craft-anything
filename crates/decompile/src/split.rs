@@ -69,6 +69,12 @@ impl Split {
             }
         }
         let mut libs = crate::whole::Libraries::of(folder);
+        for (e, n) in libs.settle(&image) {
+            if std::env::var_os("SETTLED").is_some() {
+                eprintln!("settled {e:08x} {} {n}", names.get(&e).map_or("", |n| n));
+            }
+            names.insert(e, n);
+        }
         for e in libs.doubt(&image) {
             library.remove(&e);
             names.remove(&e);
@@ -95,6 +101,7 @@ impl Split {
         }
         let library_blocks = blocks(&program, &library);
         // What a split didn't recognise of the library, by its code.
+        libs.import(&program.image, &libraries);
         let unsaid = |e: &&u32| !program.names.contains_key(e) && library_blocks.iter().any(|b| (b.0..=b.1).contains(*e));
         let places: BTreeSet<u32> = program.functions.keys().filter(unsaid).copied().collect();
         let had = libs.known.len();
