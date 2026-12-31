@@ -48,6 +48,8 @@ struct Node {
     parts: BTreeMap<i32, usize>,
     /// Something is called on it: it's a class, whatever is known of its members.
     called: bool,
+    /// A text goes there somewhere, so it's characters and no structure.
+    text: bool,
 }
 
 #[derive(Debug, Default)]
@@ -95,6 +97,10 @@ impl Graph {
             return false;
         }
         if x.room.is_some_and(|n| y.far(self.short) > n) || y.room.is_some_and(|n| x.far(self.short) > n) {
+            return false;
+        }
+        let structure = |n: &Node| n.called || n.table.is_some() || !n.holds.is_empty() || !n.parts.is_empty();
+        if self.apart && (x.text && structure(y) || y.text && structure(x)) {
             return false;
         }
         let bare = |n: &Node| n.uses.is_empty() && n.holds.is_empty() && n.parts.is_empty();
@@ -152,6 +158,7 @@ impl Graph {
             self.nodes[a].counts |= old.counts;
             self.nodes[a].marks.extend(old.marks);
             self.nodes[a].called |= old.called;
+            self.nodes[a].text |= old.text;
             self.nodes[a].room = match (self.nodes[a].room, old.room) {
                 (Some(x), Some(y)) => Some(x.min(y)),
                 (x, y) => x.or(y),
@@ -207,6 +214,7 @@ impl Graph {
             Expr::Text(..) => {
                 let n = self.new_node();
                 self.nodes[n].uses.insert((0, Ty::Int(1, true)), 1);
+                self.nodes[n].text = true;
                 (n, 0)
             }
             Expr::Num(n, _) if *n != 0 && n.unsigned_abs() < 0x10000 => {
@@ -589,6 +597,11 @@ impl Types {
                     }
                     *callers.entry(at).or_default() += 1;
                     for (k, a) in c.args.iter().enumerate() {
+                        if linked && matches!(a, Expr::Text(..)) {
+                            let i = g.id(Term::Arg(at, k as u32));
+                            let i = g.find(i);
+                            g.nodes[i].text = true;
+                        }
                         if through.contains(&(at, k as u32)) || k == 0 && outside.contains(&at) {
                             let (x, y) = (g.id(Term::Arg(at, k as u32)), g.of(a, s, &own));
                             match y {
@@ -901,10 +914,16 @@ impl Types {
         let mut index: HashMap<usize, usize> = HashMap::new();
         let mut taken: BTreeMap<String, u32> = BTreeMap::new();
         let bytes = Layout::bytes();
+        let text = |i: usize| g.apart && g.nodes[i].text && !g.nodes[i].called;
         for i in 0..g.up.len() {
             if addresses && g.find(i) == i && g.nodes[i].uses.is_empty() && !g.nodes[i].number && !g.nodes[i].counts {
                 index.insert(i, out.layouts.len());
                 out.layouts.push(bytes.clone());
+            }
+            if text(i) && g.find(i) == i {
+                index.insert(i, out.layouts.len());
+                out.layouts.push(Layout { plain: Some(Ty::Int(1, true)), ..bytes.clone() });
+                continue;
             }
             let known = g.apart && (g.nodes[i].called || names.get(&i).is_some_and(|n| n.0));
             if g.find(i) != i || g.nodes[i].uses.is_empty() && g.nodes[i].parts.is_empty() && !known {
@@ -949,12 +968,13 @@ impl Types {
                 }
             }
         }
-        for (l, parts) in inner {
-            for (k, to, size) in parts {
+        let texts: BTreeSet<usize> = index.iter().filter(|x| text(*x.0)).map(|x| *x.1).collect();
+        for (l, parts) in inner.into_iter().filter(|x| !texts.contains(&x.0)) {
+            for (k, to, size) in parts.into_iter().filter(|p| !texts.contains(&p.1)) {
                 out.put_part(l, k, to, size);
             }
         }
-        for (i, l) in &index {
+        for (i, l) in index.iter().filter(|x| !text(*x.0)) {
             for (k, x) in &g.nodes[*i].holds {
                 if let (Some(to), Some(f)) = (index.get(&g.find(*x)), out.layouts[*l].fields.get_mut(k))
                     && f.ty.size() == g.word

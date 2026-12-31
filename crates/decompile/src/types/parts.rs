@@ -267,6 +267,15 @@ impl Graph {
         if self.nodes[whole].room.is_some_and(|n| at >= n) {
             return;
         }
+        // A number where the other has a pointer says they're two things.
+        let number = |i: usize| {
+            let n = &self.nodes[self.find(i)];
+            n.number && n.uses.is_empty() && n.holds.is_empty() && n.parts.is_empty()
+        };
+        let differ = |(k, x): (&i32, &usize)| self.nodes[whole].holds.get(&(at + k)).is_some_and(|y| number(*x) != number(*y));
+        if self.nodes[whole].text || self.nodes[part].holds.iter().any(differ) {
+            return;
+        }
         match self.nodes[whole].parts.get(&at).copied() {
             Some(have) => {
                 if !self.has(have, part) && !self.has(part, have) {

@@ -2,7 +2,7 @@
 //! variable, and what's written is as many statements as the source had.
 
 use crate::raise::in_words;
-use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Who, each_body_mut, each_expr, each_expr_mut, each_stmt};
+use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Where, Who, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What's done with one place.
@@ -140,6 +140,9 @@ pub fn own_rooms(s: &mut Source) {
         s.body.remove(first);
         s.vars[v].role = Role::Param(k as u32);
         s.vars[room].role = Role::Object(4);
+        for t in s.things.values_mut().filter(|t| t.at == Where::Param(room)) {
+            t.at = Where::Local(room);
+        }
         s.params[k] = (s.vars[v].ty, Some(v));
     }
 }

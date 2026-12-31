@@ -93,6 +93,8 @@ struct Printer<'a> {
     done_as: BTreeMap<usize, (String, usize)>,
     /// The function's own arguments that are such objects, and the structure each is.
     objects: BTreeMap<Var, usize>,
+    /// The structure each part with a class of the program's is, by its state.
+    parts_on: BTreeMap<usize, usize>,
     /// And for the arguments of functions called here that are one.
     passed_at: BTreeMap<(u32, usize), String>,
 }
@@ -156,6 +158,7 @@ fn printed<'a>(p: &'a Program, t: &'a Types, s: &'a Source, l: &'a Language, cla
         makes: BTreeMap::new(),
         passed_as: BTreeMap::new(),
         objects: BTreeMap::new(),
+        parts_on: BTreeMap::new(),
         done_as: BTreeMap::new(),
         passed_at: BTreeMap::new(),
     };
@@ -703,6 +706,7 @@ impl<'a> Printer<'a> {
         self.steps();
         self.own_members = self.between_parts();
         self.classes();
+        self.know_things();
         self.function();
         for name in self.written.iter().filter(|w| w.chars().all(|c| c.is_alphanumeric() || c == '_')) {
             self.out = self.out.replacen(&Self::made_here(name), self.makes.get(name).map_or("", |m| m), 1);
@@ -841,6 +845,13 @@ impl<'a> Printer<'a> {
             return Some(self.full(k));
         }
         let name = format!("{}_{b:x}", l.name);
+        // One that nothing's known of takes no room there.
+        if self.linked() && l.size() < b as i32 && l.size() % 4 == 0 {
+            let fields = format!("int more[{}]; ", (b as i32 - l.size()) / 4);
+            let on = self.full(k);
+            self.used.borrow_mut().insert(format!("{name} : {on}"), fields);
+            return Some(name);
+        }
         let fields = l.members(&|x| self.star(x), &|x| self.full(x), Some(b as i32), self.l);
         self.used.borrow_mut().insert(name.clone(), fields);
         Some(name)
@@ -971,6 +982,20 @@ impl<'a> Printer<'a> {
         Self::on(self.ptr(from, l, 20))
     }
 
+    /// The part, with a class of its own, that a place in the object being made or ended is in: its
+    /// name, its structure, and where in that it is.
+    fn in_part(&self, l: usize, at: i32) -> Option<(String, usize, i32)> {
+        if self.making || self.ending || self.s.whole == Whole::Plain || self.t.class(self.s.entry) != Some(l) {
+            return None;
+        }
+        self.shared.keys().find_map(|k| {
+            let t = self.s.things.get(k)?;
+            let Where::Member(o) = t.at else { return None };
+            let on = *self.parts_on.get(k)?;
+            (o <= at && at < o + self.layout(on)?.size()).then(|| (format!("m{k}."), on, at - o))
+        })
+    }
+
     /// Whether a member of the class is written in one of its own stretches.
     fn own(&self, l: usize, at: i32) -> bool {
         let Some(x) = self.layout(l) else { return false };
@@ -1082,7 +1107,15 @@ impl<'a> Printer<'a> {
             Expr::Local(v, 0) if self.linked() && (self.built_on(*v) == Some(l) || self.objects.get(v) == Some(&l)) => format!("&{}", self.var(*v)),
             Expr::Local(v, 0) if let Some(o) = self.object(*v) => {
                 let own = format!("&{}", self.var(*v));
-                if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
+                let on = self.layout(l).is_some_and(|x| {
+                    x.name == o
+                        || self.points(e) == Some(l)
+                            && self.linked()
+                            && o.starts_with(&x.name)
+                            && x.size() % 4 == 0
+                            && matches!(self.s.vars[*v].role, Role::Object(b) if x.size() < b as i32)
+                });
+                if on { own } else { format!("({}){own}", self.star(l)) }
             }
             Expr::Global(a) if self.l.wide && self.scalars.contains_key(a) => format!("({})&DAT_{a:08x}", self.star(l)),
             Expr::Global(a) if let Some(own) = self.data_type(*a) => {
@@ -1119,6 +1152,16 @@ impl<'a> Printer<'a> {
             return Some(format!("{}.{path}", self.var(*v)));
         }
         self.full(l);
+        if *from == Expr::This
+            && let Some((part, on, at)) = self.in_part(l, k)
+        {
+            if at == 0 && self.layout(on).map(|x| &x.name) == Some(name) {
+                return Some(part.trim_end_matches('.').to_string());
+            }
+            if let Some(path) = self.t.part(on, more, at, &|x| self.layout(x).is_some_and(|x| x.name == *name)) {
+                return Some(format!("{part}{path}"));
+            }
+        }
         Some(format!("{}{path}", self.reach(from, l, k)))
     }
 
@@ -1284,6 +1327,12 @@ impl<'a> Printer<'a> {
             return Some((format!("{}.{}", self.var(*v), self.t.path(l, more, k)), f.ty, f.to));
         }
         self.full(l);
+        if *from == Expr::This
+            && let Some((part, on, at)) = self.in_part(l, k)
+            && let Some(f) = self.t.field(on, more, at)
+        {
+            return Some((format!("{part}{}", self.t.path(on, more, at)), f.ty, f.to));
+        }
         Some((format!("{}{}", self.reach(from, l, k), self.t.path(l, more, k)), f.ty, f.to))
     }
 
@@ -1313,7 +1362,11 @@ impl<'a> Printer<'a> {
             if self.hidden(from) || self.thing(*v).is_some() || !self.is_object(*v, l) {
                 return None;
             }
-            return Some((format!("{}.{}", self.var(*v), self.t.unknown(l, more, k, Some(b as i32))?), INT, None));
+            let size = self.layout(l)?.size();
+            if size % 4 == 0 && k >= size && k + 4 <= b as i32 {
+                return (k % 4 == 0 && size > 0).then(|| (format!("{}.more[{}]", self.var(*v), (k - size) / 4), INT, None));
+            }
+            return Some((format!("{}.{}", self.var(*v), self.t.unknown(l, more, k, Some(size.min(b as i32)))?), INT, None));
         }
         let path = self.t.unknown(l, more, k, None)?;
         if self.hidden(from) || *from == Expr::This && self.s.whole != Whole::Plain {
@@ -1454,6 +1507,25 @@ impl<'a> Printer<'a> {
             }
             self.built = None;
             self.out.push_str("};\n");
+        }
+    }
+
+    /// The function's objects with destructors are of the structures their classes are built on.
+    fn know_things(&mut self) {
+        if !self.linked() {
+            return;
+        }
+        let mut found = Vec::new();
+        for (k, t) in &self.s.things {
+            if let (Where::Local(v), Some(Role::Object(b))) = (t.at, if let Where::Local(v) = t.at { self.s.vars.get(v).map(|x| x.role.clone()) } else { None })
+                && self.thing(v) == Some(*k)
+                && let Some(l) = self.structure_of(t, b)
+            {
+                found.push((v, l));
+            }
+        }
+        if let Some(vars) = self.vars.get_mut(&self.s.entry) {
+            vars.0.extend(found);
         }
     }
 
@@ -1933,6 +2005,9 @@ impl<'a> Printer<'a> {
         self.shared.insert(k, name);
         if let Where::Param(v) = t.at {
             self.is_object_of(v, on);
+        }
+        if let (Where::Member(_), Some(l)) = (t.at, self.t.layouts.iter().position(|l| l.name == *on)) {
+            self.parts_on.insert(k, l);
         }
         true
     }

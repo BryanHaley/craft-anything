@@ -451,6 +451,8 @@ fn written(s: &Studied, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guar
         frame::changes(&mut source.body);
         frame::one_compare(&mut source.body);
         frame::one_end(&mut source.body);
+    } else if s.program.visual {
+        frame::own_rooms(&mut source);
     }
     source
 }
