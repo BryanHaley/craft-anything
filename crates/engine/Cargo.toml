@@ -19,6 +19,10 @@ craft-anything-analysis = { workspace = true }
 craft-anything-platform = { workspace = true }
 craft-anything-engines = { workspace = true }
 craft-anything-decompile = { workspace = true }
+# Functions run beside the original's (`beside`), as the engines crate emulates one at a time.
+unicorn-engine = { version = "2.1.5", default-features = false, features = ["arch_x86", "arch_arm", "arch_aarch64", "arch_riscv"] }
+iced-x86 = { workspace = true, features = ["std", "decoder", "intel", "instr_info"] }
+rayon = { workspace = true }
 craft-sniff = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

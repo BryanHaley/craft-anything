@@ -12,6 +12,7 @@ use crate::model::{Effort, Msg, Stop, TurnRequest, Usage};
 use craft_anything_engine::tools::reasm_tools::documents;
 use craft_anything_engine::tools::reasm_tools::format::{self, FORMAT_TOOL};
 use craft_anything_engine::tools::reasm_tools::function_tests::{self, TEST_TOOL};
+use craft_anything_engine::tools::reasm_tools::light::{self, Verdict};
 use craft_anything_engine::tools::reasm_tools::lookup;
 use craft_anything_engine::tools::reasm_tools::stages::{self as st, Changed, Draft, Made, Stage, Stages, key};
 use craft_anything_engine::tools::reasm_tools::tidy::{self, Snapshot};
@@ -28,10 +29,10 @@ const SESSIONS: u32 = 3;
 /// Functions each model takes in a round before what they did is put together.
 const EACH: usize = 3;
 /// How much of the drafts one naming request shows, and how many requests a round has per model.
-const NAMING_BYTES: usize = 24 * 1024;
+pub(super) const NAMING_BYTES: usize = 24 * 1024;
 const NAMING_EACH: usize = 4;
-/// Functions one grouping request lists.
-const GROUPING: usize = 400;
+/// Times a function's names are asked for.
+const NAMING_SESSIONS: u32 = 3;
 /// Times a sharing or grouping is done again without the functions it made worse.
 const AGAIN: usize = 5;
 const ASM_BYTES: usize = 16 * 1024;
@@ -45,15 +46,15 @@ const READABLE: &str = "You make the source of a program that was rebuilt from i
 const NAMING: &str = "You give names to the parts of a program that was rebuilt from its machine code, whose names were made up from addresses. You name things for what they do or hold, as the program's author would have, and leave alone what you can't tell.";
 
 /// What a talk with a model is sent through and told.
-struct Line<'a> {
-    stop: &'a Stop,
-    say: &'a (dyn Fn(String) + Sync),
-    spent: &'a (dyn Fn(&Usage, &str, bool) + Sync),
+pub(super) struct Line<'a> {
+    pub stop: &'a Stop,
+    pub say: &'a (dyn Fn(String) + Sync),
+    pub spent: &'a (dyn Fn(&Usage, &str, bool) + Sync),
 }
 
 /// Ask `slot` until `judge` takes an answer (None) or `answers` are had; `judge` says what is wrong
 /// with one it doesn't take. Whether one was taken.
-fn talk(
+pub(super) fn talk(
     slot: &mut ModelSlot,
     level: Option<Effort>,
     system: &str,
@@ -95,14 +96,14 @@ fn json_in(text: &str) -> Option<Value> {
 }
 
 /// A piece of work for the models, and what came of it.
-type Work<'a, J, R> = dyn Fn(usize, &mut ModelSlot, Option<Effort>, &J) -> Result<R, ToolError> + Sync + 'a;
+pub(super) type Work<'a, J, R> = dyn Fn(usize, &mut ModelSlot, Option<Effort>, &J) -> Result<R, ToolError> + Sync + 'a;
 
 /// What one model did: which it is, each job's place and what came of it, and what stopped it.
 type Lane<R> = (usize, Vec<(usize, R)>, Option<ToolError>);
 
 /// Have the models at once work through `jobs`, each taking the next when it's done with one. What
 /// came of each job done, in the jobs' order, and the first error that stopped a model.
-fn on_all<J: Sync, R: Send>(small: &mut SmallModel, jobs: &[J], work: &Work<'_, J, R>) -> (Vec<(usize, R)>, Option<ToolError>) {
+pub(super) fn on_all<J: Sync, R: Send>(small: &mut SmallModel, jobs: &[J], work: &Work<'_, J, R>) -> (Vec<(usize, R)>, Option<ToolError>) {
     let next = AtomicUsize::new(0);
     let out = small.out.clone();
     let (lead, others) = (small.level, small.workers_level);
@@ -153,7 +154,7 @@ fn read_cut(p: &Path, most: usize) -> String {
     smm::cut(&std::fs::read_to_string(p).unwrap_or_default(), most)
 }
 
-fn fence_of(source: &Path) -> (&'static str, &'static str) {
+pub(super) fn fence_of(source: &Path) -> (&'static str, &'static str) {
     lookup::language_of(&source.to_string_lossy(), true).map_or(("source", ""), |l| (l.name, l.fences.first().copied().unwrap_or_default()))
 }
 
@@ -621,7 +622,7 @@ impl Worker {
     }
 
     /// Where a round's models say what they wait for, and what each reply cost is added up.
-    fn told_to(&self, small: &SmallModel) -> (impl Fn(String) + Sync + use<>, impl Fn(&Usage, &str, bool) + Sync + use<>) {
+    pub(super) fn told_to(&self, small: &SmallModel) -> (impl Fn(String) + Sync + use<>, impl Fn(&Usage, &str, bool) + Sync + use<>) {
         let (feed, tx, wake) = (self.feed.clone(), self.tx.clone(), self.wake.clone());
         let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
         let root = self.usage.as_ref().map(|c| c.root.clone());
@@ -811,41 +812,7 @@ impl Worker {
     fn tidy_step(&mut self, ws: &Workspace, small: &mut SmallModel, splits: &[Split], split: &Split) -> Result<String, ToolError> {
         let mut s = step_of(&split.folder);
         let folder = split.folder.clone();
-        let movable = st::drafts(&folder)
-            .iter()
-            .map(|d| d.source.clone())
-            .chain([PathBuf::from("a.cpp")])
-            .all(|p| lookup::language_of(&p.to_string_lossy(), true).is_some_and(|l| l.taken_apart));
-        if !s.shared {
-            if movable && st::has_drafts_files(&folder) {
-                let line = self.share(split, &mut s)?;
-                s.shared = true;
-                st::keep(&folder, &s)?;
-                return Ok(line);
-            }
-            s.shared = true;
-        }
-        if !s.named {
-            let mut line = self.name(ws, small, split, &mut s)?;
-            if s.named {
-                line.push_str(&self.lay_out(&folder)?);
-            }
-            st::keep(&folder, &s)?;
-            return Ok(line);
-        }
-        if !s.readable {
-            let line = self.readable(ws, small, split, &mut s)?;
-            st::keep(&folder, &s)?;
-            return Ok(line);
-        }
-        if !s.grouped {
-            let line = if movable {
-                let line = self.group(ws, small, split, &s)?;
-                line + &self.whole_files(&folder)?
-            } else {
-                format!("{}: its language's source can't be moved between files here yet, so each function keeps its own file", split.module)
-            };
-            s.grouped = true;
+        if let Some(line) = self.tidy_part(ws, small, split, &mut s)? {
             st::keep(&folder, &s)?;
             return Ok(line);
         }
@@ -872,6 +839,52 @@ impl Worker {
             split.module,
             if wrote.is_empty() { String::new() } else { format!("; {} say what is where", wrote.join(", ")) }
         ))
+    }
+
+    /// One part of the tidying: types shared by the whole program, then files, then names, then the
+    /// files written again. None when all are done.
+    pub(super) fn tidy_part(&mut self, ws: &Workspace, small: &mut SmallModel, split: &Split, s: &mut Stages) -> Result<Option<String>, ToolError> {
+        let folder = split.folder.clone();
+        let movable = st::drafts(&folder)
+            .iter()
+            .map(|d| d.source.clone())
+            .chain([PathBuf::from("a.cpp")])
+            .all(|p| lookup::language_of(&p.to_string_lossy(), true).is_some_and(|l| l.taken_apart));
+        if !s.shared {
+            let line = if movable && st::has_drafts_files(&folder) { Some(self.share(split, s)?) } else { None };
+            s.shared = true;
+            if line.is_some() {
+                return Ok(line);
+            }
+        }
+        if !s.grouped {
+            let line = if movable {
+                self.group(split, s)?
+            } else {
+                format!("{}: its language's source can't be moved between files here yet, so each function keeps its own file", split.module)
+            };
+            s.grouped = true;
+            return Ok(Some(line));
+        }
+        if !s.named {
+            let mut line = self.name(ws, small, split, s)?;
+            if s.named && s.only.is_empty() {
+                line.push_str(&self.lay_out(&folder)?);
+            }
+            return Ok(Some(line));
+        }
+        if !s.readable {
+            let Some(l) = light::of(&folder) else { return self.readable(ws, small, split, s).map(Some) };
+            if let Some(line) = self.write_files(ws, small, split, &l, s)? {
+                return Ok(Some(line));
+            }
+            s.readable = true;
+            s.sessions.clear();
+            // Whether they're the same compiled as anyone who builds the source will.
+            let whole = if movable && s.only.is_empty() { self.whole_files(&folder)? } else { String::new() };
+            return Ok(Some(format!("{}: every file has been written again as far as it could be{whole}", split.module)));
+        }
+        Ok(None)
     }
 
     /// A round of making functions read as a person would write them. The code the compiler makes of
@@ -926,7 +939,7 @@ impl Worker {
             }
             for (r, code) in put.values() {
                 let text = std::fs::read_to_string(&r.source).map_err(|e| ToolError::io(r.source.display(), e))?;
-                let Some(own) = tidy::definition(&text, &r.symbol) else { continue };
+                let Some(own) = tidy::commented(&text, &r.symbol) else { continue };
                 craft_anything_platform::fs::write_atomic(&r.source, format!("{}{}{}", &text[..own.start], code.trim(), &text[own.end..]).as_bytes())?;
             }
             let unlike: BTreeSet<u64> = self.unlike(&folder, &before)?.into_iter().collect();
@@ -1085,6 +1098,11 @@ impl Worker {
             Err(at_fault) => return Ok(at_fault),
         };
         let mut out = c.fell;
+        if let Some(l) = light::of(folder) {
+            let ran = l.behaves(&c.other.iter().copied().collect())?;
+            out.extend(c.other.into_iter().filter(|e| ran.get(e).is_none_or(|v| v.0 != Verdict::Same)));
+            return Ok(out);
+        }
         for e in c.other {
             self.stop.check()?;
             // One without tests is as good as one that fails them: nothing says it still does the same.
@@ -1100,6 +1118,11 @@ impl Worker {
     /// How a build now differs from `before`, or the functions that keep it from building (all of
     /// them when it doesn't say which).
     fn compared(&self, folder: &Path, before: &BTreeMap<String, Made>) -> Result<Result<Changed, Vec<u64>>, ToolError> {
+        if let Some(l) = light::of(folder) {
+            let (now, not) = st::graded(&l.grade()?);
+            let not: Vec<u64> = not.into_iter().filter(|e| before.contains_key(&key(*e))).collect();
+            return Ok(if not.is_empty() { Ok(st::changed(before, &now)) } else { Err(not) });
+        }
         let number = |e: &str| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok();
         let v = self.hybrid(folder)?;
         if v["built"] == true {
@@ -1116,6 +1139,9 @@ impl Worker {
     }
 
     fn scores(&self, folder: &Path) -> Result<BTreeMap<String, Made>, ToolError> {
+        if let Some(l) = light::of(folder) {
+            return Ok(st::graded(&l.grade()?).0);
+        }
         Ok(st::made(&self.hybrid(folder)?))
     }
 
@@ -1152,18 +1178,22 @@ impl Worker {
     /// put in everywhere at once.
     fn name(&mut self, ws: &Workspace, small: &mut SmallModel, split: &Split, s: &mut Stages) -> Result<String, ToolError> {
         let folder = split.folder.clone();
-        let left: Vec<st::Unnamed> = st::unnamed(&folder).into_iter().filter(|u| s.sessions.get(&key(u.entry)).copied().unwrap_or(0) < 2).collect();
+        let mut left: Vec<st::Unnamed> =
+            st::unnamed(&folder).into_iter().filter(|u| s.works_on(u.entry) && s.sessions.get(&key(u.entry)).copied().unwrap_or(0) < NAMING_SESSIONS).collect();
+        // A file's functions together, those that had fewer turns first.
+        left.sort_by_cached_key(|u| (s.sessions.get(&key(u.entry)).copied().unwrap_or(0), u.file.clone(), u.entry));
         if left.is_empty() {
             s.named = true;
             s.sessions.clear();
-            let more = st::unnamed(&folder);
+            let more: Vec<st::Unnamed> = st::unnamed(&folder).into_iter().filter(|u| s.works_on(u.entry)).collect();
             let rest: BTreeSet<&String> = more.iter().flat_map(|u| &u.left).collect();
             return Ok(format!("{}: every function has been named; {} made-up names are left that nobody could tell a meaning for", split.module, rest.len()));
         }
         let mut jobs: Vec<Vec<&st::Unnamed>> = Vec::new();
         let mut size = usize::MAX;
         for u in &left {
-            if size.saturating_add(u.source.len()) > NAMING_BYTES {
+            let other = jobs.last().and_then(|j| j.last()).is_some_and(|l| l.file != u.file && l.file.starts_with("src/"));
+            if other || size.saturating_add(u.source.len()) > NAMING_BYTES {
                 if jobs.len() >= (1 + small.workers.len()) * NAMING_EACH {
                     break;
                 }
@@ -1182,7 +1212,7 @@ impl Worker {
         let (done, error) = on_all(small, &jobs, &|_, slot, level, job: &Vec<&st::Unnamed>| {
             let mut given = Value::Null;
             let first = naming_text(&split.module, job, &shared) + &note;
-            talk(slot, level, NAMING, first, 2, &Line { stop: &stop, say: &say, spent: &spent }, &mut |text| {
+            talk(slot, level.or(Some(Effort::Low)), NAMING, first, 2, &Line { stop: &stop, say: &say, spent: &spent }, &mut |text| {
                 Ok(match json_in(text).filter(Value::is_object) {
                     Some(v) => {
                         given = v;
@@ -1199,6 +1229,14 @@ impl Worker {
                 *s.sessions.entry(key(u.entry)).or_default() += 1;
             }
             given.push(names_in(&v));
+            if let (Some(file), Some(name)) = (jobs[i].first().map(|u| &u.file), v["file"].as_str()) {
+                let folder = &folder;
+                let new = Path::new(file).with_file_name(name.trim().trim_start_matches("src/")).to_string_lossy().replace('\\', "/");
+                // One the program itself names keeps its name.
+                if tidy::is_made_up_file(file) {
+                    tidy::rename_file(folder, file, &new)?;
+                }
+            }
         }
         let before = self.scores(&folder)?;
         let mut came = Named::default();
@@ -1253,37 +1291,14 @@ impl Worker {
         }
     }
 
-    fn group(&mut self, ws: &Workspace, small: &mut SmallModel, split: &Split, s: &Stages) -> Result<String, ToolError> {
+    /// Put each function in the source file the program itself says it was in, or was next to.
+    fn group(&mut self, split: &Split, s: &Stages) -> Result<String, ToolError> {
         let folder = split.folder.clone();
-        let list = st::listed(&folder);
-        let known: BTreeSet<u64> = list.iter().map(|f| f.0).collect();
-        let mut files: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        let stop = Stop::for_tool(self.stop.clone());
-        let (say, spent) = self.told_to(small);
-        let note = smm::small_model_note(ws).map(|n| format!("\n\nThe person's note: {n}")).unwrap_or_default();
-        let level = small.level;
-        let mut about: BTreeMap<String, String> = BTreeMap::new();
-        for part in list.chunks(GROUPING) {
-            let first = grouping_text(&split.module, part, &files) + &note;
-            let mut given: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-            talk(&mut small.slot, level, NAMING, first, 2, &Line { stop: &stop, say: &say, spent: &spent }, &mut |text| {
-                let Some(v) = json_in(text) else { return Ok(Some("That isn't one JSON object in a ```json block. Answer with only that.".into())) };
-                given = files_in(&v, &known);
-                let said = v["about"].as_object().into_iter().flatten().filter_map(|(f, a)| Some((f.clone(), a.as_str()?.trim().to_string())));
-                about.extend(said.filter(|(f, a)| given.contains_key(f) && !a.is_empty()));
-                Ok(given
-                    .is_empty()
-                    .then(|| "It names no file under src/ with functions of the list. Answer as {\"src/Name.cpp\": [\"0x401000\"]}.".to_string()))
-            })?;
-            let placed: BTreeSet<u64> = files.values().chain(given.values()).flatten().copied().collect();
-            for (f, e) in given {
-                files.entry(f).or_default().extend(e);
-            }
-            // One it left out goes where its place in the original is.
-            for (entry, _, _, place) in part.iter().filter(|p| !placed.contains(&p.0)) {
-                files.entry(if place.is_empty() { "src/Program.cpp".into() } else { place.clone() }).or_default().push(*entry);
-            }
+        let mut files = st::by_place(&folder);
+        if !s.only.is_empty() {
+            files.retain(|_, e| e.iter().any(|e| s.works_on(*e)));
         }
+        let about: BTreeMap<String, String> = BTreeMap::new();
         // A function has one place.
         let mut seen = BTreeSet::new();
         for e in files.values_mut() {
@@ -1300,7 +1315,7 @@ impl Worker {
                 let rest = before.len().saturating_sub(done.moved.len());
                 documents::write_all(&folder, &about)?;
                 return Ok(format!(
-                    "{}: {} functions are in {} files by what they do, with {} headers; {rest} keep a file of their own",
+                    "{}: {} functions are in {} files, by the files the program names and where they are, with {} headers; {rest} keep a file of their own",
                     split.module,
                     done.moved.len(),
                     files.len(),
@@ -1333,8 +1348,12 @@ fn naming_text(module: &str, job: &[&st::Unnamed], shared: &str) -> String {
         .iter()
         .map(|u| format!("\n=== {} at {:#x} ===\nMade-up names in it: {}\n{}\n", u.symbol, u.entry, u.left.join(", "), smm::cut(&u.source, SOURCE_BYTES)))
         .collect();
+    let file = job.first().map(|u| u.file.as_str()).filter(|f| tidy::is_made_up_file(f));
+    let extension = file.and_then(|f| f.rsplit('.').next()).unwrap_or_default();
+    let asked = if file.is_some() { format!(", \"file\": \"Fire.{extension}\"") } else { String::new() };
+    let last = if file.is_some() { "\n- file: what their source file should be called, for its subject." } else { "" };
     format!(
-        "These functions of {module} still have names made up from addresses and numbers.\n\nWhat the program declares of them:\n{}\n{functions}\nGive each made-up name a real one. Answer with one ```json block:\n{{\"names\": {{\"sub_00401000\": \"Fire_Spread\", \"Class_00402000\": \"Fire\", \"DAT_00502b04\": \"g_spreadRate\"}}, \"members\": {{\"Class_00402000\": {{\"field_4\": \"heat\"}}}}, \"locals\": {{\"0x401000\": {{\"a1\": \"seconds\", \"i2\": \"next\"}}}}}}\n- names: functions, types and data, which the whole program shares. A name must not be used for two things anywhere, so make a function's say what it is of (Fire_Spread, not Update).\n- members: by the type that has them, under its name above. locals: parameters and variables, by the function's address.\n- Follow the names already given. Use the text and the calls in the code to tell what things are. Leave out what you can't tell.",
+        "These functions of {module} still have names made up from addresses and numbers.\n\nWhat the program declares of them:\n{}\n{functions}\nGive each made-up name a real one. Answer with one ```json block:\n{{\"names\": {{\"sub_00401000\": \"Fire_Spread\", \"Class_00402000\": \"Fire\", \"DAT_00502b04\": \"g_spreadRate\"}}, \"members\": {{\"Class_00402000\": {{\"field_4\": \"heat\"}}}}, \"locals\": {{\"0x401000\": {{\"a1\": \"seconds\", \"i2\": \"next\"}}}}{asked}}}\n- names: functions, types and data, which the whole program shares. A name must not be used for two things anywhere, so make a function's say what it is of (Fire_Spread, not Update).\n- members: by the type that has them, under its name above. locals: parameters and variables, by the function's address.\n- Follow the names already given. Use the text and the calls in the code to tell what things are. Name a thing whose meaning you can't tell for how it's used: every made-up name in the lists needs one.{last}",
         smm::cut(&types, NAMING_BYTES)
     )
 }
@@ -1383,48 +1402,6 @@ fn names_in(v: &Value) -> tidy::Names {
             .filter_map(|(k, m)| Some((u64::from_str_radix(k.trim_start_matches("0x"), 16).ok()?, pairs(m))))
             .collect(),
     }
-}
-
-fn grouping_text(module: &str, part: &[(u64, String, Vec<String>, String)], so_far: &BTreeMap<String, Vec<u64>>) -> String {
-    let list: String = part
-        .iter()
-        .map(|(e, n, calls, place)| {
-            let calls = if calls.is_empty() { String::new() } else { format!(" calls {}", calls.join(", ")) };
-            let place = if place.is_empty() { String::new() } else { format!(" [{place}]") };
-            format!("{e:#x} {n}{place}{calls}\n")
-        })
-        .collect();
-    let files = if so_far.is_empty() {
-        String::new()
-    } else {
-        format!("\nFiles named so far, to go on using: {}\n", so_far.keys().cloned().collect::<Vec<_>>().join(", "))
-    };
-    format!(
-        "Put the functions of {module} into source files by what they do, as its author would have. They are in the order the original has them, where functions of one file are next to each other; a name in brackets is the file the original's own text says a function is near.\n{files}\n{list}\nAnswer with one ```json block that has every address once: {{\"src/Fire.cpp\": [\"0x401000\", \"0x401040\"]}}. Name each file for its subject, straight under src/, with the extension of the program's language. Files of 5 to 40 functions read best. In the same object, \"about\" says in a few words what each file is about: {{\"about\": {{\"src/Fire.cpp\": \"How fire spreads and burns out\"}}}}."
-    )
-}
-
-/// The files an answer names under src/, with the functions of the list each has.
-fn files_in(v: &Value, known: &BTreeSet<u64>) -> BTreeMap<String, Vec<u64>> {
-    let ok = |f: &str| {
-        f.strip_prefix("src/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c)))
-            && lookup::language_of(f, true).is_some_and(|l| l.taken_apart)
-    };
-    v.as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(f, _)| ok(f))
-        .map(|(f, e)| {
-            let entries = e
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|a| u64::from_str_radix(a.as_str()?.trim_start_matches("0x"), 16).ok())
-                .filter(|e| known.contains(e));
-            (f.clone(), entries.collect::<Vec<u64>>())
-        })
-        .filter(|(_, e)| !e.is_empty())
-        .collect()
 }
 
 #[cfg(test)]
@@ -1503,9 +1480,8 @@ mod tests {
 
     #[test]
     fn an_answer_is_read_for_only_what_was_asked() {
-        let v =
-            json_in("Here:\n```json\n{\"src/Fire.cpp\": [\"0x1000\", \"0x9999\"], \"../evil.cpp\": [\"0x1000\"], \"src/a.exe\": [\"0x1000\"]}\n```").unwrap();
-        assert_eq!(files_in(&v, &[0x1000].into()), [("src/Fire.cpp".to_string(), vec![0x1000])].into(), "files under src/ with functions of the list");
+        let v = json_in("Here:\n```json\n{\"names\": {}}\n```").unwrap();
+        assert!(v.is_object() && json_in("no block").is_none());
         let n = names_in(&json!({"names": {"sub_00001000": "Fire_Spread", "x": 3}, "locals": {"0x1000": {"a1": "seconds"}}}));
         assert_eq!(n.names, [("sub_00001000".to_string(), "Fire_Spread".to_string())].into());
         assert_eq!(n.locals[&0x1000]["a1"], "seconds");

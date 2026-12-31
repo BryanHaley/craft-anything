@@ -1547,7 +1547,7 @@ fn first_pass(folder: &Path, f: &Function) -> bool {
 struct Kept(String);
 
 /// What the split's shared headers declare, by the names each declares.
-struct Declared {
+pub(super) struct Declared {
     items: Vec<String>,
     named: BTreeMap<String, Vec<usize>>,
     /// The declarations each one uses.
@@ -1562,7 +1562,7 @@ fn words_of(text: &str) -> BTreeSet<&str> {
 }
 
 impl Declared {
-    fn open(folder: &Path) -> Declared {
+    pub(super) fn open(folder: &Path) -> Declared {
         use super::small_model::{Kind, items};
         let shared = super::shared::text(folder);
         let mut out = Declared {
@@ -1592,7 +1592,7 @@ impl Declared {
     }
 
     /// Every declaration `text` uses, and what those use.
-    fn used_by(&self, text: &str) -> String {
+    pub(super) fn used_by(&self, text: &str) -> String {
         let mut seen: BTreeSet<usize> = BTreeSet::new();
         let mut todo = self.used_in(text);
         while let Some(k) = todo.pop() {

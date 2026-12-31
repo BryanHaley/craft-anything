@@ -43,6 +43,28 @@ fn words(v: &Value, key: &str) -> Vec<String> {
     v.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
+/// Where code starts in a 32-bit Windows program besides the starts known: what nothing calls by an
+/// address in the code, and what that leads to.
+pub fn missed(program: Vec<u8>, known: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let Some(image) = Image::pe(program) else { return BTreeSet::new() };
+    let mut p = Program::new(image, known, BTreeMap::new());
+    all_starts(&mut p, known, &BTreeMap::new()).difference(known).copied().collect()
+}
+
+/// The starts known and those `p` turns out to have, with `p` read again from all of them.
+fn all_starts(p: &mut Program, known: &BTreeSet<u32>, names: &BTreeMap<u32, String>) -> BTreeSet<u32> {
+    let mut starts = known.clone();
+    for _ in 0..8 {
+        let before = starts.len();
+        starts.extend(crate::cover::starts(p));
+        if starts.len() == before {
+            break;
+        }
+        *p = Program::new(std::mem::take(&mut p.image), &starts, names.clone());
+    }
+    starts
+}
+
 /// Where each name a function uses is, and where the original has the functions its object has a copy of.
 pub type Named = (Vec<(String, u32)>, BTreeMap<String, u32>);
 
@@ -90,15 +112,7 @@ impl Split {
         }
         let mut program = Program::new(image, &starts, names.clone());
         // What the split missed, and what those lead to.
-        let mut starts = starts;
-        for _ in 0..8 {
-            let before = starts.len();
-            starts.extend(crate::cover::starts(&program));
-            if starts.len() == before {
-                break;
-            }
-            program = Program::new(std::mem::take(&mut program.image), &starts, names.clone());
-        }
+        all_starts(&mut program, &starts, &names);
         let library_blocks = blocks(&program, &library);
         // What a split didn't recognise of the library, by its code.
         libs.import(&program.image, &libraries);

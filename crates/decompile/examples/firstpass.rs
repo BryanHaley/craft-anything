@@ -7,6 +7,7 @@
 //! firstpass <split> beside <program with what was made> <where each is> [entries file]
 //! ```
 
+#[path = "../../engine/src/tools/reasm_tools/beside.rs"]
 mod beside;
 
 use craft_anything_decompile::split::Split;
@@ -450,48 +451,19 @@ fn link(s: &Split, dir: &Path, out: &Path, only: &str) {
         .zip(s.compiler.compile(&texts))
         .filter_map(|(w, m)| Some((w.0, theirs.get(&w.0).cloned().or_else(|| Some(m.ok()?.bytes().to_vec()))?)))
         .collect();
-    let mut libraries = s.libraries.clone();
-    let mut kit = whole::kit(s, &made, &libraries);
-    // What a library's function is called says what those it calls are.
-    while libraries.look(&s.program, &kit.unnamed, 5) > 0 {
-        kit = whole::kit(s, &made, &libraries);
-    }
+    let l = match whole::link(s, &made, out, std::env::var_os("WATCH").is_some()) {
+        Ok(l) => l,
+        Err(e) => return eprintln!("{e}"),
+    };
+    let kit = &l.kit;
     for (e, why) in &kit.left {
         println!("{e:08x} {why}");
     }
     println!("{} objects; nothing is known of {:?}", kit.objects.len(), kit.nothing);
-    println!("nothing names {:x?}", kit.unnamed);
-    let work = out.with_extension("link");
-    let _ = std::fs::remove_dir_all(&work);
-    if std::fs::create_dir_all(&work).is_err() {
-        return eprintln!("{} can't be made", work.display());
-    }
-    let mut said = format!(
-        "/NOLOGO /OUT:\"{}\" /MAP:\"{}\" /BASE:{:#x} /FIXED /SUBSYSTEM:WINDOWS /OPT:NOREF /OPT:NOICF /NODEFAULTLIB /FORCE:UNRESOLVED\n",
-        out.display(),
-        out.with_extension("map").display(),
-        s.program.image.base
-    );
-    let mut put = |name: String, b: &[u8]| {
-        said.push_str(&format!("{name}\n"));
-        std::fs::write(work.join(name), b)
-    };
-    let mut done = put("rest.obj".into(), &kit.rest);
-    for (e, b) in &kit.objects {
-        done = done.and_then(|()| put(format!("{e:08x}.obj"), b));
-    }
-    for f in &libraries.files {
-        said.push_str(&format!("\"{}\"\n", f.display()));
-    }
-    said.push_str("kernel32.lib user32.lib gdi32.lib advapi32.lib ole32.lib winmm.lib uuid.lib\n");
-    if let Err(e) = done.and_then(|()| std::fs::write(work.join("all.rsp"), said)) {
-        return eprintln!("{e}");
-    }
-    let bin = s.compiler.program.with_file_name("LINK.EXE");
-    let libs: Vec<String> = s.compiler.include.iter().filter_map(|i| Some(i.parent()?.join("lib").display().to_string())).collect();
-    match std::process::Command::new(bin).arg("@all.rsp").current_dir(&work).env("LIB", libs.join(";")).output() {
-        Ok(o) => println!("{}\n{}", o.status, String::from_utf8_lossy(&o.stdout)),
-        Err(e) => eprintln!("{e}"),
+    println!("nothing names {:x?}\n{}", kit.unnamed, l.said);
+    if !l.watched.is_empty() {
+        let list: String = l.watched.iter().map(|e| format!("{e:08x}\n")).collect();
+        let _ = std::fs::write(out.with_extension("watched"), list);
     }
     // Where everything is now: `original new`, and `c` for a function that has other code.
     let same: Vec<u32> = made

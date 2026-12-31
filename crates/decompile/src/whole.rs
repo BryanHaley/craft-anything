@@ -10,6 +10,7 @@ use crate::object::Object;
 use crate::program::Program;
 use crate::score::address_in;
 use crate::split::Split;
+use craft_anything_platform::process::Process;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -170,6 +171,134 @@ pub fn library_names(p: &Program, known: &[Known]) -> BTreeMap<u32, String> {
         }
     }
     out
+}
+
+/// What writes down which functions ran as the program ends: in C, for the project's own compiler.
+const LAST: &str = r#"
+typedef unsigned long D;
+typedef void *H;
+__declspec(dllimport) H __stdcall CreateFileA(const char *, D, D, void *, D, D, H);
+__declspec(dllimport) int __stdcall WriteFile(H, const void *, D, D *, void *);
+__declspec(dllimport) int __stdcall CloseHandle(H);
+__declspec(dllimport) H __stdcall GetCurrentProcess(void);
+__declspec(dllimport) int __stdcall TerminateProcess(H, unsigned);
+extern unsigned char craft_seen[];
+extern D craft_count;
+static void __stdcall craft_end(unsigned code)
+{
+    D n;
+    H f = CreateFileA("craft-seen.bin", 0x40000000, 0, 0, 2, 0x80, 0);
+    if (f != (H)-1) {
+        WriteFile(f, craft_seen, craft_count, &n, 0);
+        CloseHandle(f);
+    }
+    TerminateProcess(GetCurrentProcess(), code);
+}
+void (__stdcall *craft_exit)(unsigned) = craft_end;
+"#;
+
+/// The file a watched program leaves where it was run: a byte for each function, 1 when it ran.
+pub const SEEN: &str = "craft-seen.bin";
+
+/// A program linked from its functions' objects, with nothing of the original's code in it.
+#[derive(Debug, Default)]
+pub struct Linked {
+    pub kit: Kit,
+    /// What the linker said, and whether it was done.
+    pub said: String,
+    pub done: bool,
+    /// The functions of a watched one, in the order [`SEEN`] has them.
+    pub watched: Vec<u32>,
+}
+
+/// Link `made`, each function's object, into a program at `out` with the toolchain's own linker and
+/// libraries. `watch`: have it note each function that runs, in [`SEEN`].
+pub fn link(s: &Split, made: &[(u32, Vec<u8>)], out: &std::path::Path, watch: bool) -> Result<Linked, String> {
+    let mut libraries = s.libraries.clone();
+    let mut done = Linked { kit: kit(s, made, &libraries), ..Linked::default() };
+    // What a library's function is called says what those it calls are.
+    while libraries.look(&s.program, &done.kit.unnamed, 5) > 0 {
+        done.kit = kit(s, made, &libraries);
+    }
+    let more = if watch { watched(s, &mut done)? } else { Vec::new() };
+    let work = out.with_extension("link");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let mut said = format!(
+        "/NOLOGO /OUT:\"{}\" /MAP:\"{}\" /BASE:{:#x} /FIXED /SUBSYSTEM:WINDOWS /OPT:NOREF /OPT:NOICF /NODEFAULTLIB /FORCE:UNRESOLVED\n",
+        out.display(),
+        out.with_extension("map").display(),
+        s.program.image.base
+    );
+    let mut put = |name: String, b: &[u8]| {
+        said.push_str(&format!("{name}\n"));
+        std::fs::write(work.join(&name), b).map_err(|e| format!("{name}: {e}"))
+    };
+    for (k, b) in more.iter().enumerate() {
+        put(format!("watch{k}.obj"), b)?;
+    }
+    put("rest.obj".into(), &done.kit.rest)?;
+    for (e, b) in &done.kit.objects {
+        put(format!("{e:08x}.obj"), b)?;
+    }
+    for f in &libraries.files {
+        said.push_str(&format!("\"{}\"\n", f.display()));
+    }
+    said.push_str("kernel32.lib user32.lib gdi32.lib advapi32.lib ole32.lib winmm.lib uuid.lib\n");
+    std::fs::write(work.join("all.rsp"), said).map_err(|e| e.to_string())?;
+    let bin = s.compiler.program.with_file_name("LINK.EXE");
+    let libs: Vec<String> = s.compiler.include.iter().filter_map(|i| Some(i.parent()?.join("lib").display().to_string())).collect();
+    let ran = Process::new(&bin)
+        .arg("@all.rsp")
+        .cwd(&work)
+        .env("LIB", libs.join(";"))
+        .timeout(std::time::Duration::from_secs(600))
+        .run()
+        .map_err(|e| format!("{}: {}", bin.display(), e.message))?;
+    done.said = ran.stdout_text();
+    done.done = out.is_file();
+    Ok(done)
+}
+
+/// Have each function of `l` note that it ran before it does: the objects that go with that.
+fn watched(s: &Split, l: &mut Linked) -> Result<Vec<Vec<u8>>, String> {
+    let unit = crate::compiler::Unit { text: LAST.into(), cpp: false };
+    let made = s.compiler.compile(&[unit]).pop().ok_or("nothing was compiled")?.map_err(|f| format!("{:?}", f.errors))?;
+    let end = Whole::read(made.bytes())
+        .and_then(|o| renamed(made.bytes(), &o, &mut |y| (y.name == "_craft_exit").then(|| ("__imp__ExitProcess@4".to_string(), None))))
+        .ok_or("its object can't be read")?;
+    let mut w = Writer::default();
+    let (text, data) = (w.section(".text$seen", CODE), w.section(".data$seen", DATA));
+    for (e, b) in &mut l.kit.objects {
+        let own = name_of(*e);
+        let inner = format!("_ran_{e:08x}");
+        let Some(o) = Whole::read(b) else { continue };
+        if !o.symbols.values().any(|y| y.name == own && y.section > 0) {
+            continue;
+        }
+        let Some(new) = renamed(b, &o, &mut |y| (y.name == own && y.section > 0).then(|| (inner.clone(), None))) else { continue };
+        *b = new;
+        // mov byte ptr [seen + k], 1; jmp to it
+        let at = w.sections[text].bytes.len() as u32;
+        let k = l.watched.len() as u32;
+        w.sections[text].bytes.extend([0xc6, 0x05]);
+        w.sections[text].bytes.extend(k.to_le_bytes());
+        w.sections[text].bytes.extend([1, 0xe9, 0, 0, 0, 0]);
+        w.sections[text].places.extend([(at + 2, "_craft_seen".to_string(), DIR32), (at + 8, inner, REL32)]);
+        w.names.insert(own, (text, at));
+        l.watched.push(*e);
+    }
+    let n = l.watched.len() as u32;
+    w.sections[data].bytes.extend(n.to_le_bytes());
+    w.sections[data].bytes.resize(4 + n as usize, 0);
+    w.names.insert("_craft_count".into(), (data, 0));
+    w.names.insert("_craft_seen".into(), (data, 4));
+    Ok(vec![end, w.write()])
+}
+
+/// An object with the original's address in the name of each thing `place` knows the address of.
+pub fn by_place(object: &[u8], place: &dyn Fn(&str) -> Option<u32>) -> Option<Vec<u8>> {
+    renamed(object, &Whole::read(object)?, &mut |y| Some((format!("_sub_{:08x}", place(&y.name)?), None)))
 }
 
 /// A new name, and what those that use it use instead.

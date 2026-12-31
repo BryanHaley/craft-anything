@@ -1471,10 +1471,12 @@ dependencies = [
  "craft-sniff",
  "dirs",
  "hex",
+ "iced-x86",
  "image",
  "log",
  "object 0.36.7",
  "png 0.17.16",
+ "rayon",
  "regex",
  "schemars",
  "serde",
@@ -1485,6 +1487,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
+ "unicorn-engine",
 ]
 
 [[package]]

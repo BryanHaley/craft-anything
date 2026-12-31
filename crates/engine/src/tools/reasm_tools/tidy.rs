@@ -112,7 +112,7 @@ pub struct GroupParams {
     pub about: BTreeMap<String, String>,
 }
 
-fn folder_of(s: &str) -> Result<PathBuf, ToolError> {
+pub(super) fn folder_of(s: &str) -> Result<PathBuf, ToolError> {
     let p = PathBuf::from(s);
     if p.is_absolute() { Ok(p) } else { Err(ToolError::invalid("folder must be an absolute path (a split's folder)")) }
 }
@@ -144,6 +144,67 @@ pub(super) fn source_of(folder: &Path, f: &Function) -> PathBuf {
 /// Where `symbol` (or a class's member of that name) is defined in `text`.
 pub fn definition(text: &str, symbol: &str) -> Option<Item> {
     items(text).into_iter().find(|i| i.kind == Kind::Definition && i.key.rsplit("::").next() == Some(symbol))
+}
+
+/// The same with the comment right above it.
+pub fn commented(text: &str, symbol: &str) -> Option<std::ops::Range<usize>> {
+    let own = definition(text, symbol)?;
+    let mut from = own.start;
+    while let Some(line) = text[..from].strip_suffix('\n').map(|t| t.rfind('\n').map_or(0, |i| i + 1)) {
+        let said = text[line..from].trim();
+        if said.starts_with("//") {
+            from = line;
+        } else if said.ends_with("*/") {
+            match text[..from].rfind("/*") {
+                Some(open) if text[..open].rsplit('\n').next().is_some_and(|b| b.trim().is_empty()) => from = text[..open].rfind('\n').map_or(0, |i| i + 1),
+                _ => break,
+            }
+        } else {
+            break;
+        }
+    }
+    Some(from..own.end)
+}
+
+/// Whether a source file's name was made up from an address, or says only that it's the program's.
+pub fn is_made_up_file(name: &str) -> bool {
+    let stem = name.rsplit('/').next().and_then(|n| n.split('.').next()).unwrap_or_default();
+    stem == "Program" || stem.strip_prefix("unit_").is_some_and(|h| h.len() >= 4 && h.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Give a source file another name, and its header too. False when there is no such file, or one of
+/// that name already.
+pub fn rename_file(folder: &Path, old: &str, new: &str) -> Result<bool, ToolError> {
+    let ok = |n: &str| n.strip_prefix("src/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| is_word(c) || ".-".contains(c)));
+    let (from, to) = (folder.join(old), folder.join(new));
+    let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let header = |p: &Path| folder.join("include").join(format!("{}.h", stem(p)));
+    if !ok(old) || !ok(new) || from.extension() != to.extension() || !from.is_file() || to.exists() || header(&to).exists() {
+        return Ok(false);
+    }
+    let mut rec = record(folder)?;
+    std::fs::rename(&from, &to).map_err(|e| ToolError::io(from.display(), e))?;
+    for f in rec.functions.iter_mut() {
+        if source_of(folder, f) == from {
+            f.source = to.display().to_string();
+        }
+    }
+    write(&folder.join(RECORD), &serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::invalid(e.to_string()))?)?;
+    if header(&from).is_file() {
+        let (was, is) = (stem(&from), stem(&to));
+        std::fs::rename(header(&from), header(&to)).map_err(|e| ToolError::io(header(&from).display(), e))?;
+        let line = |n: &str| format!("#include \"{n}.h\"");
+        for p in files_in(&folder.join("include")) {
+            let text = read(&p)?;
+            let guards = (guard_of(&format!("{was}.h")), guard_of(&format!("{is}.h")));
+            let now = text.replace(&line(&was), &line(&is));
+            let now = if p == header(&to) { now.replace(&guards.0, &guards.1) } else { now };
+            if now != text {
+                put(&p, &now)?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Everything a tidying step may change, as it was.
@@ -1324,6 +1385,13 @@ mod tests {
 
     fn text(f: &Path, n: &str) -> String {
         std::fs::read_to_string(f.join(n)).unwrap()
+    }
+
+    #[test]
+    fn a_function_goes_with_the_comment_above_it() {
+        let text = "int g;\n\n// Not about it.\n\n// Counts up,\n/* and\n   on. */\nint f(int a)\n{\n    return a + 1;\n}\n";
+        let r = commented(text, "f").unwrap();
+        assert!(text[r.clone()].starts_with("// Counts up,\n/* and") && text[r].ends_with('}'));
     }
 
     #[test]

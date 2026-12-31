@@ -67,6 +67,11 @@ struct Printer<'a> {
     unlike: BTreeSet<u32>,
     /// The structure that the class being written is built on.
     built: Option<usize>,
+    /// Which stretches of an object being made or ended are written as its class's own members,
+    /// between the parts that have constructors and destructors.
+    own_members: Vec<(i32, i32)>,
+    /// The argument that says where to put the structure given back, where it's written as given.
+    back: Option<Var>,
     /// Where the destructors are of classes nobody knows, for a `delete` of one.
     ended: RefCell<BTreeSet<usize>>,
 }
@@ -115,6 +120,8 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         scalars: BTreeMap::new(),
         unseen: None,
         built: None,
+        own_members: Vec::new(),
+        back: None,
         unlike: BTreeSet::new(),
         ended: RefCell::default(),
     };
@@ -614,6 +621,7 @@ impl<'a> Printer<'a> {
         }
         self.by_value();
         self.steps();
+        self.own_members = self.between_parts();
         self.classes();
         self.function();
         let used = std::mem::take(&mut *self.used.borrow_mut());
@@ -813,6 +821,63 @@ impl<'a> Printer<'a> {
         self.plain().then(|| self.t.class(self.s.entry))?
     }
 
+    /// How many bytes of an object one of its parts is written as, of those up to the next.
+    fn part_size(&self, k: usize, t: &Thing, bytes: u32) -> u32 {
+        let plain = !self.s.inner.contains_key(&k) && ended_part(t).is_none();
+        let known = self.structure_of(t, bytes).filter(|_| plain).and_then(|l| self.layout(l)).map_or(bytes, |l| (l.size() as u32).next_multiple_of(4));
+        if t.many.is_some() || t.at == Where::Member(0) && self.s.base.is_some() { bytes } else { known.min(bytes) }
+    }
+
+    /// The stretches of an object that are its class's own, where the class is known.
+    fn between_parts(&self) -> Vec<(i32, i32)> {
+        if self.s.whole == Whole::Plain || !self.linked() || self.s.base.is_some() || self.is_of(self.s.entry).is_some() {
+            return Vec::new();
+        }
+        let Some(size) = self.t.class(self.s.entry).and_then(|l| self.layout(l)).filter(|l| l.plain.is_none()).map(Layout::size) else { return Vec::new() };
+        let parts: BTreeMap<i32, usize> = self.s.things.iter().filter_map(|(k, t)| if let Where::Member(o) = t.at { Some((o, *k)) } else { None }).collect();
+        let mut at = if self.s.table.is_some() { 4 } else { 0 };
+        let mut out = Vec::new();
+        for (n, (o, k)) in parts.iter().enumerate() {
+            let next = parts.keys().nth(n + 1).copied();
+            let t = &self.s.things[k];
+            if *o > at {
+                out.push((at, *o));
+            }
+            at = match (t.many, next) {
+                (Some(m), _) => o + (m.size * m.count) as i32,
+                (None, Some(n)) => o + self.part_size(*k, t, (n - o) as u32) as i32,
+                // The last is as large as it's known to be.
+                (None, None) => {
+                    let room = (size - o).max(4) as u32;
+                    if self.structure_of(t, room).is_none() || self.s.inner.contains_key(k) || ended_part(t).is_some() {
+                        return out;
+                    }
+                    o + self.part_size(*k, t, room) as i32
+                }
+            };
+        }
+        if size > at {
+            out.push((at, size));
+        }
+        out
+    }
+
+    /// What the name of a member at a place in an object comes after.
+    fn reach(&self, from: &Expr, l: usize, at: i32) -> String {
+        if *from == Expr::This && !self.making && !self.ending && self.t.class(self.s.entry) == Some(l) && self.own(l, at) {
+            return "this->".to_string();
+        }
+        Self::on(self.ptr(from, l, 20))
+    }
+
+    /// Whether a member of the class is written in one of its own stretches.
+    fn own(&self, l: usize, at: i32) -> bool {
+        let Some(x) = self.layout(l) else { return false };
+        let field = x.fields.range(..=at).next_back().map(|(k, f)| (*k, k + f.ty.bytes(self.l.short) as i32));
+        let part = x.parts.range(..=at).next_back().map(|(k, p)| (*k, k + p.1));
+        [field, part].into_iter().flatten().any(|(a, b)| at < b && self.own_members.iter().any(|(x, y)| *x <= a && b <= *y))
+    }
+
     /// The structure an object with a destructor is, where all of it is known.
     fn structure_of(&self, t: &Thing, bytes: u32) -> Option<usize> {
         if !self.linked() || t.many.is_some() {
@@ -870,6 +935,10 @@ impl<'a> Printer<'a> {
             Expr::Cast(t, x) if self.l.wide && t.size() == 8 && x.is_address() => return self.ptr(x, l, rank),
             Expr::Call(c) if matches!(c.who, Who::At { at, .. } if self.gives(at, c.gives) == Some(l)) => return self.call(c),
             Expr::Call(c) if let Some(new) = self.new_object(c, l) => return new,
+            Expr::Made(k, c) if self.linked() && self.t.handed_by(*k, c) == Some(l) => {
+                let s = format!("&{}", self.calling(c, true));
+                return if rank > 11 { format!("({s})") } else { s };
+            }
             Expr::This if self.this().is_some_and(|k| k == l || self.derives(k, l)) => return "this".to_string(),
             Expr::Var(v) if self.declared(*v).is_some_and(|k| self.derives(k, l)) => return self.var(*v),
             Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s, self.l.returns),
@@ -941,7 +1010,7 @@ impl<'a> Printer<'a> {
             return Some(format!("{}.{path}", self.var(*v)));
         }
         self.full(l);
-        Some(format!("{}{path}", Self::on(self.ptr(from, l, 20))))
+        Some(format!("{}{path}", self.reach(from, l, k)))
     }
 
     /// Both sides of a copy of a whole structure, where they're known to be of one.
@@ -956,19 +1025,7 @@ impl<'a> Printer<'a> {
             return None;
         }
         let (vars, more) = self.vars.get(&self.s.entry)?;
-        let (mut l, mut k) = self.t.within(e, self.s, vars, more)?;
-        loop {
-            let x = self.layout(l)?;
-            // One with a number of eight bytes in it is a multiple of that, as the compiler has it.
-            if !n.is_multiple_of(8) && k == 0 && x.fields.values().any(|f| f.ty.size() == 8) {
-                return None;
-            }
-            if k == 0 && x.plain.is_none() && x.size() == n as i32 && !x.name.is_empty() {
-                return Some(l);
-            }
-            let (at, (to, _)) = x.parts.range(..=k).next_back()?;
-            (l, k) = (*to, k - at);
-        }
+        self.t.sized(e, self.s, vars, more, n)
     }
 
     /// The structure an address is of, as what's there and not where it is.
@@ -979,7 +1036,7 @@ impl<'a> Printer<'a> {
         }
         let s = self.ptr(e, l, 12);
         Some(match s.strip_prefix("(&").and_then(|s| s.strip_suffix(')')) {
-            Some(s) if !s.contains(' ') => s.to_string(),
+            Some(s) if !s.contains(' ') || matches!(e, Expr::Made(..)) => s.to_string(),
             _ => format!("*{s}"),
         })
     }
@@ -1042,7 +1099,7 @@ impl<'a> Printer<'a> {
             }
         };
         self.full(l);
-        let on = if let Expr::Local(v, _) = from { format!("{}.", self.var(*v)) } else { Self::on(self.ptr(from, l, 20)) };
+        let on = if let Expr::Local(v, _) = from { format!("{}.", self.var(*v)) } else { self.reach(from, l, k) };
         Some(format!("&{on}{path}"))
     }
 
@@ -1099,7 +1156,7 @@ impl<'a> Printer<'a> {
             return Some((format!("{}.{}", self.var(*v), self.t.path(l, more, k)), f.ty, f.to));
         }
         self.full(l);
-        Some((format!("{}{}", Self::on(self.ptr(from, l, 20)), self.t.path(l, more, k)), f.ty, f.to))
+        Some((format!("{}{}", self.reach(from, l, k), self.t.path(l, more, k)), f.ty, f.to))
     }
 
     /// The class a member function is declared in.
@@ -1409,6 +1466,11 @@ impl<'a> Printer<'a> {
         }
         for (class, k) in named {
             if (PLAIN..PLAIN << 1).contains(&k) {
+                if !class.starts_with('K') {
+                    // Without a constructor the compiler copies it once more.
+                    let _ = write!(self.members.entry(class.clone()).or_default(), "{class}() {{}} ");
+                    continue;
+                }
                 // That it has a constructor is what has it come back in memory, however small it is.
                 let _ = writeln!(self.out, "struct {class} {{ int w[{}]; {class}(); }};", (k - PLAIN).div_ceil(4));
                 continue;
@@ -1436,6 +1498,13 @@ impl<'a> Printer<'a> {
                 Where::Local(_) => self.bytes(t),
                 Where::Param(_) | Where::Placed(_) => 4,
                 Where::Member(o) => offsets.iter().filter(|x| **x > o).min().map_or(4, |n| (n - o) as u32),
+            };
+            let bytes = match (t.at, self.t.class(s.entry).and_then(|l| self.layout(l)).map(Layout::size)) {
+                (Where::Member(o), Some(size)) if !self.own_members.is_empty() => {
+                    let last = offsets.iter().all(|x| *x <= o);
+                    self.part_size(*k, t, if last { (size - o).max(4) as u32 } else { bytes })
+                }
+                _ => bytes,
             };
             if s.table.is_some() && t.at == Where::Member(0) {
                 // The class it's built on has a table too, which the compiler needn't give it.
@@ -1533,6 +1602,9 @@ impl<'a> Printer<'a> {
     /// and size.
     fn class_of(&self, k: usize, c: &Call) -> String {
         if (PLAIN..PLAIN << 1).contains(&k) {
+            if let Some(l) = self.t.handed_by(k, c).filter(|_| self.linked()) {
+                return self.full(l);
+            }
             return format!("K{}", k - PLAIN);
         }
         let Some(t) = self.s.things.get(&k) else { return self.returned() };
@@ -1672,6 +1744,32 @@ impl<'a> Printer<'a> {
         self.gives(at, t).map_or_else(|| self.l.named(t), |l| self.star(l))
     }
 
+    /// The argument where a function puts what it gives back, when all it does there is put a whole
+    /// structure right before it returns.
+    fn gives_whole(&self) -> Option<Var> {
+        fn all(b: &[Stmt], p: Var, n: u32, seen: &mut usize) -> bool {
+            b.iter().enumerate().all(|(i, x)| match x {
+                Stmt::Return(e) => {
+                    *seen += 1;
+                    let own = |e: &Expr| matches!(e, Expr::Var(v) if *v == p) || matches!(e, Expr::At(INT, a) if **a == Expr::Local(p, 0));
+                    let put = i.checked_sub(1).map(|i| &b[i]);
+                    e.as_ref().is_some_and(own) && matches!(put, Some(Stmt::CopyAll(m, to, _)) if *m == n && own(to))
+                }
+                x => x.bodies().iter().all(|b| all(b, p, n, seen)),
+            })
+        }
+        let s = self.s;
+        let n = *self.t.handed.get(&s.entry).filter(|_| self.linked() && !s.object && !s.gathered && s.whole == Whole::Plain)?;
+        let p = s.params.first()?.1?;
+        self.layout(self.arg(s.entry, usize::from(s.member), INT)?).filter(|l| l.is_whole(n))?;
+        let mut returns = 0;
+        let mut used = 0;
+        each_expr(&s.body, &mut |e| used += usize::from(matches!(e, Expr::Var(v) | Expr::Local(v, _) if *v == p)));
+        let mut set = false;
+        each_stmt(&s.body, &mut |x| set |= matches!(x, Stmt::Set(v, _) if *v == p));
+        (all(&s.body, p, n, &mut returns) && returns > 0 && used == 2 * returns && !set).then_some(p)
+    }
+
     /// Whether a function called here is declared to give a byte.
     fn gives_byte(&self, c: &Call) -> bool {
         matches!(c.who, Who::At { at, .. } if c.gives.size() == 1 && self.known(&at).is_none())
@@ -1679,7 +1777,13 @@ impl<'a> Printer<'a> {
 
     fn function(&mut self) {
         let s = self.s;
-        let gives = self.given(s.entry, s.gives.unwrap_or(Ty::Void));
+        let mut gives = self.given(s.entry, s.gives.unwrap_or(Ty::Void));
+        self.back = self.gives_whole();
+        if self.back.is_some()
+            && let Some(l) = self.arg(s.entry, usize::from(s.member), INT)
+        {
+            gives = self.full(l);
+        }
         let name = function_name(s.entry);
         let params: Vec<String> = s
             .params
@@ -1702,6 +1806,7 @@ impl<'a> Printer<'a> {
                 }
             })
             .collect();
+        let params = if self.back.is_some() { params.into_iter().skip(1).collect() } else { params };
         let params = if s.gathered { vec![format!("S{} a", 4 * params.len())] } else { params };
         let mut whole = false;
         each_stmt(&s.body, &mut |x| whole |= matches!(x, Stmt::Give(_) | Stmt::Return(Some(Expr::Made(RETURNED, _)))));
@@ -1776,8 +1881,18 @@ impl<'a> Printer<'a> {
                 }
                 at = 4;
             }
+            let own = self.t.class(s.entry);
+            let stretch = |pr: &mut Self, from: i32, to: i32| {
+                let Some(x) = own.and_then(|l| pr.layout(l)) else { return };
+                let fields = x.members_from(from, &|x| pr.star(x), &|x| pr.full(x), Some(to), pr.l);
+                let _ = writeln!(pr.out, "    {}", fields.trim_end());
+            };
+            let mut left = self.own_members.clone();
             for (n, (o, k)) in parts.iter().enumerate() {
-                if *o > at {
+                if let Some(i) = left.iter().position(|x| x.1 == *o) {
+                    let (from, to) = left.remove(i);
+                    stretch(self, from, to);
+                } else if *o > at {
                     let _ = writeln!(self.out, "    int x{at}[{}];", (o - at) / 4);
                 }
                 if let Some(m) = s.things[k].many {
@@ -1789,6 +1904,9 @@ impl<'a> Printer<'a> {
                     let _ = writeln!(self.out, "    T{k} m{k};");
                 }
                 at = parts.get(n + 1).map_or(o + 4, |p| p.0);
+            }
+            for (from, to) in left {
+                stretch(self, from, to);
             }
             if let Whole::Constructor(made) = &s.whole {
                 let first = base.as_ref().map(|(c, k)| format!("C_{k:08x}({})", self.passed(c, false, 1)));
@@ -2087,6 +2205,14 @@ impl<'a> Printer<'a> {
                 let t = format!("*({c}{n} *){} = *({c}{n} *){};", self.loose(a), self.loose(b));
                 self.line(depth, &t);
             }
+            Stmt::CopyAll(n, a, b)
+                if let Some(p) = self.back.filter(|p| matches!(a, Expr::Var(v) if v == p) || matches!(a, Expr::At(_, a) if **a == Expr::Local(*p, 0))) =>
+            {
+                let l = self.points(&Expr::Var(p)).unwrap_or_default();
+                let what = self.whole(b, l, *n).unwrap_or_else(|| format!("*({}*){}", self.star(l).trim_end_matches('*'), self.loose(b)));
+                self.line(depth, &format!("return {what};"));
+            }
+            Stmt::Return(Some(_)) if self.back.is_some() => {}
             Stmt::CopyAll(n, a, b) => {
                 let t = match self.copied(*n, a, b) {
                     Some((to, from)) => format!("{to} = {from};"),

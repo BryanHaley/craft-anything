@@ -11,7 +11,7 @@ pub use parts::Objects;
 use crate::classes::Classes;
 use crate::language::Language;
 use crate::program::Program;
-use crate::tree::{Bin, Call, Expr, INT, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
+use crate::tree::{Bin, Call, Expr, INT, PLAIN, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Something that can hold a pointer.
@@ -122,7 +122,7 @@ impl Graph {
 
     /// Whether a word is used as a fraction, so that what it's copied to as a word points to nothing.
     fn fraction(&self, i: usize, at: i32) -> bool {
-        self.apart && self.nodes[i].uses.contains_key(&(at, Ty::Float(4)))
+        self.apart && self.nodes[i].uses.get(&(at, Ty::Float(4))).is_some_and(|n| *n > 0)
     }
 
     /// The same if they can be.
@@ -333,6 +333,12 @@ impl Layout {
         self.room.unwrap_or_else(|| self.fields.last_key_value().map_or(0, |(k, f)| k + f.ty.bytes(self.short) as i32))
     }
 
+    /// Whether a copy of one is a copy of so many bytes. One with a number of eight bytes in it is a
+    /// multiple of that, as the compiler has it.
+    pub fn is_whole(&self, n: u32) -> bool {
+        self.plain.is_none() && !self.name.is_empty() && self.size() == n as i32 && (n.is_multiple_of(8) || self.fields.values().all(|f| f.ty.size() < 8))
+    }
+
     /// Its fields as members of a structure, `most` bytes of them when given.
     pub fn members(&self, layouts: &dyn Fn(usize) -> String, whole: &dyn Fn(usize) -> String, most: Option<i32>, l: &Language) -> String {
         self.members_from(0, layouts, whole, most, l)
@@ -527,8 +533,8 @@ impl Types {
                 Stmt::Store(t, a, e, _) => {
                     if let Some((i, k)) = g.of(a, s, &own) {
                         let i = g.find(i);
-                        // Nothing is the same bytes whatever it's kept in.
-                        let (t, times) = if linked && matches!(e, Expr::Real(0.0, 4)) { (&INT, 0) } else { (t, 1) };
+                        // Nothing is the same bytes whatever it's kept in, so all else says more.
+                        let times = u32::from(!(linked && matches!(e, Expr::Real(0.0, 4))));
                         *g.nodes[i].uses.entry((k, *t)).or_default() += times;
                         if t.size() == g.word && !t.is_float() {
                             let (to, from) = (g.held(i, k), g.of(e, s, &own));
@@ -910,6 +916,15 @@ impl Types {
                 name.push_str(&format!("_{n}"));
             }
             let mut uses = g.nodes[i].uses.clone();
+            if g.apart {
+                // A fraction by no more than having had nothing put there, where a pointer is kept too.
+                let never: Vec<i32> =
+                    uses.iter().filter(|(k, n)| k.1 == Ty::Float(4) && **n == 0 && g.nodes[i].holds.contains_key(&k.0)).map(|(k, _)| k.0).collect();
+                for k in never {
+                    uses.remove(&(k, Ty::Float(4)));
+                    uses.entry((k, INT)).or_default();
+                }
+            }
             if addresses {
                 // A place that only its address is used of has something in it all the same.
                 let new = |k: &&i32| !uses.keys().any(|(j, t)| (*j..*j + t.size() as i32).contains(*k));
@@ -1201,6 +1216,7 @@ impl Types {
                 let (at, (to, _)) = self.layout(l, more)?.parts.range(..=k).next_back()?;
                 (at == &k).then_some(*to)
             }
+            Expr::Made(k, c) => self.handed_by(*k, c),
             Expr::Call(c) => self.gives.get(&callee(c)?).copied().filter(|_| self.word == 4 || c.gives.size() == self.word),
             Expr::At(t, a) if t.size() == self.word && !t.is_float() => {
                 if let Some(v) = parameter(a, s) {
@@ -1214,6 +1230,26 @@ impl Types {
     }
 
     /// The structure an address is in, and where in it.
+    /// The structure a call gives back, where it's known to be one of that size.
+    pub fn handed_by(&self, k: usize, c: &Call) -> Option<usize> {
+        let n = k.checked_sub(PLAIN).filter(|n| *n < PLAIN)?;
+        let Who::At { at, member, .. } = c.who else { return None };
+        self.arg(at, usize::from(member)).filter(|l| self.layouts[*l].is_whole(n as u32))
+    }
+
+    /// The structure of so many bytes that an address is of.
+    pub fn sized(&self, e: &Expr, s: &Source, vars: &BTreeMap<Var, usize>, more: &[Layout], n: u32) -> Option<usize> {
+        let (mut l, mut k) = self.within(e, s, vars, more)?;
+        loop {
+            let x = self.layout(l, more)?;
+            if k == 0 && x.size() == n as i32 {
+                return x.is_whole(n).then_some(l);
+            }
+            let (at, (to, _)) = x.parts.range(..=k).next_back()?;
+            (l, k) = (*to, k - at);
+        }
+    }
+
     pub fn within(&self, a: &Expr, s: &Source, vars: &BTreeMap<Var, usize>, more: &[Layout]) -> Option<(usize, i32)> {
         let (x, k) = apart(a);
         if let Expr::Local(v, j) = x {
@@ -1344,6 +1380,15 @@ impl Locals<'_> {
                         learn(&Expr::Var(*v), points(e));
                         if matches!(e, Expr::Var(_)) {
                             learn(e, points(&Expr::Var(*v)));
+                        }
+                    }
+                    Stmt::CopyAll(n, a, b) => {
+                        for (x, y) in [(a, b), (b, a)] {
+                            if let Expr::Local(v, 0) = x
+                                && matches!(self.s.vars.get(*v).map(|v| &v.role), Some(Role::Object(b)) if b == n)
+                            {
+                                learn(x, self.t.sized(y, self.s, &self.vars, &[], *n));
+                            }
                         }
                     }
                     Stmt::Store(t, a, e, _) if matches!(e, Expr::Var(_)) => learn(e, points(&Expr::At(*t, Box::new(a.clone())))),

@@ -10,7 +10,7 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, HashMap};
 
 /// A number, as how it was made.
-type Made = String;
+pub type Made = String;
 
 const DEEP: usize = 400;
 

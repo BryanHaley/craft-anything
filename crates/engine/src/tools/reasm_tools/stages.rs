@@ -75,6 +75,12 @@ pub struct Stages {
     /// Which part of the tidying is done: shared, named, readable, grouped.
     #[serde(default)]
     pub shared: bool,
+    /// The functions to work on (0x…), when that isn't all of them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub only: BTreeSet<String>,
+    /// Functions kept though they match less than their draft, each with why.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lower: BTreeMap<String, String>,
     #[serde(default)]
     pub named: bool,
     #[serde(default)]
@@ -103,6 +109,11 @@ impl Stages {
     /// Whether a function broke the check too often to go on with in these steps.
     pub fn left(&self, entry: u64) -> bool {
         self.broke.get(&key(entry)).is_some_and(|n| *n >= BREAKS)
+    }
+
+    /// Whether a function is one to work on.
+    pub fn works_on(&self, entry: u64) -> bool {
+        self.only.is_empty() || self.only.contains(&key(entry))
     }
 
     pub fn next(&mut self, stage: Stage) {
@@ -224,6 +235,15 @@ pub fn made(built: &serde_json::Value) -> BTreeMap<String, Made> {
     built["functions"].as_array().into_iter().flatten().filter_map(one).collect()
 }
 
+/// The same of functions compiled by themselves, and those that didn't compile.
+pub fn graded(all: &BTreeMap<u64, Result<super::light::Graded, String>>) -> (BTreeMap<String, Made>, Vec<u64>) {
+    let one = |(e, g): (&u64, &Result<super::light::Graded, String>)| {
+        let g = g.as_ref().ok()?;
+        Some((key(*e), Made { matched: g.matched, out_of: g.out_of, print: g.print.clone() }))
+    };
+    (all.iter().filter_map(one).collect(), all.iter().filter(|g| g.1.is_err()).map(|g| *g.0).collect())
+}
+
 /// How a step that should change nothing the compiler makes changed something.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changed {
@@ -274,6 +294,8 @@ pub struct Unnamed {
     pub entry: u64,
     pub symbol: String,
     pub source: String,
+    /// The file it's in, under the split's folder.
+    pub file: String,
     pub left: Vec<String>,
 }
 
@@ -288,9 +310,16 @@ pub fn unnamed(folder: &Path) -> Vec<Unnamed> {
             let p = PathBuf::from(&f.source);
             let p = if p.is_absolute() { p } else { folder.join(p) };
             let language = super::lookup::language_of(&p.to_string_lossy(), cpp)?;
-            let source = std::fs::read_to_string(&p).ok()?;
+            let mut source = std::fs::read_to_string(&p).ok()?;
+            // In a file of many, only what's its own.
+            if !first_pass::is_draft(folder, &p)
+                && let Some(own) = tidy::commented(&source, &f.symbol)
+            {
+                source = source[own].to_string();
+            }
             let left = tidy::made_up(&source, language);
-            (!left.is_empty()).then(|| Unnamed { entry: f.entry, symbol: f.symbol.clone(), source, left })
+            let file = p.strip_prefix(folder).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            (!left.is_empty()).then(|| Unnamed { entry: f.entry, symbol: f.symbol.clone(), source, file, left })
         })
         .collect();
     out.sort_by_key(|u| u.entry);
@@ -311,7 +340,7 @@ const LONG: usize = 30;
 
 /// Whether a definition reads as a decompiler's: jumps, memory reached through a number made a
 /// pointer, or much code with no word on what it is for.
-fn is_rough(text: &str) -> bool {
+pub fn is_rough(text: &str) -> bool {
     let code = super::hybrid::strip_comments(text);
     let jumps = code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w == "goto");
     let squeezed: String = code.split_whitespace().collect();
@@ -321,6 +350,13 @@ fn is_rough(text: &str) -> bool {
 
 /// The functions built from source that don't read as a person would write them yet.
 pub fn rough(folder: &Path) -> Vec<Rough> {
+    let mut out: Vec<Rough> = written(folder).into_iter().filter(|r| is_rough(&r.text)).collect();
+    out.sort_by_key(|r| r.entry);
+    out
+}
+
+/// Every function built from source, with the comment above it, file by file.
+pub fn written(folder: &Path) -> Vec<Rough> {
     let Ok(Some(rec)) = load_record(folder) else { return Vec::new() };
     let cpp = super::hybrid::split_is_cpp(folder);
     let mut out: Vec<Rough> = rec
@@ -331,12 +367,26 @@ pub fn rough(folder: &Path) -> Vec<Rough> {
             let source = tidy::source_of(folder, f);
             super::lookup::language_of(&source.to_string_lossy(), cpp).filter(|l| l.taken_apart)?;
             let text = std::fs::read_to_string(&source).ok()?;
-            let own = tidy::definition(&text, &f.symbol)?;
-            let text = text[own.start..own.end].to_string();
-            is_rough(&text).then(|| Rough { entry: f.entry, symbol: f.symbol.clone(), source, text })
+            let own = tidy::commented(&text, &f.symbol)?;
+            Some(Rough { entry: f.entry, symbol: f.symbol.clone(), source, text: text[own].to_string() })
         })
         .collect();
-    out.sort_by_key(|r| r.entry);
+    out.sort_by(|a, b| (&a.source, a.entry).cmp(&(&b.source, b.entry)));
+    out
+}
+
+/// Which file each function goes in, by what the program itself says: the split has them by the
+/// source files its texts name and by what lies between those, else by where they are in the
+/// program. One with no such place goes with the one before it.
+pub fn by_place(folder: &Path) -> BTreeMap<String, Vec<u64>> {
+    let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut last = String::from("src/Program.cpp");
+    for (entry, _, _, place) in listed(folder) {
+        if !place.is_empty() {
+            last = place;
+        }
+        out.entry(last.clone()).or_default().push(entry);
+    }
     out
 }
 

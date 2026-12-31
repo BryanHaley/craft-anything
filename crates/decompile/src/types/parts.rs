@@ -329,6 +329,9 @@ impl Graph {
                     *j < k + size && to > k + size || *j < k && to > k
                 });
                 let aligned = size < 4 || k % 4 == 0;
+                if kept.is_empty() && self.rest_of(i, x, size) {
+                    continue;
+                }
                 if k < end || k + size > next || across || !aligned || whole.is_some_and(|w| k + size > w) || k == 0 && whole == Some(size) || x == i {
                     continue;
                 }
@@ -351,6 +354,22 @@ impl Graph {
             }
             self.nodes[i].parts = kept;
         }
+    }
+
+    /// Whether `x`, in `i`, is only most of the same few numbers seen from further in, as
+    /// when what works on two of three is handed where they start: no thing of its own.
+    fn rest_of(&self, i: usize, x: usize, size: i32) -> bool {
+        let (whole, part) = (&self.nodes[i], &self.nodes[x]);
+        let all = whole.room.unwrap_or_else(|| whole.uses.keys().map(|(k, t)| k + t.bytes(self.short) as i32).max().unwrap_or(0));
+        if part.called || part.table.is_some() || !part.parts.is_empty() || !part.holds.is_empty() || size >= all || 2 * size <= all {
+            return false;
+        }
+        // What each place is most used as.
+        let most = |n: &Node, at: i32| n.uses.iter().filter(|u| u.0.0 == at).max_by_key(|u| (u.1, u.0.1.is_float())).map(|u| u.0.1);
+        let Some(first) = most(whole, 0) else { return false };
+        let step = first.bytes(self.short).max(1) as usize;
+        let same = |n: &Node, to: i32, none: bool| (0..to).step_by(step).all(|at| most(n, at).map_or(none, |t| t == first));
+        same(whole, all, false) && same(part, size, true)
     }
 
     fn after(&self, i: usize, seen: &mut BTreeSet<usize>, out: &mut Vec<usize>) {

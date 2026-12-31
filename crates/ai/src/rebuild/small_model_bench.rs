@@ -118,32 +118,10 @@ fn native_match_benchmark(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         )
         .with_details(json!({"left_out": known.left_out})));
     }
-    let engine = ctx.session.ext.get::<craft_anything_engine::EngineRef>().and_then(|r| r.0.upgrade()).ok_or_else(|| {
-        ToolError::new(ErrorCode::FeatureMissing, "Asking a model isn't available in this engine.").with_remediation("Use the app or craft-anything-cli.")
-    })?;
-    let cfg = crate::AiConfig::from_settings(&ctx.session.settings);
-    let entry = builder_backend(&cfg, Some(&p.backend))?;
-    if entry.config.kind == BackendKind::AgentCli {
-        return Err(ToolError::invalid(format!("{} is a coding agent: small model mode asks an API backend's model itself.", p.backend)));
-    }
-    // An engine of its own, as a run has: this tool holds the session it was called in.
-    let hub = AiHub::with_stores(engine, ctx.session.config_dir().join("config.toml"), crate::KeyStore::system()).for_a_run(true);
-    let slot = hub.build_model(&entry)?;
-    let model = slot.model.model();
-    let ws = Workspace::create_at(&p.work, "Matching benchmark", "Match functions whose source is known", TargetRef::None, None)?;
+    let (hub, mut small, ws) = alone(ctx, &p.backend, &p.work)?;
+    small.attempts = attempts;
+    let model = small.slot.model.model();
     let mut worker = worker(&hub, &ws, ctx.cancel.clone());
-    let mut small = SmallModel {
-        slot,
-        level: None,
-        prices: cfg.prices.clone(),
-        attempts,
-        workers: Vec::new(),
-        out: Default::default(),
-        workers_level: None,
-        permuter_passes: 0,
-        second: Vec::new(),
-        second_level: None,
-    };
     let deadline = Instant::now() + Duration::from_secs(minutes * 60);
     let mut say = |done: usize, of: usize, text: String| ctx.report(Some(done as f32 / of.max(1) as f32), text);
     let mut report = run_all(&mut worker, ws, &mut small, &p.folder, &run, deadline, &mut say)?;
@@ -158,8 +136,37 @@ fn native_match_benchmark(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     Ok(ToolOutput::Value(report))
 }
 
+/// A model of `backend` and a workspace at `work`, for sessions a tool holds by itself.
+pub(super) fn alone(ctx: &Ctx<'_>, backend: &str, work: &Path) -> Result<(AiHub, SmallModel, Workspace), ToolError> {
+    let engine = ctx.session.ext.get::<craft_anything_engine::EngineRef>().and_then(|r| r.0.upgrade()).ok_or_else(|| {
+        ToolError::new(ErrorCode::FeatureMissing, "Asking a model isn't available in this engine.").with_remediation("Use the app or craft-anything-cli.")
+    })?;
+    let cfg = crate::AiConfig::from_settings(&ctx.session.settings);
+    let entry = builder_backend(&cfg, Some(backend))?;
+    if entry.config.kind == BackendKind::AgentCli {
+        return Err(ToolError::invalid(format!("{backend} is a coding agent: small model mode asks an API backend's model itself.")));
+    }
+    // An engine of its own, as a run has: this tool holds the session it was called in.
+    let hub = AiHub::with_stores(engine, ctx.session.config_dir().join("config.toml"), crate::KeyStore::system()).for_a_run(true);
+    let slot = hub.build_model(&entry)?;
+    let ws = Workspace::create_at(work, "Matching benchmark", "Match functions whose source is known", TargetRef::None, None)?;
+    let small = SmallModel {
+        slot,
+        level: None,
+        prices: cfg.prices.clone(),
+        attempts: craft_anything_engine::workspace::SMALL_MODEL_ATTEMPTS,
+        workers: Vec::new(),
+        out: Default::default(),
+        workers_level: None,
+        permuter_passes: 0,
+        second: Vec::new(),
+        second_level: None,
+    };
+    Ok((hub, small, ws))
+}
+
 /// A worker for sessions alone: no window, no builder and no usage of a project's.
-fn worker(hub: &AiHub, ws: &Workspace, stop: CancelToken) -> Worker {
+pub(super) fn worker(hub: &AiHub, ws: &Workspace, stop: CancelToken) -> Worker {
     hub.engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
     let (tx, _) = std::sync::mpsc::channel();
     Worker {

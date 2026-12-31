@@ -55,6 +55,8 @@ const MAX_PROGRAM: u64 = 1 << 30;
 /// The most of a program's output kept in an answer.
 const EXCERPT: usize = 1_500;
 
+pub mod beside;
+mod checks;
 pub mod documents;
 mod first_pass;
 pub mod format;
@@ -65,8 +67,10 @@ mod inlined;
 pub mod inside;
 pub mod layouts;
 mod library;
+pub mod light;
 pub mod lookup;
 pub mod quick;
+pub mod reads;
 pub mod roadmap;
 pub mod shared;
 pub mod shuffle;
@@ -115,6 +119,7 @@ pub fn specs() -> Vec<ToolSpec> {
     v.extend(shuffle::specs());
     v.extend(inside::specs());
     v.extend(whole::specs());
+    v.extend(checks::specs());
     v
 }
 
@@ -1122,6 +1127,11 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         all.extend(pending.drain(..));
         all.extend(reasm::gap_seeds(&img, &prog, &extents, MAX_SEEDS));
         all.extend(reasm::pointer_seeds(&img, &prog, &extents, &pointed, MAX_SEEDS));
+        // Neither knows a compiler's own tables from code: the decompiler accounts for every byte.
+        if p.raw.is_none() && img.mode == Some(Mode::X32) {
+            let known = prog.functions.keys().filter_map(|f| u32::try_from(*f).ok()).collect();
+            all.extend(craft_anything_decompile::split::missed(input.bytes.to_vec(), &known).into_iter().map(u64::from));
+        }
         if all.len() == before || Instant::now() >= deadline {
             break;
         }

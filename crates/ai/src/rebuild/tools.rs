@@ -15,6 +15,7 @@ use serde::Deserialize;
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         super::small_model_bench::spec(),
+        super::author::spec(),
         ToolSpec {
             id: "rebuild_start",
             title: "Start a rebuild",

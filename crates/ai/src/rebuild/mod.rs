@@ -39,6 +39,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 pub mod activity;
+mod author;
 mod brief;
 mod check;
 pub mod feed;
