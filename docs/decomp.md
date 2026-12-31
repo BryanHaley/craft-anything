@@ -25,6 +25,36 @@ matching build; the AI then works on what is left.
 Facts about the processor, compiler and language are in tables (`facts.rs`, `facts/`). No rule names
 a function, address or string of a program.
 
+## A whole program, then source to read
+
+What finishing one program by hand taught, as rules.
+
+**Before any function is written** (`cover.rs`, `parts.rs`, `types/`): every byte of code is a
+function, a library's, a table, padding or unknown, and what the split missed is found. The
+toolchain's own libraries say what is theirs, and nothing is written for it. Class names, bases and
+tables of virtual functions come from RTTI, constructors, destructors and the tables.
+
+**After the first pass**, `native_match_first_pass` runs each draft that isn't exact beside the
+original's function. The search only looks for a higher score, and a wording that leaves out a call
+can have one. A draft that does something else is written again in other ways until one does the same;
+where none does, the draft from before the search is kept.
+
+**`native_match_readable`** then goes from drafts to source, in this order:
+
+1. One set of declarations for the whole program (`shared.rs`, `tidy::join`).
+2. What the whole program uses a thing as is what it's declared as (`agree.rs`). Each cast votes. A
+   change stays when no function's code differs and there are fewer casts with it.
+3. Each function says the same more plainly wherever the compiler makes the same of it (`plain.rs`).
+4. Files, by the names and line numbers left in the program, else by address and calls.
+5. Names, from a model, checked against the compiler all at once.
+6. Whole files written again by a model. A file is kept when it does the same, loses no exact function
+   and lowers no score without a reason that is written down.
+
+**`native_match_check`** lists what a score hides: a name that stands for two places, another call,
+variable or constant, a sum in another order, a function that does something else on made-up inputs,
+functions that can't be run, and each file's casts, raw offsets, made-up names, jumps and lines. With
+`link` it writes a program with nothing of the original's code in it, made by the toolchain's linker.
+
 ## Changes to P-code
 
 | Change | Why |
@@ -143,6 +173,17 @@ The last steps on FDNYFirefighter.exe, one pass:
   builds failed on clean-up code, on helper classes that shared a name, and on tables of virtual
   functions one place off.
 - **Padding as `char` arrays** in a structure on the stack turned on the stack check (`/GS`).
+- **A name nobody holds to one address.** The score took any name a function used, so a wrong
+  global in one function was exact too. The check that compares names never paired uses of variables
+  until mistakes were planted to test it.
+- **Exact functions hide wrong programs.** With 2,650 exact functions, the first program linked
+  without the original stopped before its first frame. 28 functions were missing from the record, 22 of
+  them exact constructors; the search had taken 50 wordings that did something else; and one rule
+  took an argument's place for a new variable. Beside the original's code none of it showed.
+- **Made-up inputs seldom sit on an edge.** Random numbers miss `<` for `<=`. The emulator now notes
+  where each compared number came from, and runs again with just that number there.
+- **One emulator for each thread.** On Windows an emulator handles the faults of the whole process.
+  Closing one while another thread is in its handler overflows the stack.
 
 ## Where code and facts came from
 

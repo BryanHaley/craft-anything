@@ -447,12 +447,12 @@ fn written(s: &Studied, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guar
     if s.program.kept {
         frame::settle(&mut source);
     } else if s.program.object {
-        frame::own_rooms(&mut source);
+        frame::own_rooms(&mut source, &s.shapes.reads);
         frame::changes(&mut source.body);
         frame::one_compare(&mut source.body);
         frame::one_end(&mut source.body);
     } else if s.program.visual {
-        frame::own_rooms(&mut source);
+        frame::own_rooms(&mut source, &s.shapes.reads);
     }
     source
 }

@@ -129,6 +129,14 @@ fn native_match_check(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         different.len(),
         clashes.len()
     ));
+    let missing = ["linked", "watched"].iter().filter_map(|k| out[*k]["nothing_there"].as_u64()).max().unwrap_or(0);
+    if missing > 0 {
+        let s = format!(
+            "{} The linked program uses {missing} places that nothing was written for: whatever calls them does nothing.",
+            out["summary"].as_str().unwrap_or_default()
+        );
+        out["summary"] = json!(s);
+    }
     Ok(ToolOutput::Value(out))
 }
 
@@ -136,7 +144,7 @@ fn said(v: Verdict) -> &'static str {
     match v {
         Verdict::Unknown => "couldn't be run",
         Verdict::Same => "do the same",
-        Verdict::Doubt => "do the same but for what may not matter",
+        Verdict::Doubt => "may do something else",
         Verdict::Different => "do something else",
     }
 }
@@ -179,6 +187,7 @@ fn linked(l: &light::Light, at: &Path, watch: bool) -> Result<Value, ToolError> 
         "where_things_went": at.with_extension("places").display().to_string(),
         "left_out": made.kit.left.iter().map(|(e, why)| (format!("{e:#x}"), why)).collect::<BTreeMap<_, _>>(),
         "nothing_defines": made.kit.nothing,
+        "nothing_there": made.kit.unnamed.len(),
         "nothing_names": made.kit.unnamed.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
         "linker": made.said.lines().take(40).collect::<Vec<_>>(),
     }))

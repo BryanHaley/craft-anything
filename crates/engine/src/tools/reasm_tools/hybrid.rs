@@ -2283,6 +2283,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
     let mut from_c: Vec<&Function> = rec.functions.iter().filter(|f| f.from == "c").collect();
     let by_entry: BTreeMap<u64, &super::ManifestFunction> = m.functions.iter().map(|f| (f.entry, f)).collect();
+    // A draft of what the split has inside another function can only be built with all the others.
+    let (from_here, no_place): (Vec<&Function>, Vec<&Function>) = from_c.into_iter().partition(|f| by_entry.contains_key(&f.entry) || !first_pass(folder, f));
+    from_c = from_here;
     let mut files: BTreeMap<String, u64> = BTreeMap::new();
     for f in &from_c {
         let mf = by_entry.get(&f.entry).ok_or_else(|| ToolError::invalid(not_a_function(m, f)))?;
@@ -2322,6 +2325,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     files.retain(|_, e| !early.iter().any(|f| f.entry == *e));
     let mut set_aside: Vec<Value> =
         early.iter().map(|f| json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "source": f.source, "why": "other code uses labels inside it, which its C has none of", "labels_used_elsewhere": used.remove(&f.entry).unwrap_or_default().iter().take(10).collect::<Vec<_>>()})).collect();
+    set_aside.extend(no_place.iter().map(|f| {
+        json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "source": f.source, "why": "the split has it as part of another function: only a program linked whole (native_match_check with link) has it"})
+    }));
     if !used.is_empty() {
         let cant: Vec<Value> =
             used.iter().map(|(e, labels)| json!({"entry": format!("{e:#x}"), "labels_used_elsewhere": labels.iter().take(10).collect::<Vec<_>>()})).collect();

@@ -201,9 +201,15 @@ impl Names {
             let (before, rest) = name.split_once(crate::seen::OF)?;
             let cut = rest.match_indices('_').map(|m| m.0).find(|k| rest.get(k + 1..k + 9).is_some_and(|h| h.bytes().all(|c| c.is_ascii_hexdigit())))?;
             let whole = format!("{before}{}{}", &rest[..cut], &rest[cut + 9..]);
-            own.get(&whole).or_else(|| self.known.get(&whole)).copied()
+            let bare = whole.rsplit_once('@').map_or(whole.as_str(), |w| w.0);
+            own.get(&whole).or_else(|| self.known.get(&whole)).or_else(|| self.known.get(bare)).copied()
         };
-        let at = address_in(name).or_else(|| own.get(name).copied()).or_else(|| self.known.get(name).copied()).or_else(short).or_else(theirs)?;
+        // One whose first argument is handed over in a register: `__imp_@Hose@4`.
+        let quick = || {
+            let (before, rest) = name.split_once('@')?;
+            self.known.get(&format!("{before}{}", rest.rsplit_once('@')?.0)).copied()
+        };
+        let at = address_in(name).or_else(|| own.get(name).copied()).or_else(|| self.known.get(name).copied()).or_else(short).or_else(theirs).or_else(quick)?;
         Some(self.doors.get(&at).copied().unwrap_or(at))
     }
 }

@@ -34,8 +34,10 @@ const STEPS: usize = 60_000;
 /// The most instructions a function has that's run where it's called.
 const SMALL: usize = 24;
 pub const TRIALS: u32 = 12;
+/// How much of a function, in percent, the runs have to reach for the same to mean anything.
+const ENOUGH: usize = 50;
 /// The most runs of one function, with those where what it compares is just what it's held against.
-const RUNS: usize = 80;
+const RUNS: usize = 120;
 
 /// The last page there is.
 const LAST: u32 = 0xffff_f000;
@@ -84,6 +86,10 @@ struct State {
     steps: usize,
     /// Where what's in each register came from, how many bytes, and what it was then.
     from: HashMap<Register, Put>,
+    /// Where the last fraction put on the stack was read from, while it's still as it was.
+    top: Option<u32>,
+    /// Where a fraction was read from that holds none anybody would work with.
+    tiny: BTreeSet<u32>,
     /// What each comparison would take to come out just at its edge, by where it is.
     edges: BTreeMap<(u32, u32), Put>,
 }
@@ -112,6 +118,51 @@ pub struct Known {
     made: (u32, Vec<u8>),
     /// Other places functions are called at.
     doors: BTreeMap<u32, u32>,
+    /// Functions some caller looks at eax after.
+    used: BTreeSet<u32>,
+}
+
+/// The functions called where eax is looked at after, before anything else is put in it: they give
+/// something back, whatever else is known of them.
+fn looked_at(s: &Split) -> BTreeSet<u32> {
+    use iced_x86::{InstructionInfoFactory, OpAccess};
+    let p = &s.program;
+    let mut out = BTreeSet::new();
+    let mut info = InstructionInfoFactory::new();
+    for f in p.functions.values() {
+        let code = p.instructions(f);
+        for (k, i) in code.iter().enumerate().filter(|(_, i)| i.is_call_near()) {
+            let to = i.near_branch32();
+            let mut at = k + 1;
+            for _ in 0..12 {
+                let Some(i) = code.get(at) else { break };
+                if i.flow_control() == FlowControl::UnconditionalBranch {
+                    let next = code.partition_point(|x| x.ip32() < i.near_branch32());
+                    if code.get(next).is_none_or(|x| x.ip32() != i.near_branch32()) {
+                        break;
+                    }
+                    at = next;
+                    continue;
+                }
+                if !matches!(i.flow_control(), FlowControl::Next) {
+                    break;
+                }
+                // `xor eax, eax` looks at nothing.
+                let clears = i.op_count() == 2 && i.mnemonic() == Mnemonic::Xor && i.op0_register() == i.op1_register();
+                let eax = |r: Register| r.full_register32() == Register::EAX;
+                let all = info.info(i).used_registers().iter().filter(|r| eax(r.register())).map(|r| r.access()).collect::<Vec<_>>();
+                if !clears && all.iter().any(|a| matches!(a, OpAccess::Read | OpAccess::ReadWrite | OpAccess::CondRead)) {
+                    out.insert(to);
+                    break;
+                }
+                if !all.is_empty() {
+                    break;
+                }
+                at += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Library functions that do sums or copy memory: whether one is called or put in place is for the compiler.
@@ -199,6 +250,7 @@ impl Known {
             sections,
             made,
             doors,
+            used: looked_at(s),
         }
     }
 }
@@ -321,6 +373,18 @@ fn note(uc: &mut Emulator<'_>, i: &Instruction) {
         let index = register(uc, i.memory_index()).wrapping_mul(i.memory_index_scale());
         register(uc, i.memory_base()).wrapping_add(index).wrapping_add(i.memory_displacement32())
     };
+    if i.op_count() == 1
+        && i.op0_kind() == OpKind::Memory
+        && i.memory_size() == iced_x86::MemorySize::Float32
+        && !matches!(i.mnemonic(), Mnemonic::Fst | Mnemonic::Fstp)
+    {
+        let at = place(uc);
+        let v = f32::from_bits(word(uc, at)).abs();
+        if v != 0.0 && !(1e-6..1e6).contains(&v) {
+            uc.get_data_mut().tiny.insert(at);
+        }
+    }
+    fractions_compared(uc, i, &place);
     match i.mnemonic() {
         Mnemonic::Mov | Mnemonic::Movsx | Mnemonic::Movzx if i.op0_kind() == OpKind::Register && size(1) => {
             let to = i.op0_register().full_register32();
@@ -377,6 +441,41 @@ fn note(uc: &mut Emulator<'_>, i: &Instruction) {
                 }
             }
         }
+    }
+}
+
+/// What each comparison of fractions would take to come out either way.
+fn fractions_compared(uc: &mut Emulator<'_>, i: &Instruction, place: &impl Fn(&Emulator<'_>) -> u32) {
+    let short = i.op_count() == 1 && i.op0_kind() == OpKind::Memory && i.memory_size() == iced_x86::MemorySize::Float32;
+    match i.mnemonic() {
+        Mnemonic::Fld => uc.get_data_mut().top = short.then(|| place(uc)),
+        Mnemonic::Fcom | Mnemonic::Fcomp | Mnemonic::Fcompp | Mnemonic::Fucom | Mnemonic::Fucomp | Mnemonic::Fucompp => {
+            let mut st = [0u8; 10];
+            let _ = uc.reg_read_long(X::ST0).map(|b| st.copy_from_slice(&b[..10.min(b.len())]));
+            let first = extended(&st) as f32;
+            let second = if i.op0_kind() != OpKind::Memory {
+                let _ = uc.reg_read_long(X::ST1).map(|b| st.copy_from_slice(&b[..10.min(b.len())]));
+                extended(&st) as f32
+            } else {
+                let at = place(uc);
+                if short { f32::from_bits(word(uc, at)) } else { f64::from_bits(u64::from(word(uc, at)) | u64::from(word(uc, at + 4)) << 32) as f32 }
+            };
+            let own = |uc: &Emulator<'_>, at: u32| !uc.get_data().split.sections.iter().any(|s| !s.3 && at.wrapping_sub(s.0) < s.1);
+            let (at, by) = match uc.get_data().top {
+                Some(at) if own(uc, at) => (at, second),
+                _ if short && own(uc, place(uc)) => (place(uc), first),
+                _ => return,
+            };
+            if by.is_finite() {
+                for (n, v) in [by + 1.0, by - 1.0, by].into_iter().enumerate() {
+                    uc.get_data_mut().edges.entry((i.ip32(), n as u32)).or_insert((at, 4, v.to_bits()));
+                }
+            }
+        }
+        // These leave what's on top as it was.
+        Mnemonic::Fst | Mnemonic::Fnstsw | Mnemonic::Fstcw | Mnemonic::Fnstcw => {}
+        _ if i.cpuid_features().contains(&iced_x86::CpuidFeature::FPU) => uc.get_data_mut().top = None,
+        _ => {}
     }
 }
 
@@ -551,6 +650,9 @@ struct Outcome {
     kept: [u32; 4],
     pages: BTreeMap<u32, Vec<u8>>,
     edges: BTreeMap<(u32, u32), Put>,
+    tiny: BTreeSet<u32>,
+    /// The instructions that were run.
+    code: Vec<u32>,
 }
 
 /// An emulator that's used again and again, and what its registers are at the start.
@@ -606,6 +708,8 @@ fn run(
         steps: 0,
         from: HashMap::new(),
         edges: BTreeMap::new(),
+        top: None,
+        tiny: BTreeSet::new(),
     };
     HELD.with(|h| {
         let mut h = h.borrow_mut();
@@ -709,6 +813,8 @@ fn ran(uc: &mut Emulator<'static>, known: &Arc<Known>, (entry, start): (u32, u32
     let ran = uc.emu_start(u64::from(start), u64::from(END), 0, STEPS);
     let at = uc.reg_read(X::EIP).unwrap_or(0) as u32;
     let d = uc.get_data_mut();
+    let tiny = std::mem::take(&mut d.tiny);
+    let code = d.code.keys().copied().collect();
     let (over, steps, calls, wrong, edges) = (d.over, d.steps, std::mem::take(&mut d.calls), d.wrong.take(), std::mem::take(&mut d.edges));
     watched.extend(d.lazy.iter().copied().filter(|p| *p != 0));
     let pages = watched.into_iter().filter_map(|p| Some((p, uc.mem_read_as_vec(u64::from(p), PAGE as usize).ok()?))).collect();
@@ -728,6 +834,8 @@ fn ran(uc: &mut Emulator<'static>, known: &Arc<Known>, (entry, start): (u32, u32
         kept: if over { [0; 4] } else { std::array::from_fn(|k| now[k] ^ kept[k]) },
         pages,
         edges,
+        tiny,
+        code,
     })
 }
 
@@ -776,6 +884,7 @@ fn floats(a: u32, b: u32) -> bool {
 pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String) {
     let Some(f) = s.program.functions.get(&m.entry) else { return (Verdict::Unknown, 0, String::new()) };
     let gives = s.shapes.protos.get(&m.entry).map_or(Gives::Nothing, |p| p.gives);
+    let gives = if gives == Gives::Nothing && known.used.contains(&m.entry) { Gives::Int(4) } else { gives };
     let whole = f.entry..f.end;
     let first = s.program.instructions(f).iter().filter(|i| i.is_call_near() && i.near_branch32() == m.entry).count();
     let code = known.made.1.get((m.at - known.made.0) as usize..(m.object.end - known.made.0) as usize).unwrap_or_default();
@@ -785,6 +894,8 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
     let (mut doubt, mut ran) = (None, 0);
     let mut tries: Vec<(u32, Vec<Put>)> = (0..TRIALS).map(|t| (t, Vec::new())).collect();
     let mut seen: BTreeMap<(u32, u32, usize), u32> = BTreeMap::new();
+    let mut reached: BTreeSet<u32> = BTreeSet::new();
+    let mut turns: BTreeMap<u32, usize> = BTreeMap::new();
     let mut next = 0;
     while let Some((trial, puts)) = tries.get(next).cloned() {
         next += 1;
@@ -793,6 +904,16 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
         let Some(y) = run(known, (m.entry, m.at, again), vec![m.at..m.object.end, m.object.start..m.at], (fill, &puts), Some(x.calls.clone())) else {
             continue;
         };
+        // Again with fractions where some are read: an address read as one is next to nothing, and most
+        // of what's done with that comes out the same. More may be read then.
+        if !x.tiny.is_empty() && puts.len() < 40 && *turns.entry(trial).and_modify(|n| *n += 1).or_insert(1usize) <= 3 {
+            const SOME: [f32; 12] = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0, -0.5, -1.0, 10.0, 0.1, 40.0, 0.75];
+            let new = x.tiny.iter().filter(|a| !puts.iter().any(|p| p.0 == **a)).take(24);
+            let more: Vec<Put> = new.map(|a| (*a, 4, SOME[mix(a ^ trial.wrapping_mul(0x9e37_79b9)) as usize % SOME.len()].to_bits())).collect();
+            if !more.is_empty() {
+                tries.push((trial, puts.iter().copied().chain(more).collect()));
+            }
+        }
         // Again with each thing compared just what it's held against, from two different starts.
         for (at, put) in &x.edges {
             // With others already so, it's another matter.
@@ -857,6 +978,7 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
             return bad(format!("{} for {}", y.stopped, x.stopped));
         }
         ran += 1;
+        reached.extend(x.code.iter().filter(|a| whole.contains(a)));
         if x.calls.len() != y.calls.len() {
             return bad(format!("{} calls for {}", y.calls.len(), x.calls.len()));
         }
@@ -904,7 +1026,14 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
             if gives == Gives::Float && !near(x.st0, y.st0) {
                 return bad(format!("gives {} for {}", y.st0, x.st0));
             }
+            if gives == Gives::Float && (x.st0 as f32).to_bits() != (y.st0 as f32).to_bits() {
+                doubt.get_or_insert(format!("gives {} for {}: it rounds elsewhere", y.st0, x.st0));
+            }
         }
+    }
+    let all = s.program.instructions(f).len();
+    if ran > 0 && 100 * reached.len() < ENOUGH * all {
+        doubt.get_or_insert(format!("only {} of its {all} instructions were reached", reached.len()));
     }
     match doubt {
         Some(w) => (Verdict::Doubt, ran, w),

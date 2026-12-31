@@ -2,6 +2,7 @@
 //! matching decompiler ([`craft_anything_decompile`]) with no AI, before a builder starts. Those
 //! that come out exact go into the hybrid build; the rest are where the builder starts from.
 
+use super::beside::Verdict;
 use super::hybrid::{self, Record, symbol_ok};
 use super::hybrid::{RECORD, load_manifest};
 use super::roadmap::{self, Score};
@@ -13,7 +14,7 @@ use craft_anything_evidence::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -84,12 +85,17 @@ fn native_match_first_pass(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let have: BTreeSet<u64> = rec.functions.iter().map(|f| f.entry).collect();
     let entries: Vec<u32> = split.own().into_iter().filter(|e| !have.contains(&u64::from(*e))).collect();
     if entries.is_empty() {
-        return Ok(ToolOutput::Value(
-            json!({"summary": "Every function of the program's own is from C already, so there was nothing to write.", "functions": 0}),
-        ));
+        split.studied.know_objects();
+        let righted = right(&folder, &split, &mut rec)?;
+        save(&folder, &rec)?;
+        return Ok(ToolOutput::Value(json!({
+            "summary": format!("Every function of the program's own is from C already, so there was nothing to write. {righted}"),
+            "functions": 0
+        })));
     }
     ctx.report(None, format!("Writing source for {} functions", entries.len()));
     let (start, all) = (Instant::now(), entries.len());
+    let before: Option<Report> = std::fs::read(folder.join(FOLDER).join(first::REPORT)).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let tell = |exact: usize, open: usize, compiled: usize| {
         let done = if p.seconds == 0 { 1.0 } else { (start.elapsed().as_secs_f32() / p.seconds as f32).min(1.0) };
         ctx.report(Some(done), format!("{exact} of {all} functions match exactly; {open} still being tried ({compiled} files compiled)"));
@@ -98,10 +104,124 @@ fn native_match_first_pass(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let r =
         first::first_pass(&mut split, &entries, &folder.join(FOLDER), Duration::from_secs(p.seconds), !have.is_empty(), &tell).map_err(ToolError::invalid)?;
     ctx.cancel.check()?;
+    if let Some(old) = before {
+        keep(&folder, &r, old)?;
+    }
     let added = add(&folder, &mut rec, &r, p.every);
     save(&folder, &rec)?;
+    let righted = right(&folder, &split, &mut rec)?;
+    save(&folder, &rec)?;
     roadmap::write_roadmap(&folder)?;
-    Ok(ToolOutput::Value(told(&folder, &r, added, p.every)))
+    let mut out = told(&folder, &r, added, p.every);
+    out["written_again"] = json!(righted);
+    Ok(ToolOutput::Value(out))
+}
+
+/// Write again each draft that does something else than the original's function when both are run
+/// from the same numbers: looking for a higher score takes no notice of a call that's left out. The
+/// best score among those that do the same is kept, or failing that the draft as it is.
+fn right(folder: &Path, split: &Split, rec: &mut Record) -> Result<String, ToolError> {
+    use craft_anything_decompile::raise::{ACCESSORS, APART, BEFORE, COMPARED, REPEATED, SAME};
+    use craft_anything_decompile::{Writer, compiler::Unit, object::Object, score};
+    const FORMS: [u32; 8] = [0, BEFORE, REPEATED, ACCESSORS, COMPARED, APART, SAME, BEFORE | REPEATED];
+    let Some(l) = super::light::of(folder) else { return Ok(String::new()) };
+    let graded = l.grade()?;
+    let drafts: BTreeSet<u64> = rec
+        .functions
+        .iter()
+        .filter(|f| is_draft(folder, Path::new(&f.source)) && graded.get(&f.entry).is_some_and(|g| g.as_ref().is_ok_and(|g| !g.exact)))
+        .map(|f| f.entry)
+        .collect();
+    let now = l.behaves(&drafts)?;
+    let wrong = |e: u32| now.get(&u64::from(e)).is_some_and(|v| v.0 == Verdict::Different);
+    let open: Vec<u32> = now.iter().filter(|v| matches!(v.1.0, Verdict::Different | Verdict::Doubt)).filter_map(|v| u32::try_from(*v.0).ok()).collect();
+    if open.is_empty() {
+        return Ok(String::new());
+    }
+    struct Better {
+        doubt: bool,
+        matched: u32,
+        out_of: u32,
+        symbol: String,
+        text: String,
+    }
+    let doubted: BTreeSet<u64> = open.iter().filter(|e| !wrong(**e)).map(|e| u64::from(*e)).collect();
+    let apart = l.sums_apart_now(&doubted)?;
+    // Of those that may do something else, the one with the fewest sums in another order.
+    let mut fewer: BTreeMap<u32, (usize, Better)> = BTreeMap::new();
+    let mut best: BTreeMap<u32, Better> = BTreeMap::new();
+    // As first written, where nothing is known to do the same: what the search made of it only had
+    // to score higher.
+    let mut plain: BTreeMap<u32, Better> = BTreeMap::new();
+    let w = Writer::new(split);
+    for (forms, objects) in FORMS.iter().flat_map(|f| [(*f, true), (*f, false)]) {
+        let made = w.write(&open, forms, objects);
+        let units: Vec<Unit> = made.iter().map(|m| Unit { text: m.1.clone(), cpp: true }).collect();
+        let done = split.compiler.compile_each(&units, &|k, r| {
+            let (e, o) = (made[k].0, r.ok()?);
+            let n = split.score(e, &o)?;
+            let name = o.functions().find(|n| score::address_in(n) == Some(e)).or_else(|| o.functions().next())?;
+            Some((first::spelled(name).to_string(), n.strict, n.out_of, o.bytes().to_vec()))
+        });
+        let compiled: Vec<(u32, Object)> = made.iter().zip(&done).filter_map(|(m, d)| Some((m.0, Object::read(d.as_ref()?.3.clone())?))).collect();
+        let sums = l.sums_apart(&compiled);
+        let does = l.objects_behave(compiled)?;
+        for ((e, text), d) in made.into_iter().zip(done) {
+            let (Some((symbol, matched, out_of, _)), Some((v, _))) = (d, does.get(&u64::from(e))) else { continue };
+            let doubt = *v == Verdict::Doubt;
+            if !doubt && *v != Verdict::Same {
+                if forms == 0 && objects && wrong(e) {
+                    plain.insert(e, Better { doubt: true, matched, out_of, symbol, text });
+                }
+                continue;
+            }
+            // Another that may be right is no better than one that may be.
+            if doubt && !wrong(e) {
+                let (now, was) = (sums.get(&e).copied().unwrap_or(0), apart.get(&e).copied().unwrap_or(0));
+                // Where nothing shows that what the search made of it does the same, it's as it was before that.
+                let first = forms == 0 && objects;
+                if (now < was || first && now == was) && fewer.get(&e).is_none_or(|b| (now, b.1.matched) < (b.0, matched)) {
+                    fewer.insert(e, (now, Better { doubt, matched, out_of, symbol, text }));
+                }
+                continue;
+            }
+            if best.get(&e).is_none_or(|b| (!doubt, matched) > (!b.doubt, b.matched)) {
+                best.insert(e, Better { doubt, matched, out_of, symbol, text });
+            }
+        }
+    }
+    let mut scores = roadmap::read_scores(folder);
+    let mut written = 0usize;
+    let right = best.len();
+    plain.retain(|e, _| !best.contains_key(e));
+    plain.extend(fewer.into_iter().filter(|(e, _)| !best.contains_key(e)).map(|(e, b)| (e, b.1)));
+    for (e, b) in best.into_iter().chain(plain) {
+        let entry = u64::from(e);
+        let Some(f) = rec.functions.iter_mut().find(|f| f.entry == entry).filter(|_| symbol_ok(&b.symbol)) else { continue };
+        write(Path::new(&f.source), b.text.as_bytes())?;
+        f.symbol = b.symbol;
+        let matched = u64::from(b.matched);
+        scores.insert(format!("{entry:#x}"), Score { matched, out_of: u64::from(b.out_of), first_difference: None, flat: 0, best: matched });
+        written += 1;
+    }
+    roadmap::write_scores(folder, &scores);
+    Ok(format!(
+        "{} drafts did something else than the original's functions when run beside them, and {} may have: {right} are written another way that does the same, and {} are nearer to it or as they first were (native_match_check lists what's still wrong).",
+        open.iter().filter(|e| wrong(**e)).count(),
+        open.iter().filter(|e| !wrong(**e)).count(),
+        written.saturating_sub(right)
+    ))
+}
+
+/// Write the report with what an earlier one says of functions this one isn't about.
+fn keep(folder: &Path, r: &Report, old: Report) -> Result<(), ToolError> {
+    let mut all = Report { functions: old.functions, symbols: old.symbols, ..r.clone() };
+    all.functions.retain(|f| !r.functions.iter().any(|n| n.entry == f.entry));
+    all.functions.extend(r.functions.iter().cloned());
+    all.functions.sort_by_key(|f| f.entry);
+    all.symbols.extend(r.symbols.iter().map(|(n, a)| (n.clone(), *a)));
+    all.totals = first::Totals::of(&all.functions);
+    write(&folder.join(FOLDER).join(first::REPORT), &serde_json::to_vec_pretty(&all).map_err(|e| ToolError::invalid(e.to_string()))?)
 }
 
 fn save(folder: &Path, rec: &Record) -> Result<(), ToolError> {
@@ -114,9 +234,10 @@ fn add(folder: &Path, rec: &mut Record, r: &Report, every: bool) -> usize {
     rec.extra_flags.extend(r.flags.iter().cloned());
     let mut scores = roadmap::read_scores(folder);
     let mut added = 0;
-    // One that another function runs into has no place of its own in the split to be built at.
+    // One that another function runs into has no place of its own in the split to be built at. A whole
+    // program needs it all the same: what calls it would do nothing.
     let places: Option<BTreeSet<u64>> = load_manifest(folder).ok().map(|m| m.functions.iter().map(|f| f.entry).collect());
-    for f in r.functions.iter().filter(|f| symbol_ok(&f.symbol) && places.as_ref().is_none_or(|p| p.contains(&u64::from(f.entry)))) {
+    for f in r.functions.iter().filter(|f| symbol_ok(&f.symbol) && (every || places.as_ref().is_none_or(|p| p.contains(&u64::from(f.entry))))) {
         if !(f.kind == Kind::Exact || every && !matches!(f.kind, Kind::Failed | Kind::Assembly)) {
             continue;
         }

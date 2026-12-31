@@ -112,7 +112,8 @@ fn this(s: &mut Source) {
 
 /// An argument put in a register before anything has its place's address, and used after something
 /// had, isn't in that place any more: a variable of the function's own has been given the room.
-pub fn own_rooms(s: &mut Source) {
+/// Not where what it's given to looks at what's there: that's the argument still, as when it's ended.
+pub fn own_rooms(s: &mut Source, reads: &crate::reach::Reads) {
     for k in 0..s.params.len() {
         let Some(room) = s.params[k].1.filter(|v| matches!(s.vars[*v].role, Role::Param(_))) else { continue };
         let of = |e: &Expr| matches!(e, Expr::Local(v, _) if *v == room);
@@ -134,6 +135,18 @@ pub fn own_rooms(s: &mut Source) {
         each_expr(&s.body[next..=next], &mut |e| given |= of(e));
         let mut read = false;
         each_expr(&s.body[next..=next], &mut |e| read |= matches!(e, Expr::At(_, a) if of(a)));
+        each_expr(&s.body[next..=next], &mut |e| {
+            if let Expr::Call(c) = e
+                && let Who::At { at, member, .. } = c.who
+            {
+                let place = |n: usize| match (member, n) {
+                    (true, 0) => crate::reach::ECX,
+                    _ => 4 * (n as i32 - i32::from(member)) + 4,
+                };
+                let looks = |n: usize| reads.get(&at).is_none_or(|r| r.contains(&place(n)));
+                read |= c.args.iter().enumerate().any(|(n, a)| of(a) && looks(n));
+            }
+        });
         if !whole || sets != 1 || !after || !given || read {
             continue;
         }

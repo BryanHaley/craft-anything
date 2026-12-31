@@ -35,13 +35,15 @@ pub enum Thing {
     Gives(String),
     /// What it takes at a place.
     Takes(String, usize),
+    /// What a type has where nobody said it has anything.
+    Holds(String, u32),
 }
 
 impl Thing {
     /// The name that says it where it's used.
     fn name(&self) -> &str {
         match self {
-            Thing::Built(n) | Thing::Data(n) | Thing::Gives(n) | Thing::Takes(n, _) | Thing::Member(_, n) => n,
+            Thing::Built(n) | Thing::Holds(n, _) | Thing::Data(n) | Thing::Gives(n) | Thing::Takes(n, _) | Thing::Member(_, n) => n,
         }
     }
 }
@@ -127,6 +129,24 @@ fn head(text: &str) -> Option<Head> {
     Some(Head { gives, name: name.to_string(), of, takes })
 }
 
+/// A member that says where it is by its name: `char unknown_13d[19]` is a `char`, 0x13d and 19 of it.
+fn placed(s: &str) -> Option<(String, u32, u32)> {
+    let s = s.trim().trim_end_matches(';').trim();
+    if s.contains(['(', '=', ',', '{', ':']) {
+        return None;
+    }
+    let (s, many) = match s.split_once('[') {
+        Some((s, n)) => (s, number_of(n.strip_suffix(']')?)?),
+        None => (s, 1),
+    };
+    let from = s.rfind(|c: char| !is_word(c))? + 1;
+    let name = s[from..].strip_prefix("field_").or_else(|| s[from..].strip_prefix("unknown_"))?;
+    Some((kind(&s[..from]), u32::from_str_radix(name, 16).ok()?, many))
+}
+
+/// A member: what it is, where, and how many of it.
+type Placed = (String, u32, u32);
+
 /// What the program's headers say, to look changes up in and make them.
 struct Headers {
     files: Vec<(PathBuf, String)>,
@@ -189,8 +209,105 @@ impl Headers {
         out
     }
 
+    /// Whether a type is only a table of virtual functions, that's announced before anything uses it.
+    fn calls_by(&self, name: &str) -> bool {
+        self.types.get(name).is_some_and(|(f, at)| {
+            let text = &self.files[*f].1;
+            text[at.clone()].contains("virtual ") && text.contains(&format!("\nstruct {name};"))
+        })
+    }
+
+    /// What a type says of itself: what it's built on, and its members that say where they are. None
+    /// when one doesn't.
+    fn layout(&self, name: &str) -> Option<(Option<&str>, bool, Vec<Placed>)> {
+        let (f, at) = self.types.get(name)?;
+        let said = &self.files[*f].1[at.clone()];
+        let head = said.split('{').next()?;
+        let base = head.split_once(':').map(|h| h.1.trim());
+        let mut out = Vec::new();
+        for (_, s) in statements(said).into_iter().filter(|s| !s.1.contains('(')) {
+            out.push(placed(s)?);
+        }
+        Some((base, said.contains("virtual "), out))
+    }
+
+    /// How many bytes something takes, and what those have to start at.
+    fn size(&self, k: &str, depth: u32) -> Option<(u32, u32)> {
+        if k.ends_with('*') {
+            return Some((4, 4));
+        }
+        match k {
+            "char" | "unsigned char" | "bool" => return Some((1, 1)),
+            "short" | "unsigned short" => return Some((2, 2)),
+            "int" | "unsigned int" | "float" | "long" | "unsigned long" => return Some((4, 4)),
+            "double" | "__int64" | "unsigned __int64" => return Some((8, 8)),
+            _ if depth > 12 => return None,
+            _ => {}
+        }
+        let (base, virtuals, members) = self.layout(k)?;
+        let (mut size, mut whole) = match base {
+            Some(b) => self.size(b, depth + 1)?,
+            None if virtuals => (4, 4),
+            None => (0, 1),
+        };
+        for (k, at, many) in &members {
+            let (one, start) = self.size(k, depth + 1)?;
+            size = size.max(at + one * many);
+            whole = whole.max(start);
+        }
+        (size > 0).then(|| (size.next_multiple_of(whole), whole))
+    }
+
+    /// The type that has nothing named at a distance into `of`, going into the whole ones in it, and
+    /// how far into that it is.
+    fn nothing_at(&self, of: &str, by: u32) -> Option<(String, u32)> {
+        let (mut of, mut by) = (of.to_string(), by);
+        for _ in 0..12 {
+            let (base, _, members) = self.layout(&of)?;
+            let last = members.iter().rev().find(|m| m.1 <= by);
+            match last {
+                Some((k, at, many)) if self.types.contains_key(k) && *many == 1 => (of, by) = (k.clone(), by - at),
+                Some((k, at, many)) if matches!(k.as_str(), "char" | "int") && *many > 1 && by < at + self.size(k, 0)?.0 * many => return Some((of, by)),
+                Some(_) => return None,
+                None => of = base?.to_string(),
+            }
+        }
+        None
+    }
+
+    /// `said`, a type, with whole things where it had bytes nobody named.
+    fn holding(&self, said: &str, things: &BTreeMap<u32, &str>) -> plain::Edit {
+        let mut out = Vec::new();
+        for (from, s) in statements(said) {
+            let Some((k, at, many)) = placed(s).filter(|p| p.2 > 1 && s.contains("unknown_") && matches!(p.0.as_str(), "char" | "int")) else { continue };
+            let end = at + many * if k == "int" { 4 } else { 1 };
+            let (mut pos, mut new) = (at, Vec::new());
+            for (by, what) in things.range(at..end) {
+                let Some((size, start)) = self.size(what, 0) else { continue };
+                if *by < pos || by + size > end || !by.is_multiple_of(start) {
+                    continue;
+                }
+                if *by > pos {
+                    new.push(format!("char unknown_{pos:x}[{}];", by - pos));
+                }
+                new.push(format!("{what} field_{by:x};"));
+                pos = by + size;
+            }
+            if new.is_empty() {
+                continue;
+            }
+            if pos < end {
+                new.push(format!("char unknown_{pos:x}[{}];", end - pos));
+            }
+            out.push((from..from + s.len(), new.join(" ")));
+        }
+        out
+    }
+
     fn is(&self, t: &Thing) -> Option<&String> {
+        static NOTHING: String = String::new();
         match t {
+            Thing::Holds(n, _) => self.types.contains_key(n).then_some(&NOTHING),
             Thing::Built(n) => self.members.get(n)?.get("field_0"),
             Thing::Member(of, m) => self.members.get(of)?.get(m),
             Thing::Data(n) => self.data.get(n),
@@ -204,8 +321,10 @@ impl Headers {
         let mut out = self.files.clone();
         let mut edits: Vec<Vec<(Range<usize>, String)>> = vec![Vec::new(); out.len()];
         let mut functions: BTreeMap<&str, Vec<&Change>> = BTreeMap::new();
+        let mut holds: BTreeMap<&str, BTreeMap<u32, &str>> = BTreeMap::new();
         for c in changes {
             match &c.thing {
+                Thing::Holds(of, by) => _ = holds.entry(of).or_default().insert(*by, &c.is),
                 Thing::Built(n) => {
                     if let Some((f, at)) = self.types.get(n) {
                         let said = &self.files[*f].1[at.clone()];
@@ -226,6 +345,11 @@ impl Headers {
                     }
                 }
                 Thing::Data(_) | Thing::Gives(_) | Thing::Takes(..) => functions.entry(c.thing.name()).or_default().push(c),
+            }
+        }
+        for (of, things) in &holds {
+            if let Some((f, at)) = self.types.get(*of) {
+                edits[*f].extend(self.holding(&self.files[*f].1[at.clone()], things).into_iter().map(|(r, t)| (at.start + r.start..at.start + r.end, t)));
             }
         }
         for (f, (_, text)) in self.files.iter().enumerate() {
@@ -454,6 +578,7 @@ fn rewritten(text: &str, types: &tidy::Typing, by_name: &BTreeMap<&str, Vec<&Cha
     for (c, at, place) in uses(t, &typed, by_name) {
         *count.entry(c.thing.clone()).or_default() += 1;
         match &c.thing {
+            Thing::Holds(..) => {}
             Thing::Member(..) | Thing::Data(_) => value(&mut w, at, c),
             Thing::Gives(_) => w.around.push((at, format!("(({})", c.was), ")".into())),
             Thing::Takes(_, n) => {
@@ -582,6 +707,17 @@ fn votes(text: &str, types: &tidy::Typing, h: &Headers, out: &mut BTreeMap<Thing
         let is = kind(&t[from + 1..to - 1]);
         let after = to + t[to..].len() - t[to..].trim_start().len();
         let (at, address) = if t[after..].starts_with('&') { (after + 1, true) } else { (after, false) };
+        // `(T*)((int)x + 320)`: x has a T there.
+        if let Some(to) = is.strip_suffix('*').filter(|k| h.members.contains_key(*k))
+            && t[after..].starts_with('(')
+            && let Some(close) = closes(t, after)
+            && let Some((base, by)) = t[after + 1..close].rsplit_once('+').and_then(|(b, n)| Some((b.trim_end(), number_of(n)?)))
+            && let Some(of) = typed.type_at(after + 1 + base.len())
+            && let Some((of, by)) = h.nothing_at(&of, by)
+            && of != to
+        {
+            vote(Thing::Holds(of, by), to);
+        }
         let Some(end) = value_ends(t, at) else { continue };
         if let Some(to) = is.strip_suffix('*').filter(|k| h.members.contains_key(*k))
             && let Some(of) = typed.type_at(end)
@@ -598,8 +734,10 @@ fn votes(text: &str, types: &tidy::Typing, h: &Headers, out: &mut BTreeMap<Thing
             vote(thing, &is);
         }
         // What's made into what it's put in or handed to says what that should be.
-        let own_kind = if address { None } else { kinds.get(&t[at..end]) };
+        // An object's address is a pointer to its type.
+        let own_kind = kinds.get(&t[at..end]).map(|k| if address { format!("{k}*") } else { k.clone() });
         let Some(k) = own_kind.filter(|k| is_whole(k)) else { continue };
+        let k = k.as_str();
         let before = t[..from].trim_end();
         if let Some(b) = before.strip_suffix('=').filter(|b| !b.ends_with(['=', '!', '<', '>', '+', '-', '|', '&', '*', '/'])) {
             if let Some(thing) = thing_at(t, &typed, h, mine.as_ref(), b.trim_end().len()) {
@@ -661,21 +799,32 @@ pub fn agree(l: &Light, stop: &dyn Fn() -> bool) -> Result<Agreed, ToolError> {
         let whole = headers.files.iter().map(|f| f.1.as_str()).collect::<Vec<_>>().join("\n");
         let types = tidy::Typing::new(&[&whole]);
         let mut said: BTreeMap<Thing, BTreeMap<String, usize>> = BTreeMap::new();
+        // Nothing names what isn't there yet: who would use it is by who asked for it.
+        let mut asked_by: BTreeMap<u64, Vec<Thing>> = BTreeMap::new();
         for r in &mine {
-            votes(&r.text, &types, &headers, &mut said);
+            let mut own = BTreeMap::new();
+            votes(&r.text, &types, &headers, &mut own);
+            asked_by.insert(r.entry, own.keys().filter(|t| matches!(t, Thing::Holds(..))).cloned().collect());
+            for (thing, ways) in own {
+                let all = said.entry(thing).or_default();
+                ways.into_iter().for_each(|(k, n)| *all.entry(k).or_default() += n);
+            }
         }
         let mut changes: Vec<Change> = Vec::new();
         for (thing, ways) in said {
             let Some(was) = headers.is(&thing).cloned() else { continue };
             let fits = |k: &str| {
                 let of = k.trim_end_matches('*');
-                // One the program shares, with something in it: a helper that only calls has nothing.
+                // One the program shares, with something in it, or whose table of functions it calls by.
                 let known = !k.ends_with('*')
                     || matches!(of, "int" | "char" | "short" | "float" | "unsigned char" | "unsigned int")
-                    || headers.members.get(of).is_some_and(|m| !m.is_empty());
+                    || headers.members.get(of).is_some_and(|m| !m.is_empty() || headers.calls_by(of));
                 let real = k == "float" || was == "float";
                 if !known || real && matches!(thing, Thing::Gives(_) | Thing::Takes(..)) {
                     return false;
+                }
+                if matches!(thing, Thing::Holds(..)) {
+                    return headers.size(k, 0).is_some();
                 }
                 if matches!(thing, Thing::Built(_)) { k == was } else { k != was && is_whole(&was) && !(was.ends_with('*') && k == "int") && k != "void*" }
             };
@@ -711,7 +860,8 @@ pub fn agree(l: &Light, stop: &dyn Fn() -> bool) -> Result<Agreed, ToolError> {
             let by_name = by_name(&changes);
             let mut touched: BTreeMap<u64, (String, BTreeMap<Thing, usize>)> = BTreeMap::new();
             for r in &mine {
-                let (text, uses) = rewritten(&r.text, &types, &by_name);
+                let (text, mut uses) = rewritten(&r.text, &types, &by_name);
+                uses.extend(asked_by.get(&r.entry).into_iter().flatten().filter(|t| changes.iter().any(|c| c.thing == **t)).map(|t| (t.clone(), 1)));
                 if !uses.is_empty() {
                     touched.insert(r.entry, (text, uses));
                 }
@@ -942,6 +1092,22 @@ mod tests {
         has(Thing::Data("g_hose".into()), "Hose*");
         has(Thing::Takes("Aim".into(), 0), "Fire*");
         has(Thing::Takes("Aim".into(), 1), "Hose*");
+    }
+
+    #[test]
+    fn what_a_type_has_where_nobody_named_anything_gets_a_member() {
+        let header = "struct Fire { int field_0; int field_4; void Burn(); };\nstruct Hose { int field_0; char unknown_4[24]; int field_1c; };\nstruct Truck { char field_0; Hose field_4; };\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("include")).unwrap();
+        std::fs::write(dir.path().join("include/matched.h"), header).unwrap();
+        let (h, types) = (Headers::open(dir.path()), tidy::Typing::new(&[header]));
+        let mut said = BTreeMap::new();
+        votes("void f(Truck* a1)\n{\n    ((Fire*)((int)a1 + 16))->Burn();\n}\n", &types, &h, &mut said);
+        let thing = Thing::Holds("Hose".into(), 12);
+        assert!(said.contains_key(&thing), "{said:?}");
+        let new = h.with(&[change(thing, "", "Fire")]).remove(0).1;
+        assert!(new.contains("int field_0; char unknown_4[8]; Fire field_c; char unknown_14[8]; int field_1c;"), "{new}");
+        assert_eq!((h.size("Truck", 0), h.size("Hose", 0)), (Some((36, 4)), Some((32, 4))));
     }
 
     #[test]

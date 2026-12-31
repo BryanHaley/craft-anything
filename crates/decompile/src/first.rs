@@ -31,8 +31,7 @@ pub struct Function {
     pub entry: u32,
     /// Its source file, in the folder written to.
     pub source: String,
-    /// The name it has in what's compiled; none for an exact one that can't be put in its place, as
-    /// where something it names is isn't known.
+    /// The name it has in what's compiled; none for one that isn't built.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub symbol: String,
     pub kind: Kind,
@@ -199,7 +198,10 @@ pub fn first_pass(
         let e = found[built[k]].entry;
         let o = r.ok()?;
         let name = o.functions().find(|n| score::address_in(n) == Some(e)).or_else(|| o.functions().next())?;
-        let (places, copies) = if functions[built[k]].kind == Kind::Exact { (s.places(e, &o)?, s.copies(e, &o)) } else { s.named(e, &o)? };
+        // Where one thing it names is may be anyone's guess: it still has a name of its own.
+        let known = || s.named(e, &o).unwrap_or_default();
+        let sure = if functions[built[k]].kind == Kind::Exact { s.places(e, &o) } else { None };
+        let (places, copies) = sure.map(|p| (p, s.copies(e, &o))).unwrap_or_else(known);
         Some((spelled(name).to_string(), places, copies))
     });
     let mut symbols = BTreeMap::new();

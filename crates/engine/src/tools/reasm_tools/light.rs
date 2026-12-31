@@ -326,9 +326,34 @@ impl Light {
         deep(|| self.beside(self.objects(now, Some(tried))?))
     }
 
+    /// How many sums each of these works out in another order than the original.
+    pub fn sums_apart(&self, all: &[(u32, Object)]) -> BTreeMap<u32, usize> {
+        let apart = |e: u32, o: &Object| {
+            let (a, b) = fractions::both(&self.split, e, &self.split.compiled(e, o)?)?;
+            let (a, b) = fractions::unlike(&a, &b);
+            Some(a.len() + b.len())
+        };
+        deep(|| all.par_iter().map(|(e, o)| (*e, apart(*e, o).unwrap_or(0))).collect())
+    }
+
+    /// The same for the functions as they are now.
+    pub fn sums_apart_now(&self, of: &BTreeSet<u64>) -> Result<BTreeMap<u32, usize>, ToolError> {
+        let now = deep(|| self.objects(&self.now()?, None))?;
+        let own: Vec<(u32, Object)> =
+            now.into_iter().filter(|o| of.contains(&u64::from(o.0))).filter_map(|(e, _, o)| Object::read(o.ok()?.bytes().to_vec()).map(|o| (e, o))).collect();
+        Ok(self.sums_apart(&own))
+    }
+
+    /// The same for objects from anywhere.
+    pub fn objects_behave(&self, all: Vec<(u32, Object)>) -> Result<BTreeMap<u64, (Verdict, String)>, ToolError> {
+        deep(|| self.beside(all.into_iter().map(|(e, o)| (e, String::new(), Ok(Arc::new(o)))).collect()))
+    }
+
     fn beside(&self, all: Vec<(u32, String, Came)>) -> Result<BTreeMap<u64, (Verdict, String)>, ToolError> {
         let mut out = BTreeMap::new();
         let mut open: Vec<(u32, String, Vec<u8>)> = Vec::new();
+        // The runs seldom reach a sum deep in a function, and what it rounds to may be a bit apart.
+        let mut sums: BTreeMap<u32, String> = BTreeMap::new();
         {
             let known = self.behaved.lock().unwrap_or_else(PoisonError::into_inner);
             for (e, _, o) in all {
@@ -336,7 +361,15 @@ impl Light {
                 let print = print_of(&c);
                 match known.get(&(u64::from(e), print.clone())) {
                     Some(v) => _ = out.insert(u64::from(e), v.clone()),
-                    None => open.push((e, print, o.bytes().to_vec())),
+                    None => {
+                        if let Some((a, b)) = fractions::both(&self.split, e, &c) {
+                            let (a, b) = fractions::unlike(&a, &b);
+                            if let Some(first) = a.first().or(b.first()) {
+                                sums.insert(e, format!("a sum is worked out in another order: {first}"));
+                            }
+                        }
+                        open.push((e, print, o.bytes().to_vec()));
+                    }
                 }
             }
         }
@@ -362,6 +395,10 @@ impl Light {
         let mut kept = self.behaved.lock().unwrap_or_else(PoisonError::into_inner);
         for (e, print, _) in open {
             let v = found.get(&e).cloned().unwrap_or_else(|| (Verdict::Unknown, joined.left.get(&e).cloned().unwrap_or_default()));
+            let v = match (v, sums.remove(&e)) {
+                ((Verdict::Same, _), Some(why)) => (Verdict::Doubt, why),
+                (v, _) => v,
+            };
             kept.insert((u64::from(e), print), v.clone());
             out.insert(u64::from(e), v);
         }

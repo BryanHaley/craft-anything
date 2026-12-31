@@ -272,6 +272,8 @@ pub fn places(s: &Split, l: &Linked, made: &[(u32, Vec<u8>)], out: &std::path::P
     let same: BTreeSet<u32> = made.iter().filter(is_same).map(|m| m.0).collect();
     let text = std::fs::read_to_string(out.with_extension("map")).unwrap_or_default();
     let mut places: BTreeMap<u32, String> = BTreeMap::new();
+    // A watched function is called where it notes that it ran, and its code is somewhere else.
+    let mut codes: BTreeMap<u32, u32> = BTreeMap::new();
     for l_ in text.lines() {
         let p: Vec<&str> = l_.split_whitespace().collect();
         if let [_, name, at, ..] = p[..]
@@ -279,12 +281,21 @@ pub fn places(s: &Split, l: &Linked, made: &[(u32, Vec<u8>)], out: &std::path::P
             && at.len() == 8
         {
             let other = s.program.functions.contains_key(old) && !same.contains(old) && (name.starts_with("_at_") || name.starts_with(RAN));
+            if name.starts_with(RAN) {
+                let Ok(code) = u32::from_str_radix(at, 16) else { continue };
+                codes.insert(*old, code);
+                if !other {
+                    places.entry(old + 1).or_insert_with(|| format!("{:x} {:x}\n", old + 1, code + 1));
+                }
+                continue;
+            }
             places.insert(*old, format!("{old:x} {at}{}\n", if other { " c" } else { "" }));
         }
     }
     // Calls in a function that has other code are where they were, in it.
     for (e, b) in made.iter().filter(|m| !same.contains(&m.0) && s.shapes.protos.get(&m.0).is_none_or(|p| p.chosen == 0)) {
-        let new = places.get(e).and_then(|l| u32::from_str_radix(l.split_whitespace().nth(1)?, 16).ok());
+        let own = || places.get(e).and_then(|l| u32::from_str_radix(l.split_whitespace().nth(1)?, 16).ok());
+        let new = codes.get(e).copied().or_else(own);
         let (Some(new), Some(f)) = (new, s.program.functions.get(e)) else { continue };
         let Some(c) = Object::read(b.clone()).and_then(|o| s.compiled(*e, &o)) else { continue };
         for (was, is) in crate::things::calls(f, &s.target(*e), &c).into_iter().filter(|c| c.0 > 0) {
@@ -323,8 +334,6 @@ fn watched(s: &Split, l: &mut Linked) -> Result<Vec<Vec<u8>>, String> {
         w.sections[text].bytes.extend(k.to_le_bytes());
         w.sections[text].bytes.extend([1, 0xe9, 0, 0, 0, 0]);
         w.sections[text].places.extend([(at + 2, "_craft_seen".to_string(), DIR32), (at + 8, inner, REL32)]);
-        // Whoever looks for the function wants its code.
-        l.kit.names.remove(&own);
         l.kit.names.insert(format!("{RAN}{e:08x}"), *e);
         w.names.insert(own, (text, at));
         l.watched.push(*e);
@@ -337,9 +346,15 @@ fn watched(s: &Split, l: &mut Linked) -> Result<Vec<Vec<u8>>, String> {
     Ok(vec![end, w.write()])
 }
 
+/// Names that are no place in a program: numbers a linker puts in.
+const IS_LINKERS: [&str; 2] = ["__except_list", "__fltused"];
+
 /// An object with the original's address in the name of each thing `place` knows the address of.
 pub fn by_place(object: &[u8], place: &dyn Fn(&str) -> Option<u32>) -> Option<Vec<u8>> {
-    renamed(object, &Whole::read(object)?, &mut |y| Some((format!("_sub_{:08x}", place(&y.name)?), None)))
+    // What the linker itself says the place of stays: that's no address of the original's.
+    renamed(object, &Whole::read(object)?, &mut |y| {
+        (!IS_LINKERS.contains(&y.name.as_str())).then_some(()).and_then(|()| Some((format!("_sub_{:08x}", place(&y.name)?), None)))
+    })
 }
 
 /// A new name, and what those that use it use instead.
@@ -526,7 +541,7 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
             if y.section > 0 {
                 return Some((format!("_own_{k}_{}", y.name), None));
             }
-            if y.name == "__except_list" || y.name == "__fltused" {
+            if IS_LINKERS.contains(&y.name.as_str()) {
                 return None;
             }
             if let Some(at) = names.find(&y.name, &own) {
