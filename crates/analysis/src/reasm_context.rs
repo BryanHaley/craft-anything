@@ -451,14 +451,12 @@ fn units(prog: &Program, split: &Split) -> Vec<Unit> {
     let in_func = |a: u64| funcs.partition_point(|&(s, _)| s <= a).checked_sub(1).filter(|&k| a < funcs[k].1);
     let mut file_of: BTreeMap<usize, (String, u64)> = BTreeMap::new();
     for s in &prog.strings {
-        let Some(name) = source_file(&s.text) else { continue };
+        // A header's name is in every file that uses its inline functions: it says nothing of where
+        // a function is.
+        let Some(name) = source_file(&s.text).filter(|n| !is_header(n)) else { continue };
         for x in prog.xrefs_to.get(&s.addr).into_iter().flatten() {
             if let Some(k) = in_func(x.from) {
-                // A .c file's name wins over a header's.
-                let better = file_of.get(&k).is_none_or(|(n, _)| is_header(n) && !is_header(&name));
-                if better {
-                    file_of.insert(k, (name.clone(), s.addr));
-                }
+                file_of.entry(k).or_insert_with(|| (name.clone(), s.addr));
             }
         }
     }
@@ -490,7 +488,8 @@ fn units(prog: &Program, split: &Split) -> Vec<Unit> {
 }
 
 fn is_header(n: &str) -> bool {
-    n.ends_with(".h") || n.ends_with(".hpp")
+    let n = n.to_ascii_lowercase();
+    [".h", ".hpp", ".hh", ".hxx", ".inl"].iter().any(|e| n.ends_with(e))
 }
 
 /// The file name in a string that names a source file (`__FILE__`, an assertion's text).

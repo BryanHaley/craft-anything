@@ -42,6 +42,15 @@ const WRITING: &str = "You make the source of a program that was rebuilt from it
 struct Was {
     graded: BTreeMap<u64, Graded>,
     behaved: BTreeMap<u64, Verdict>,
+    /// Functions that still have declarations of their own, in place of the program's.
+    apart: BTreeSet<u64>,
+}
+
+impl Was {
+    /// A function's text as it's compiled: one with declarations of its own is to do without them.
+    fn as_tried(&self, entry: u64, text: &str) -> (u64, String) {
+        (entry, if self.apart.contains(&entry) { format!("{}\n\n{text}\n", tidy::INCLUDE_LINE) } else { text.to_string() })
+    }
 }
 
 /// A text that's kept for a function.
@@ -78,7 +87,7 @@ fn better(new: &Reads, old: &Reads) -> bool {
 
 /// One function's new text, judged.
 fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Came, ToolError> {
-    let (Some(before), one) = (was.graded.get(&r.entry), [(r.entry, text)]) else { return Ok(Came::No) };
+    let (Some(before), one) = (was.graded.get(&r.entry), [was.as_tried(r.entry, &text)]) else { return Ok(Came::No) };
     let graded = match l.grade_these(now, &one)?.pop() {
         Some(Ok(g)) => g,
         Some(Err(why)) => return Ok(Came::Wrong(format!("{} doesn't compile:\n{}", r.symbol, smm::cut(&why, 700)))),
@@ -101,9 +110,9 @@ fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Cam
             return Ok(Came::Less(graded));
         }
     }
-    let [(_, text)] = one;
     // The same code, or no worse: what decides is how it reads.
-    if text.trim() == r.text.trim() || !better(&reads(r, &text), &reads(r, &r.text)) {
+    let apart = was.apart.contains(&r.entry);
+    if !apart && (text.trim() == r.text.trim() || !better(&reads(r, &text), &reads(r, &r.text))) {
         return Ok(Came::No);
     }
     Ok(Came::Kept(Taken { text, graded, lower: None }))
@@ -111,18 +120,19 @@ fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Cam
 
 /// Other wordings of a text that does the same and matches less, until it matches as much as
 /// before. None when none does.
-fn reworded(l: &Light, now: &Now, r: &Rough, before: &Graded, from: &Graded, text: &str, stop: &(dyn Fn() -> bool + Sync)) -> Option<Taken> {
+fn reworded(l: &Light, now: &Now, r: &Rough, was: &Was, from: &Graded, text: &str, stop: &(dyn Fn() -> bool + Sync)) -> Option<Taken> {
+    let before = was.graded.get(&r.entry)?;
     let near = |code: &str, _: usize| {
-        let g = l.grade_these(now, &[(r.entry, code.to_string())]).ok()?.pop()?.ok()?;
+        let g = l.grade_these(now, &[was.as_tried(r.entry, code)]).ok()?.pop()?.ok()?;
         let code = u64::from_str_radix(g.print.get(..16)?, 16).ok()?;
         Some(Near { matched: g.matched, out_of: g.out_of, alike: g.strict, code })
     };
     let fine = |g: &Graded, code: &str| {
         g.exact
             || g.print == from.print
-            || l.these_behave(now, &[(r.entry, code.to_string())]).is_ok_and(|b| b.get(&r.entry).is_some_and(|b| b.0 == Verdict::Same))
+            || l.these_behave(now, &[was.as_tried(r.entry, code)]).is_ok_and(|b| b.get(&r.entry).is_some_and(|b| b.0 == Verdict::Same))
     };
-    let mut build = |code: &str| match l.grade_these(now, &[(r.entry, code.to_string())]).ok().and_then(|mut g| g.pop()) {
+    let mut build = |code: &str| match l.grade_these(now, &[was.as_tried(r.entry, code)]).ok().and_then(|mut g| g.pop()) {
         Some(Ok(g)) if fine(&g, code) => Built::Scored { matched: g.matched, out_of: g.out_of, difference: None, broke: Vec::new() },
         Some(Ok(_)) => Built::Failed("it doesn't do the same".into()),
         Some(Err(why)) => Built::Failed(why),
@@ -139,9 +149,9 @@ fn reworded(l: &Light, now: &Now, r: &Rough, before: &Graded, from: &Graded, tex
     };
     let run = permuter::run(text, (from.matched, from.out_of), std::slice::from_ref(&r.symbol), WORDINGS, &mut Rng::new(r.entry), hooks);
     let code = run.code?;
-    let graded = l.grade_these(now, &[(r.entry, code.clone())]).ok()?.pop()?.ok()?;
+    let graded = l.grade_these(now, &[was.as_tried(r.entry, &code)]).ok()?.pop()?.ok()?;
     let enough = if before.exact { graded.exact } else { graded.matched >= before.matched };
-    (enough && better(&reads(r, &code), &reads(r, &r.text))).then_some(Taken { text: code, graded, lower: None })
+    (enough && (was.apart.contains(&r.entry) || better(&reads(r, &code), &reads(r, &r.text)))).then_some(Taken { text: code, graded, lower: None })
 }
 
 /// What a request to write functions again shows.
@@ -205,7 +215,8 @@ impl Worker {
         let graded: BTreeMap<u64, Graded> = l.grade()?.into_iter().filter_map(|(e, g)| Some((e, g.ok()?))).collect();
         let which: BTreeSet<u64> = jobs.iter().flatten().map(|r| r.entry).collect();
         let behaved = l.behaves(&which)?.into_iter().map(|(e, v)| (e, v.0)).collect();
-        let was = Was { graded, behaved };
+        let apart: BTreeSet<u64> = which.iter().filter(|e| s.own_copies.contains(&key(**e))).copied().collect();
+        let was = Was { graded, behaved, apart };
         let note = smm::small_model_note(ws).map(|n| format!("\n\nThe person's note: {n}")).unwrap_or_default();
         let stop = Stop::for_tool(self.stop.clone());
         let cancel = self.stop.clone();
@@ -214,7 +225,16 @@ impl Worker {
             let mut taken: BTreeMap<u64, Taken> = BTreeMap::new();
             let mut less: BTreeMap<u64, (String, Graded)> = BTreeMap::new();
             let file = job.first().map(|r| r.source.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
-            let ask = writing_text(&file, job, &now) + &note;
+            let mut ask = writing_text(&file, job, &now) + &note;
+            for r in job.iter().filter(|r| was.apart.contains(&r.entry)) {
+                if let Some(Err(why)) = l.grade_these(&now, &[was.as_tried(r.entry, &r.text)])?.pop() {
+                    ask.push_str(&format!(
+                        "\n\n{} was written with other declarations than these, and doesn't compile with them yet:\n{}",
+                        r.symbol,
+                        smm::cut(&why, 500)
+                    ));
+                }
+            }
             let mut open: BTreeSet<u64> = job.iter().map(|r| r.entry).collect();
             talk(slot, level.or(Some(Effort::Low)), WRITING, ask, WRITING_ANSWERS, &Line { stop: &stop, say: &say, spent: &spent }, &mut |text| {
                 let Some(code) = smm::code_block(text) else {
@@ -259,10 +279,10 @@ impl Worker {
             for r in job {
                 let Some((text, g)) = less.get(&r.entry).filter(|_| !taken.contains_key(&r.entry)) else { continue };
                 let (before, old, new) = (&was.graded[&r.entry], reads(r, &r.text), reads(r, text));
-                if !better(&new, &old) {
+                if !was.apart.contains(&r.entry) && !better(&new, &old) {
                     continue;
                 }
-                if let Some(t) = reworded(l, &now, r, before, g, text, &|| cancel.is_cancelled()) {
+                if let Some(t) = reworded(l, &now, r, &was, g, text, &|| cancel.is_cancelled()) {
                     taken.insert(r.entry, t);
                 } else if !before.exact {
                     let why = format!(
@@ -275,12 +295,24 @@ impl Worker {
             Ok(taken)
         });
         let (mut better, mut lower) = (0, 0);
+        let mut joined: BTreeSet<u64> = BTreeSet::new();
         for (i, taken) in done {
             for r in &jobs[i] {
                 *s.sessions.entry(key(r.entry)).or_default() += 1;
             }
             for r in &jobs[i] {
                 let Some(t) = taken.get(&r.entry) else { continue };
+                if was.apart.contains(&r.entry) {
+                    craft_anything_platform::fs::write_atomic(&r.source, was.as_tried(r.entry, t.text.trim()).1.as_bytes())?;
+                    s.own_copies.remove(&key(r.entry));
+                    joined.insert(r.entry);
+                    better += 1;
+                    if let Some(why) = &t.lower {
+                        lower += 1;
+                        s.lower.insert(key(r.entry), why.clone());
+                    }
+                    continue;
+                }
                 let text = std::fs::read_to_string(&r.source).map_err(|e| ToolError::io(r.source.display(), e))?;
                 let Some(own) = tidy::commented(&text, &r.symbol) else { continue };
                 craft_anything_platform::fs::write_atomic(&r.source, format!("{}{}{}", &text[..own.start], t.text.trim(), &text[own.end..]).as_bytes())?;
@@ -293,6 +325,18 @@ impl Worker {
                     None if was.graded.get(&r.entry).is_some_and(|b| t.graded.matched >= b.matched) => _ = s.lower.remove(&key(r.entry)),
                     None => {}
                 }
+            }
+        }
+        // One that does with the program's own declarations now can go in its file.
+        let mut files = st::by_place(&folder);
+        files.values_mut().for_each(|e| e.retain(|e| joined.contains(e)));
+        files.retain(|_, e| !e.is_empty());
+        if !files.is_empty() {
+            let before = st::graded(&l.grade()?).0;
+            let kept = tidy::Snapshot::take(&folder)?;
+            tidy::group(&folder, &files, &BTreeMap::new())?;
+            if !self.worse(&folder, &before)?.is_empty() {
+                kept.put_back()?;
             }
         }
         st::keep(&folder, s)?;

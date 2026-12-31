@@ -1552,6 +1552,8 @@ pub(super) struct Declared {
     named: BTreeMap<String, Vec<usize>>,
     /// The declarations each one uses.
     uses: Vec<Vec<usize>>,
+    /// Each one's own print.
+    prints: Vec<String>,
     /// Those that count whatever a function uses: directives, and enumerations, whose names are
     /// inside them.
     always: String,
@@ -1569,6 +1571,7 @@ impl Declared {
             items: Vec::new(),
             named: BTreeMap::new(),
             uses: Vec::new(),
+            prints: Vec::new(),
             always: std::fs::read_to_string(folder.join("include/context.h")).unwrap_or_default(),
         };
         for i in items(&shared) {
@@ -1584,6 +1587,7 @@ impl Declared {
         // Once for all functions: a program's shared declarations are thousands, and each function
         // that uses one uses what that one does.
         out.uses = out.items.iter().map(|t| out.used_in(t)).collect();
+        out.prints = out.items.iter().map(|t| craft_anything_evidence::sha256_hex(t.as_bytes())).collect();
         out
     }
 
@@ -1591,8 +1595,18 @@ impl Declared {
         words_of(text).into_iter().filter_map(|w| self.named.get(w)).flatten().copied().collect()
     }
 
+    /// What tells one set of what `text` uses from another.
+    pub(super) fn print_of(&self, text: &str) -> String {
+        let used: Vec<&str> = self.reached(text).into_iter().map(|k| self.prints[k].as_str()).collect();
+        craft_anything_evidence::sha256_hex(used.concat().as_bytes())
+    }
+
     /// Every declaration `text` uses, and what those use.
     pub(super) fn used_by(&self, text: &str) -> String {
+        self.reached(text).into_iter().map(|k| self.items[k].as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn reached(&self, text: &str) -> BTreeSet<usize> {
         let mut seen: BTreeSet<usize> = BTreeSet::new();
         let mut todo = self.used_in(text);
         while let Some(k) = todo.pop() {
@@ -1600,7 +1614,7 @@ impl Declared {
                 todo.extend(self.uses[k].iter().filter(|u| !seen.contains(u)));
             }
         }
-        seen.into_iter().map(|k| self.items[k].as_str()).collect::<Vec<_>>().join("\n")
+        seen
     }
 }
 

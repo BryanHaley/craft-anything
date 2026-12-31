@@ -31,7 +31,7 @@ pub const GROUP_TOOL: &str = "native_match_group";
 const TYPES: &str = "include/types.h";
 /// The drafts as they were before they shared anything.
 const OWN: &str = "first_pass_own";
-const INCLUDE_LINE: &str = "#include \"../include/matched.h\"";
+pub const INCLUDE_LINE: &str = "#include \"../include/matched.h\"";
 const MAX_NAMES: usize = 20_000;
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -143,7 +143,16 @@ pub(super) fn source_of(folder: &Path, f: &Function) -> PathBuf {
 
 /// Where `symbol` (or a class's member of that name) is defined in `text`.
 pub fn definition(text: &str, symbol: &str) -> Option<Item> {
-    items(text).into_iter().find(|i| i.kind == Kind::Definition && i.key.rsplit("::").next() == Some(symbol))
+    items(text).into_iter().find(|i| i.kind == Kind::Definition && is_of(&i.key, symbol))
+}
+
+/// Whether what's defined as `key` is the function whose symbol is `symbol`: a class's constructor
+/// and destructor are known only by a compiler's name for them.
+fn is_of(key: &str, symbol: &str) -> bool {
+    match symbol.starts_with('?').then(|| super::hybrid::msvc_qualified(symbol)).flatten() {
+        Some(q) => key == q,
+        None => key.rsplit("::").next() == Some(symbol),
+    }
 }
 
 /// The same with the comment right above it.
@@ -359,6 +368,11 @@ fn signature(method: &str) -> (String, String) {
         }
         out
     };
+    // What a compiler is told about it is no part of what it gives back.
+    let mut method = method.trim_start();
+    while let Some(rest) = method.strip_prefix("__declspec(").and_then(|r| r.split_once(')')) {
+        method = rest.1.trim_start();
+    }
     let open = method.find('(').unwrap_or(method.len());
     let from = method[..open].trim_end().rfind(|c: char| !(is_word(c) || c == '~')).map_or(0, |i| i + 1);
     let takes = match (method.find('('), method.rfind(')')) {
@@ -424,8 +438,11 @@ fn together(all: &[(String, Vec<Member>)], counts: &[usize], defined: &BTreeMap<
     let one = |takes: &String| -> Option<String> {
         let ways = ways.get(takes)?;
         let name = takes.split('(').next().unwrap_or_default().trim();
-        let own = defined.get(name).and_then(|g| ways.get(g));
-        own.or_else(|| ways.values().max_by_key(|w| w.0)).map(|w| w.1.clone())
+        // Its own definition is right, whatever the others take it for.
+        match defined.get(takes).filter(|g| !g.is_empty() && !ways.contains_key(*g) && !ways.values().any(|w| w.1.contains(['{', '<']))) {
+            Some(g) => Some(format!("{g} {takes}")),
+            _ => defined.get(name).and_then(|g| ways.get(g)).or_else(|| ways.values().max_by_key(|w| w.0)).map(|w| w.1.clone()),
+        }
     };
     for m in order.iter().filter_map(one) {
         out.push_str(&format!("    {m}{}\n", if m.ends_with('}') { "" } else { ";" }));
@@ -438,7 +455,15 @@ fn together(all: &[(String, Vec<Member>)], counts: &[usize], defined: &BTreeMap<
 /// gives back is as `defined` says, or as most have it. None for anything else, or when a C name
 /// would be declared two ways.
 fn declared_once(texts: &BTreeMap<String, usize>, defined: Option<&BTreeMap<String, String>>) -> Option<String> {
-    if texts.keys().any(|t| !t.contains('(') || t.starts_with("typedef")) {
+    if texts.keys().any(|t| t.starts_with("typedef")) {
+        return None;
+    }
+    if texts.keys().all(|t| t.starts_with("extern ") && !t.contains('(') && !t.contains('{')) {
+        // A piece of data is one thing: what most take it for. The others keep what they had.
+        let (most, n) = texts.iter().max_by_key(|t| t.1)?;
+        return (n * 2 > texts.values().sum::<usize>()).then(|| most.clone());
+    }
+    if texts.keys().any(|t| !t.contains('(')) {
         return None;
     }
     let mut ways: BTreeMap<String, Vec<(String, usize, &String)>> = BTreeMap::new();
@@ -447,10 +472,18 @@ fn declared_once(texts: &BTreeMap<String, usize>, defined: Option<&BTreeMap<Stri
         ways.entry(takes).or_default().push((gives, *n, t));
     }
     if ways.len() > 1 && texts.keys().any(|t| t.contains("extern \"C\"")) {
-        return None;
+        // A C name is one function's: as most have it.
+        let (most, n) = texts.iter().max_by_key(|t| t.1)?;
+        return (n * 2 > texts.values().sum::<usize>()).then(|| most.clone());
     }
     let pick = |(takes, all): (&String, &Vec<(String, usize, &String)>)| {
         let own = defined.and_then(|d| d.get(takes.split('(').next()?.trim()));
+        if let Some(g) = defined
+            .and_then(|d| d.get(takes))
+            .filter(|g| !g.is_empty() && !all.iter().any(|w| w.0.trim_start_matches("extern \"C\" ") == *g || w.0.contains('"')))
+        {
+            return Some(format!("{g} {takes};"));
+        }
         let own = own.and_then(|g| all.iter().find(|(gives, _, _)| gives.trim_start_matches("extern \"C\" ") == g));
         own.or_else(|| all.iter().max_by_key(|w| w.1)).map(|w| w.2.clone())
     };
@@ -474,36 +507,70 @@ pub struct SharedOnes {
     pub declarations: usize,
     /// Names the drafts don't agree on, which each keeps its own of.
     pub own: Vec<String>,
+    /// The drafts that keep all their own.
+    pub left: BTreeSet<u64>,
 }
 
 fn type_name(key: &str) -> Option<&str> {
     ["struct ", "class ", "union "].iter().find_map(|w| key.strip_prefix(w))
 }
 
-/// A type whose name says no address (`T0`) is each draft's own, and two drafts' are different things
-/// under one name: each gets its draft's address in its name, in the record too, where a compiler's
-/// name for a function has its parameters' types.
-fn own_to_each(texts: &mut [(u64, &PathBuf, String)], leave: &BTreeSet<u64>, rec: &mut Record) {
-    let plain = |n: &str| n.len() <= 5 && n.starts_with(|c: char| c.is_ascii_uppercase()) && n[1..].chars().all(|c| c.is_ascii_digit()) && n.len() > 1;
-    let types = |text: &str| -> Vec<(String, String)> {
-        items(text)
-            .iter()
-            .filter(|i| i.kind == Kind::Declaration)
-            .filter_map(|i| Some((type_name(&i.key).filter(|n| plain(n))?.to_string(), text[i.start..i.end].trim().to_string())))
-            .collect()
-    };
-    let mut ways: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (_, _, text) in texts.iter().filter(|t| !leave.contains(&t.0)) {
-        for (n, t) in types(text) {
-            ways.entry(n).or_default().insert(t);
-        }
+/// A helper's text with the variables of its own code numbered in the order they come, so two
+/// drafts' that say the same are the same.
+fn renumbered(text: &str, cpp: &Language) -> String {
+    let own = |w: &str| w.len() >= 2 && w.starts_with(|c: char| "acdfiosu".contains(c)) && w[1..].chars().all(|c| c.is_ascii_digit());
+    let mut names: BTreeMap<&str, String> = BTreeMap::new();
+    let words: Vec<(usize, &str)> = words_in(text, cpp).into_iter().filter(|(_, w)| own(w)).collect();
+    for (_, w) in &words {
+        let n = names.len() + 1;
+        names.entry(w).or_insert_with(|| format!("{}{n}", &w[..1]));
     }
+    let at = words.iter().map(|(i, w)| (*i, (w.len(), names[w].as_str()))).collect();
+    replaced(text, &at)
+}
+
+/// A type whose name says no address (`T0`) is each draft's own, and two drafts' are different things
+/// under one name, or one thing under two. Each gets a name by what it says, with the address of the
+/// first draft that says it: in the record too, where a compiler's name for a function has its
+/// parameters' types.
+fn own_to_each(texts: &mut [(u64, &PathBuf, String)], leave: &BTreeSet<u64>, rec: &mut Record) {
+    let plain = |n: &str| {
+        n.len() <= 5
+            && n.starts_with(|c: char| c.is_ascii_uppercase())
+            && n[1..].chars().all(|c| c.is_ascii_digit())
+            && n.len() > 1
+            && !n.starts_with(['S', 'K'])
+    };
     let Some(cpp) = lookup::language("C++") else { return };
-    for (entry, _, text) in texts.iter_mut().filter(|t| !leave.contains(&t.0)) {
-        let new: BTreeMap<String, String> =
-            types(text).into_iter().filter(|(n, _)| ways.get(n).is_some_and(|w| w.len() > 1)).map(|(n, _)| (n.clone(), format!("{n}_{entry:08x}"))).collect();
-        if new.is_empty() {
+    let mut called: BTreeMap<String, String> = BTreeMap::new();
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    // Those left out count too: what the others' are called doesn't hang on who takes part.
+    for (entry, _, text) in texts.iter_mut() {
+        let mut new: BTreeMap<String, String> = BTreeMap::new();
+        let renamed = |t: &str, new: &BTreeMap<String, String>| {
+            let at = words_in(t, cpp).into_iter().filter_map(|(i, w)| Some((i, (w.len(), new.get(w)?.as_str())))).collect();
+            replaced(t, &at)
+        };
+        let mut parts: Vec<(usize, usize, String)> = Vec::new();
+        for i in items(text).iter().filter(|i| i.kind == Kind::Declaration) {
+            let Some(n) = type_name(&i.key).filter(|n| plain(n)) else { continue };
+            let said = renumbered(&renamed(&text[i.start..i.end], &new), cpp);
+            // Its own name says nothing of what it is.
+            let own = words_in(&said, cpp).into_iter().filter(|(_, w)| *w == n).map(|(at, w)| (at, (w.len(), "@"))).collect();
+            let key = replaced(&said, &own);
+            let name = called.entry(format!("{}{key}", &n[..1])).or_insert_with(|| {
+                let first = format!("{}_{entry:08x}", &n[..1]);
+                (0..).map(|k| if k == 0 { first.clone() } else { format!("{first}_{k}") }).find(|x| !taken.contains(x)).unwrap_or(first)
+            });
+            taken.insert(name.clone());
+            new.insert(n.to_string(), name.clone());
+            parts.push((i.start, i.end, said));
+        }
+        if new.is_empty() || leave.contains(entry) {
             continue;
+        }
+        for (from, to, said) in parts.into_iter().rev() {
+            text.replace_range(from..to, &said);
         }
         let at: BTreeMap<usize, (usize, &str)> = words_in(text, cpp).into_iter().filter_map(|(i, w)| Some((i, (w.len(), new.get(w)?.as_str())))).collect();
         let now = replaced(text, &at);
@@ -517,6 +584,40 @@ fn own_to_each(texts: &mut [(u64, &PathBuf, String)], leave: &BTreeSet<u64>, rec
 
 /// The drafts at `folder` with one of each declaration, in [`TYPES`], but for those in `leave`.
 pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolError> {
+    let mut leave = leave.clone();
+    leave.extend(disagreeing(folder, &leave)?);
+    share_but(folder, leave)
+}
+
+/// Drafts that take a piece of data for something else than most do: what they make of it can't
+/// stand beside the others'.
+fn disagreeing(folder: &Path, leave: &BTreeSet<u64>) -> Result<BTreeSet<u64>, ToolError> {
+    let rec = record(folder)?;
+    let mut says: BTreeMap<String, BTreeMap<String, Vec<u64>>> = BTreeMap::new();
+    for f in rec.functions.iter().filter(|f| f.from == "c" && !leave.contains(&f.entry)) {
+        let p = source_of(folder, f);
+        if !is_draft(folder, &p) {
+            continue;
+        }
+        let kept = folder.join(OWN).join(p.file_name().unwrap_or_default());
+        let text = read(if kept.is_file() { &kept } else { &p })?;
+        for i in items(&text).iter().filter(|i| i.kind == Kind::Declaration) {
+            let said = text[i.start..i.end].trim();
+            if said.starts_with("extern ") && !said.contains(['(', '{']) {
+                says.entry(i.key.clone()).or_default().entry(said.to_string()).or_default().push(f.entry);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for ways in says.values().filter(|w| w.len() > 1) {
+        let most = ways.values().map(Vec::len).max().unwrap_or(0);
+        out.extend(ways.values().filter(|e| e.len() < most).flatten());
+    }
+    Ok(out)
+}
+
+fn share_but(folder: &Path, leave: BTreeSet<u64>) -> Result<SharedOnes, ToolError> {
+    let leave = &leave;
     let rec = record(folder)?;
     let drafts: Vec<(u64, PathBuf)> =
         rec.functions.iter().filter(|f| f.from == "c").map(|f| (f.entry, source_of(folder, f))).filter(|(_, p)| is_draft(folder, p)).collect();
@@ -544,6 +645,13 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
         .collect();
     let mut found: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
+    // How often each thing is said, by those left out too: what most say doesn't hang on who takes part.
+    let mut heard: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (_, _, text) in texts.iter().filter(|t| leave.contains(&t.0)) {
+        for i in items(text).iter().filter(|i| i.kind == Kind::Declaration && !i.key.starts_with("fwd ")) {
+            *heard.entry((i.key.clone(), text[i.start..i.end].trim().to_string())).or_default() += 1;
+        }
+    }
     for (entry, _, text) in texts.iter().filter(|t| !leave.contains(&t.0)) {
         let parts = items(text);
         for (of, name) in parts.iter().filter(|i| i.kind == Kind::Definition).filter_map(|i| i.key.rsplit_once("::")) {
@@ -555,7 +663,12 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
             // One of no type is under no name.
             let (of, name) = i.key.rsplit_once("::").unwrap_or(("", &i.key));
             let head = text[i.start..i.end].split(&i.key).next().unwrap_or_default().replace("__declspec(noinline)", "").replace("static ", "");
-            defined.entry(of.to_string()).or_default().insert(name.to_string(), signature(&format!("{head} x(")).0);
+            let gives = signature(&format!("{head} x(")).0;
+            let here = defined.entry(of.to_string()).or_default();
+            // By what it takes too: it can be called another way, for what it gives back to be put
+            // somewhere.
+            here.insert(signature(text[i.start..i.end].split('{').next().unwrap_or_default()).1.trim_end().to_string(), gives.clone());
+            here.insert(name.to_string(), gives);
         }
         for i in parts.iter().filter(|i| i.kind == Kind::Declaration && !i.key.starts_with("fwd ")) {
             let said = text[i.start..i.end].trim().to_string();
@@ -563,6 +676,11 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
                 order.push(i.key.clone());
             }
             *found.entry(i.key.clone()).or_default().entry(said).or_default() += 1;
+        }
+    }
+    for (key, ways) in &mut found {
+        for (said, n) in ways.iter_mut() {
+            *n += heard.get(&(key.clone(), said.clone())).copied().unwrap_or(0);
         }
     }
     // Types: those whose drafts agree or can be put together, the ones they hold whole first.
@@ -593,9 +711,10 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
             let counts: Vec<usize> = texts.values().copied().collect();
             let none = BTreeMap::new();
             match (parts.as_deref().and_then(|p| together(p, &counts, defined.get(&name).unwrap_or(&none))), texts.len()) {
-                (Some((text, size)), _) => {
+                (Some((text, size)), n) => {
                     sizes.insert(name, size);
-                    types.push((key, text));
+                    // One every draft says the same way is as they say it.
+                    types.push((key, texts.keys().next().filter(|_| n == 1).cloned().unwrap_or(text)));
                 }
                 (None, 1) => types.push((key, texts.keys().next().cloned().unwrap_or_default())),
                 (None, _) => {
@@ -653,7 +772,7 @@ pub fn share(folder: &Path, leave: &BTreeSet<u64>) -> Result<SharedOnes, ToolErr
     if !matched.contains("\"types.h\"") {
         put(&first, &format!("#include \"types.h\"\n{matched}"))?;
     }
-    let mut done = SharedOnes { declarations: given.len(), own: own_names.into_iter().collect(), ..SharedOnes::default() };
+    let mut done = SharedOnes { declarations: given.len(), own: own_names.into_iter().collect(), left: leave.clone(), ..SharedOnes::default() };
     for (entry, p, text) in &texts {
         if leave.contains(entry) {
             put(p, text)?;
@@ -690,7 +809,7 @@ fn native_match_share(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let leave = p.leave.iter().map(|s| address(s)).collect::<Result<BTreeSet<_>, _>>()?;
     let done = share(&folder, &leave)?;
     Ok(ToolOutput::Value(json!({
-        "summary": format!("{} functions share {} declarations in {TYPES}; {} keep their own copies. Build it (native_reasm_hybrid): name a function that comes out worse in leave and call this again.", done.functions, done.declarations, leave.len()),
+        "summary": format!("{} functions share {} declarations in {TYPES}; {} keep their own copies. Build it (native_reasm_hybrid): name a function that comes out worse in leave and call this again.", done.functions, done.declarations, done.left.len()),
         "functions": done.functions,
         "declarations": done.declarations,
         "each_has_its_own": done.own,
@@ -745,7 +864,11 @@ pub fn made_up(text: &str, language: &Language) -> Vec<String> {
         let after = |p: &str| w.strip_prefix(p);
         ["sub_", "DAT_", "FUN_"].iter().any(|p| after(p).is_some_and(|r| hex(r, 4)))
             || ["Class_", "Data_", "C_", "R_"].iter().any(|p| after(p).is_some_and(|r| hex(r.split('_').next().unwrap_or_default(), 8)))
+            || (w.len() > 9 && w.as_bytes()[1] == b'_' && w.starts_with(|c: char| "EHKNPSTVW".contains(c)) && hex(w[2..].split('_').next().unwrap_or_default(), 8))
+            || w.strip_prefix("Local_").is_some_and(|r| hex(r.split('_').next().unwrap_or_default(), 8))
             || after("field_").is_some_and(|r| hex(r, 1))
+            // What stands in for a piece of code or a type nobody has named: `T0`, `P1_0`, `S12`.
+            || (w.len() >= 2 && w.starts_with(|c: char| "EHKPTVW".contains(c)) && w[1..].split('_').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
             || (w.len() >= 2 && w.starts_with(|c: char| "acdfiosuS".contains(c)) && w[1..].chars().all(|c| c.is_ascii_digit()))
     };
     words_of(text, language).into_iter().filter(|w| from_number(w)).collect()
@@ -1096,6 +1219,8 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>, about: &BTreeMap
         }
     }
     let mut done = Grouped::default();
+    let shared = super::shared::text(folder);
+    let shares: BTreeSet<String> = items(&shared).into_iter().filter(|i| i.kind == Kind::Declaration && !i.key.starts_with("fwd ")).map(|i| i.key).collect();
     let jumped_into = super::hybrid::jumped_into(folder, &manifest, &rec)?;
     let asm: BTreeMap<u64, &str> = manifest.functions.iter().map(|f| (f.entry, f.file.as_str())).collect();
     for (file, entries) in files {
@@ -1140,11 +1265,16 @@ pub fn group(folder: &Path, files: &BTreeMap<String, Vec<u64>>, about: &BTreeMap
             let source = if draft { super::first_pass::as_written(&source) } else { source };
             let symbol = rec.functions[k].symbol.clone();
             let parts = items(&source);
-            let is_own = |i: &Item| i.kind == Kind::Definition && i.key.rsplit("::").next() == Some(symbol.as_str());
+            let is_own = |i: &Item| i.kind == Kind::Definition && is_of(&i.key, &symbol);
             // A draft moves with all it has; from a file of many, only the function goes.
             let moves: Vec<&Item> = parts.iter().filter(|i| if draft { !source[i.start..i.end].contains("matched.h\"") } else { is_own(i) }).collect();
             if !moves.iter().any(|i| is_own(i)) {
                 done.left.push((entry, format!("{} has no definition of {symbol}", from.display())));
+                continue;
+            }
+            // Its own would stand beside the program's in the file.
+            if let Some(i) = moves.iter().find(|i| i.kind == Kind::Declaration && shares.contains(&i.key)) {
+                done.left.push((entry, format!("it has its own copy of {}, which the program shares", i.key)));
                 continue;
             }
             let has = items(&text);

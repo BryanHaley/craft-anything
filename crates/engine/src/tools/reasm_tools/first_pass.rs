@@ -114,7 +114,9 @@ fn add(folder: &Path, rec: &mut Record, r: &Report, every: bool) -> usize {
     rec.extra_flags.extend(r.flags.iter().cloned());
     let mut scores = roadmap::read_scores(folder);
     let mut added = 0;
-    for f in r.functions.iter().filter(|f| symbol_ok(&f.symbol)) {
+    // One that another function runs into has no place of its own in the split to be built at.
+    let places: Option<BTreeSet<u64>> = load_manifest(folder).ok().map(|m| m.functions.iter().map(|f| f.entry).collect());
+    for f in r.functions.iter().filter(|f| symbol_ok(&f.symbol) && places.as_ref().is_none_or(|p| p.contains(&u64::from(f.entry)))) {
         if !(f.kind == Kind::Exact || every && !matches!(f.kind, Kind::Failed | Kind::Assembly)) {
             continue;
         }

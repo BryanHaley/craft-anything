@@ -35,6 +35,8 @@ const NAMING_EACH: usize = 4;
 const NAMING_SESSIONS: u32 = 3;
 /// Times a sharing or grouping is done again without the functions it made worse.
 const AGAIN: usize = 5;
+/// The same where functions are compiled by themselves, which is quick.
+const AGAIN_QUICK: usize = 12;
 const ASM_BYTES: usize = 16 * 1024;
 const SOURCE_BYTES: usize = 32 * 1024;
 
@@ -410,6 +412,14 @@ impl Worker {
 
     fn hybrid(&self, folder: &Path) -> Result<Value, ToolError> {
         self.call("native_reasm_hybrid", json!({"folder": folder.display().to_string()})).map(result_of)
+    }
+
+    /// Build what was put back, where that's how functions are compared.
+    fn built_again(&self, folder: &Path) -> Result<(), ToolError> {
+        if light::of(folder).is_none() {
+            self.hybrid(folder)?;
+        }
+        Ok(())
     }
 
     /// Step 1: every draft in the program, but for those that don't build, which are the
@@ -956,7 +966,7 @@ impl Worker {
         }
         if same.is_empty() {
             was.put_back()?;
-            self.hybrid(&folder)?;
+            self.built_again(&folder)?;
         }
         st::keep(&folder, s)?;
         if let Some(e) = error {
@@ -1009,7 +1019,7 @@ impl Worker {
             let moved = tidy::group(folder, &files, &BTreeMap::new())?.moved.len();
             if moved == 0 || !self.worse(folder, &before)?.is_empty() {
                 was.put_back()?;
-                self.hybrid(folder)?;
+                self.built_again(folder)?;
                 return Ok(format!("; {} functions are other code when their file is compiled whole, and couldn't be moved out{not}", changed.len()));
             }
             alone += moved;
@@ -1092,17 +1102,17 @@ impl Worker {
 
     /// Those a build now makes worse than `before`: their score fell, or they are other code that
     /// doesn't pass its unit tests.
-    fn worse(&self, folder: &Path, before: &BTreeMap<String, Made>) -> Result<Vec<u64>, ToolError> {
+    pub(super) fn worse(&self, folder: &Path, before: &BTreeMap<String, Made>) -> Result<Vec<u64>, ToolError> {
+        if light::of(folder).is_some() {
+            let (mut worse, lower) = self.worse_or_lower(folder, before)?;
+            worse.extend(lower.into_keys());
+            return Ok(worse);
+        }
         let c = match self.compared(folder, before)? {
             Ok(c) => c,
             Err(at_fault) => return Ok(at_fault),
         };
         let mut out = c.fell;
-        if let Some(l) = light::of(folder) {
-            let ran = l.behaves(&c.other.iter().copied().collect())?;
-            out.extend(c.other.into_iter().filter(|e| ran.get(e).is_none_or(|v| v.0 != Verdict::Same)));
-            return Ok(out);
-        }
         for e in c.other {
             self.stop.check()?;
             // One without tests is as good as one that fails them: nothing says it still does the same.
@@ -1113,6 +1123,27 @@ impl Worker {
             }
         }
         Ok(out)
+    }
+
+    /// Of the functions that changed: those that are worse, and those that aren't exact, do the same
+    /// as they did and match less, each with how much. Where functions are compiled by themselves.
+    fn worse_or_lower(&self, folder: &Path, before: &BTreeMap<String, Made>) -> Result<(Vec<u64>, BTreeMap<u64, String>), ToolError> {
+        let Some(l) = light::of(folder) else { return Ok((self.worse(folder, before)?, BTreeMap::new())) };
+        let (now, not) = st::graded(&l.grade()?);
+        let c = st::changed(before, &now);
+        let exact = |e: &u64| before.get(&key(*e)).is_some_and(|m| m.matched >= m.out_of);
+        let (mut worse, open): (Vec<u64>, Vec<u64>) = c.fell.iter().partition(|e| not.contains(e) || exact(e));
+        if !not.is_empty() {
+            // One that doesn't compile may be why others are worse, or the other way round.
+            return Ok((worse, BTreeMap::new()));
+        }
+        let ran = l.behaves(&open.iter().chain(&c.other).copied().collect())?;
+        let same = |e: &u64| ran.get(e).is_some_and(|v| v.0 == Verdict::Same);
+        worse.extend(open.iter().chain(&c.other).filter(|e| !same(e)));
+        let less = |e: &u64| {
+            Some((*e, format!("{} of {} instructions, {} before", now.get(&key(*e))?.matched, now.get(&key(*e))?.out_of, before.get(&key(*e))?.matched)))
+        };
+        Ok((worse, open.iter().filter(|e| same(e)).filter_map(less).collect()))
     }
 
     /// How a build now differs from `before`, or the functions that keep it from building (all of
@@ -1149,12 +1180,16 @@ impl Worker {
         let folder = &split.folder;
         let before = self.scores(folder)?;
         let was = Snapshot::take(folder)?;
+        let mut rounds: Vec<String> = Vec::new();
         let mut own: BTreeSet<u64> = s.own_copies.iter().filter_map(|k| u64::from_str_radix(k.trim_start_matches("0x"), 16).ok()).collect();
-        for _ in 0..AGAIN {
+        for _ in 0..if light::of(folder).is_some() { AGAIN_QUICK } else { AGAIN } {
             self.stop.check()?;
             let done = tidy::share(folder, &own)?;
-            let worse = self.worse(folder, &before)?;
+            own.clone_from(&done.left);
+            let (worse, lower) = self.worse_or_lower(folder, &before)?;
+            rounds.push(worse.len().to_string());
             if worse.is_empty() {
+                s.lower.extend(lower.into_iter().map(|(e, n)| (key(e), format!("{n}: it does the same with the types the whole program shares"))));
                 s.own_copies = own.iter().map(|e| key(*e)).collect();
                 return Ok(format!(
                     "{}: {} functions share one of each of {} declarations; {} keep their own copies, as they came out worse without",
@@ -1170,8 +1205,12 @@ impl Worker {
             own.extend(worse);
         }
         was.put_back()?;
-        self.hybrid(folder)?;
-        Ok(format!("{}: sharing the declarations made functions come out worse, so each keeps its own", split.module))
+        self.built_again(folder)?;
+        Ok(format!(
+            "{}: sharing the declarations made functions come out worse, so each keeps its own (worse in each round: {})",
+            split.module,
+            rounds.join(", ")
+        ))
     }
 
     /// A round of names: the models each name the things in a few functions, and what they give is
@@ -1331,7 +1370,7 @@ impl Worker {
             }
             files.retain(|_, e| !e.is_empty());
         }
-        self.hybrid(&folder)?;
+        self.built_again(&folder)?;
         Ok(format!("{}: moving the functions made some come out worse however it was done, so each keeps its own file", split.module))
     }
 }

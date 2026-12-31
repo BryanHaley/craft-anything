@@ -465,37 +465,7 @@ fn link(s: &Split, dir: &Path, out: &Path, only: &str) {
         let list: String = l.watched.iter().map(|e| format!("{e:08x}\n")).collect();
         let _ = std::fs::write(out.with_extension("watched"), list);
     }
-    // Where everything is now: `original new`, and `c` for a function that has other code.
-    let same: Vec<u32> = made
-        .iter()
-        .filter(|m| {
-            theirs.contains_key(&m.0) || craft_anything_decompile::object::Object::read(m.1.clone()).is_some_and(|o| s.score(m.0, &o).is_some_and(|n| n.exact))
-        })
-        .map(|m| m.0)
-        .collect();
-    let text = std::fs::read_to_string(out.with_extension("map")).unwrap_or_default();
-    let mut places: BTreeMap<u32, String> = BTreeMap::new();
-    for l in text.lines() {
-        let p: Vec<&str> = l.split_whitespace().collect();
-        if let [_, name, at, ..] = p[..]
-            && let Some(old) = kit.names.get(name)
-            && at.len() == 8
-        {
-            let other = s.program.functions.contains_key(old) && !same.contains(old) && name.starts_with("_at_");
-            places.insert(*old, format!("{old:x} {at}{}\n", if other { " c" } else { "" }));
-        }
-    }
-    // Calls in a function that has other code are where they were, in it.
-    for (e, b) in made.iter().filter(|m| !same.contains(&m.0) && s.shapes.protos.get(&m.0).is_none_or(|p| p.chosen == 0)) {
-        let new = places.get(e).and_then(|l| u32::from_str_radix(l.split_whitespace().nth(1)?, 16).ok());
-        let (Some(new), Some(f)) = (new, s.program.functions.get(e)) else { continue };
-        let Some(c) = craft_anything_decompile::object::Object::read(b.clone()).and_then(|o| s.compiled(*e, &o)) else { continue };
-        for (was, is) in craft_anything_decompile::things::calls(f, &s.target(*e), &c).into_iter().filter(|c| c.0 > 0) {
-            places.insert(e + was, format!("{:x} {:x}\n", e + was, new + is));
-            places.entry(e + was + 5).or_insert_with(|| format!("{:x} {:x} c\n", e + was + 5, new + is + 5));
-        }
-    }
-    if let Err(e) = std::fs::write(out.with_extension("places"), places.into_values().collect::<String>()) {
+    if let Err(e) = std::fs::write(out.with_extension("places"), whole::places(s, &l, &made, out)) {
         eprintln!("{e}");
     }
 }

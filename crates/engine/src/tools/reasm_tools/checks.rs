@@ -7,7 +7,7 @@
 use super::beside::Verdict;
 use super::{light, reads, tidy};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_decompile::{things, whole};
+use craft_anything_decompile::things;
 use craft_anything_evidence::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -93,6 +93,7 @@ fn native_match_check(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         "functions": graded.len(),
         "exact": exact.len(),
         "not_compiling": graded.iter().filter_map(|(e, g)| Some(json!({"entry": format!("{e:#x}"), "why": g.as_ref().err()?}))).take(LISTED).collect::<Vec<_>>(),
+        "mistakes_in_shared_declarations": l.now()?.mistakes.iter().take(LISTED).collect::<Vec<_>>(),
         "names_for_several_places": cut(&clashes),
         "other_things_used": cut(&other),
         "sums_in_another_order": cut(&sums),
@@ -157,13 +158,14 @@ fn linked(l: &light::Light, at: &Path, watch: bool) -> Result<Value, ToolError> 
     if !at.is_absolute() {
         return Err(ToolError::invalid("The program to write needs an absolute path."));
     }
-    let made = whole::link(l.split(), &l.all_objects()?, at, watch).map_err(ToolError::invalid)?;
+    let made = l.link(at, watch)?;
     if watch {
         super::write(&list_of(l.folder()), json!(made.watched).to_string().as_bytes())?;
     }
     Ok(json!({
         "program": at.display().to_string(),
         "written": made.done,
+        "where_things_went": at.with_extension("places").display().to_string(),
         "left_out": made.kit.left.iter().map(|(e, why)| (format!("{e:#x}"), why)).collect::<BTreeMap<_, _>>(),
         "nothing_defines": made.kit.nothing,
         "nothing_names": made.kit.unnamed.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),

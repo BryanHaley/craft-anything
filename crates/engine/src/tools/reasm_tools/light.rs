@@ -7,7 +7,7 @@ use super::beside;
 pub use super::beside::Verdict;
 use super::hybrid::{Declared, Function, Record, address_in_name, compiled_as_cpp, load_record, msvc_qualified, split_is_cpp, static_ones};
 use super::{first_pass, small_model, tidy};
-use craft_anything_decompile::compiler::Unit;
+use craft_anything_decompile::compiler::{Failure, Header, Unit};
 use craft_anything_decompile::image::Image;
 use craft_anything_decompile::object::{Compiled, Object, Refers};
 use craft_anything_decompile::split::Split;
@@ -17,7 +17,7 @@ use craft_anything_platform::sync::Mutex;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 
 /// What a function's source came to: its object, with the original's address in each name that
 /// stands for something of the original's, or what the compiler said.
@@ -51,6 +51,9 @@ impl std::fmt::Debug for Light {
         write!(f, "Light({})", self.folder.display())
     }
 }
+
+/// How a line that stands for a function's assembly starts.
+const ASM_LINE: &str = "INCLUDE_ASM(";
 
 /// Which of the original's things the names in a split's source stand for.
 struct Places {
@@ -104,11 +107,28 @@ impl Places {
     }
 }
 
+/// `f` on threads with room for what big functions need, that leave the computer some processors.
+fn deep<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let most = std::thread::available_parallelism().map_or(4, |n| n.get() * 5 / 8).max(1);
+        rayon::ThreadPoolBuilder::new().num_threads(most).stack_size(64 << 20).build().ok()
+    });
+    match pool {
+        Some(p) => p.install(f),
+        None => f(),
+    }
+}
+
 /// A split's record and declarations as they are, read once for many trials.
 pub struct Now {
     rec: Record,
     declared: Declared,
     places: Places,
+    /// What the whole program shares, read by the compiler once; None when it has mistakes in it.
+    header: Option<Header>,
+    /// The mistakes the compiler finds in it, each with the line it's about.
+    pub mistakes: Vec<String>,
 }
 
 impl std::fmt::Debug for Now {
@@ -131,7 +151,7 @@ impl Light {
         if rec.compiler.family != "msvc" || rec.compiler.runs_in != "host" {
             return None;
         }
-        let split = Split::open(folder).ok()?;
+        let split = deep(|| Split::open(folder)).ok()?;
         let whole = Record { functions: rec.functions.iter().map(|f| Function { source: String::new(), ..f.clone() }).collect(), ..rec };
         let chosen = static_ones(folder, &whole).into_keys().collect();
         Some(Self { folder: folder.to_path_buf(), split, chosen, kept: Mutex::default(), behaved: Mutex::default() })
@@ -147,12 +167,28 @@ impl Light {
 
     pub fn now(&self) -> Result<Now, ToolError> {
         let rec = load_record(&self.folder)?.ok_or_else(|| ToolError::invalid("There's no hybrid build yet (native_reasm_hybrid)."))?;
-        Ok(Now { places: Places::of(&rec), declared: Declared::open(&self.folder), rec })
+        let declared = Declared::open(&self.folder);
+        let first = std::path::absolute(self.folder.join(small_model::HEADER)).unwrap_or_default();
+        let (header, mistakes) = if !first.is_file() {
+            (None, Vec::new())
+        } else {
+            match self.split.compiler.header(&format!("#include \"{}\"\n", first.display())) {
+                Ok(h) => (Some(h), Vec::new()),
+                Err(f) => {
+                    let line = |n: u32, m: &str| {
+                        let text = std::fs::read_to_string(first.with_file_name(m.split(':').next().unwrap_or_default())).unwrap_or_default();
+                        text.lines().nth((n as usize).saturating_sub(1)).unwrap_or_default().trim().to_string()
+                    };
+                    (None, f.errors.iter().map(|(n, m)| format!("{m}: {}", line(*n, m))).collect())
+                }
+            }
+        };
+        Ok(Now { places: Places::of(&rec), declared, rec, header, mistakes })
     }
 
     /// Everything each function built from source is compiled from, or only those of `tried`, each
     /// with that definition in place of its own.
-    fn units(&self, now: &Now, tried: Option<&[(u64, String)]>) -> Vec<(u32, Unit)> {
+    fn units(&self, now: &Now, tried: Option<&[(u64, String)]>) -> Vec<(u32, String, bool, Unit)> {
         let (rec, declared) = (&now.rec, &now.declared);
         let cpp = split_is_cpp(&self.folder);
         let mut files: HashMap<&str, String> = HashMap::new();
@@ -173,6 +209,10 @@ impl Light {
             .filter_map(|(f, instead)| {
                 let text = &files[f.source.as_str()];
                 let changed = instead.and_then(|d| {
+                    // One that starts as a file does is a whole file.
+                    if d.starts_with(tidy::INCLUDE_LINE) {
+                        return Some(d.to_string());
+                    }
                     let own = tidy::commented(text, &f.symbol)?;
                     Some(format!("{}{d}{}", &text[..own.start], &text[own.end..]))
                 });
@@ -190,43 +230,53 @@ impl Light {
                     .filter(|l| {
                         let is = l.contains("#include") && (l.contains("../include/matched.h\"") || l.contains("../include/context.h\""));
                         shares |= is;
-                        !is
+                        // Nor is what's still the original's assembly any part of it.
+                        !(is || l.trim_start().starts_with(ASM_LINE))
                     })
                     .flat_map(|l| [l, "\n"])
                     .collect();
-                let text = if shares { format!("{}\n{}", declared.used_by(&rest), rest) } else { rest };
-                Some((u32::try_from(f.entry).ok()?, Unit { text, cpp: compiled_as_cpp(&f.source, cpp) }))
+                let cpp = compiled_as_cpp(&f.source, cpp);
+                let used = if shares { declared.print_of(&rest) } else { String::new() };
+                let key = sha256_hex(format!("{cpp}{used}{rest}").as_bytes());
+                let first = shares && cpp && now.header.is_some();
+                let text = if shares && !first { format!("{}\n{}", declared.used_by(&rest), rest) } else { rest };
+                Some((u32::try_from(f.entry).ok()?, key, first, Unit { text, cpp }))
             })
             .collect()
     }
 
     /// Every function's object as its source is now, or with what's tried in its place.
     fn objects(&self, now: &Now, tried: Option<&[(u64, String)]>) -> Result<Vec<(u32, String, Came)>, ToolError> {
-        let keyed: Vec<(u32, String, Unit)> =
-            self.units(now, tried).into_par_iter().map(|(e, u)| (e, sha256_hex(format!("{}{}", u.cpp, u.text).as_bytes()), u)).collect();
-        let new: Vec<&(u32, String, Unit)> = {
+        let keyed = self.units(now, tried);
+        let new: Vec<&(u32, String, bool, Unit)> = {
             let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             let mut seen = BTreeSet::new();
-            keyed.iter().filter(|(e, k, _)| !kept.contains_key(&(u64::from(*e), k.clone())) && seen.insert((*e, k.clone()))).collect()
+            keyed.iter().filter(|(e, k, ..)| !kept.contains_key(&(u64::from(*e), k.clone())) && seen.insert((*e, k.clone()))).collect()
         };
-        let units: Vec<Unit> = new.iter().map(|n| n.2.clone()).collect();
-        let made = self.split.compiler.compile_each(&units, &|_, o| match o {
+        let (first, plain): (Vec<_>, Vec<_>) = new.into_iter().partition(|n| n.2);
+        let read = |o: Result<Object, Failure>| match o {
             Ok(o) => {
                 let bytes = whole::by_place(o.bytes(), &|n| now.places.find(n)).unwrap_or_else(|| o.bytes().to_vec());
                 Object::read(bytes).map(Arc::new).ok_or_else(|| "its object can't be read".to_string())
             }
             Err(f) => Err(f.errors.iter().take(6).map(|(l, m)| format!("line {l}: {m}")).collect::<Vec<_>>().join("\n")),
-        });
+        };
+        let compiled = |all: &[&(u32, String, bool, Unit)], h: Option<&Header>| -> Vec<Came> {
+            let units: Vec<Unit> = all.iter().map(|n| n.3.clone()).collect();
+            if units.is_empty() { Vec::new() } else { self.split.compiler.compile_after(h, &units, &|_, o| read(o)) }
+        };
+        let made = [compiled(&first, now.header.as_ref()), compiled(&plain, None)].concat();
+        let new = [first, plain].concat();
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         for (n, m) in new.iter().zip(made) {
             kept.insert((u64::from(n.0), n.1.clone()), m);
         }
-        Ok(keyed.into_iter().filter_map(|(e, k, _)| Some((e, k.clone(), kept.get(&(u64::from(e), k))?.clone()))).collect())
+        Ok(keyed.into_iter().filter_map(|(e, k, ..)| Some((e, k.clone(), kept.get(&(u64::from(e), k))?.clone()))).collect())
     }
 
     /// How each function built from source compares, or why it doesn't compile.
     pub fn grade(&self) -> Result<BTreeMap<u64, Result<Graded, String>>, ToolError> {
-        Ok(self.objects(&self.now()?, None)?.into_par_iter().map(|(e, _, o)| (u64::from(e), self.graded(e, o))).collect())
+        deep(|| Ok(self.objects(&self.now()?, None)?.into_par_iter().map(|(e, _, o)| (u64::from(e), self.graded(e, o))).collect()))
     }
 
     fn graded(&self, e: u32, o: Came) -> Result<Graded, String> {
@@ -238,6 +288,10 @@ impl Light {
     /// How each of `tried`, a function and another definition for it, compares: in the same order.
     /// Nothing is written.
     pub fn grade_these(&self, now: &Now, tried: &[(u64, String)]) -> Result<Vec<Result<Graded, String>>, ToolError> {
+        deep(|| self.graded_these(now, tried))
+    }
+
+    fn graded_these(&self, now: &Now, tried: &[(u64, String)]) -> Result<Vec<Result<Graded, String>>, ToolError> {
         let mut made = self.objects(now, Some(tried))?.into_iter().peekable();
         let one = |(e, _): &(u64, String)| {
             // One whose file has no place for it isn't there.
@@ -248,13 +302,12 @@ impl Light {
 
     /// Whether each of `which` does what the original's does, run beside it on made-up inputs.
     pub fn behaves(&self, which: &BTreeSet<u64>) -> Result<BTreeMap<u64, (Verdict, String)>, ToolError> {
-        let all = self.objects(&self.now()?, None)?.into_iter().filter(|o| which.contains(&u64::from(o.0))).collect();
-        self.beside(all)
+        deep(|| self.beside(self.objects(&self.now()?, None)?.into_iter().filter(|o| which.contains(&u64::from(o.0))).collect()))
     }
 
     /// The same for other definitions of them.
     pub fn these_behave(&self, now: &Now, tried: &[(u64, String)]) -> Result<BTreeMap<u64, (Verdict, String)>, ToolError> {
-        self.beside(self.objects(now, Some(tried))?)
+        deep(|| self.beside(self.objects(now, Some(tried))?))
     }
 
     fn beside(&self, all: Vec<(u32, String, Came)>) -> Result<BTreeMap<u64, (Verdict, String)>, ToolError> {
@@ -302,6 +355,10 @@ impl Light {
     /// What scores don't show: names that stand for more than one thing across the program, other
     /// things used by functions that aren't exact, and fractions worked out in another order.
     pub fn check(&self) -> Result<Checked, ToolError> {
+        deep(|| self.checked())
+    }
+
+    fn checked(&self) -> Result<Checked, ToolError> {
         let s = &self.split;
         let (mut all, mut exact, mut made) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
         for (e, _, o) in self.objects(&self.now()?, None)? {
@@ -330,9 +387,19 @@ impl Light {
         Ok(out)
     }
 
+    /// A program linked from the functions' objects alone, with none of the original's code.
+    pub fn link(&self, out: &Path, watch: bool) -> Result<whole::Linked, ToolError> {
+        let made = self.all_objects()?;
+        let done = deep(|| whole::link(&self.split, &made, out, watch)).map_err(ToolError::invalid)?;
+        let places = deep(|| whole::places(&self.split, &done, &made, out));
+        let at = out.with_extension("places");
+        craft_anything_platform::fs::write_atomic(&at, places.as_bytes())?;
+        Ok(done)
+    }
+
     /// The functions' objects, for a program linked from them alone.
     pub fn all_objects(&self) -> Result<Vec<(u32, Vec<u8>)>, ToolError> {
-        Ok(self.objects(&self.now()?, None)?.into_iter().filter_map(|(e, _, o)| Some((e, o.ok()?.bytes().to_vec()))).collect())
+        Ok(deep(|| self.objects(&self.now()?, None))?.into_iter().filter_map(|(e, _, o)| Some((e, o.ok()?.bytes().to_vec()))).collect())
     }
 }
 

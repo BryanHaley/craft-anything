@@ -260,6 +260,44 @@ pub fn link(s: &Split, made: &[(u32, Vec<u8>)], out: &std::path::Path, watch: bo
     Ok(done)
 }
 
+/// Where everything of the original's is in a program linked at `out`, a line each: `original new`,
+/// with `c` after it for a function that has other code. For what finds its way in the original by
+/// address.
+pub fn places(s: &Split, l: &Linked, made: &[(u32, Vec<u8>)], out: &std::path::Path) -> String {
+    // The original's own, and what came out the same.
+    let is_same = |m: &&(u32, Vec<u8>)| {
+        Whole::read(&m.1).is_some_and(|w| w.symbols.values().any(|y| y.name == name_of(m.0)))
+            || Object::read(m.1.clone()).is_some_and(|o| s.score(m.0, &o).is_some_and(|n| n.exact))
+    };
+    let same: BTreeSet<u32> = made.iter().filter(is_same).map(|m| m.0).collect();
+    let text = std::fs::read_to_string(out.with_extension("map")).unwrap_or_default();
+    let mut places: BTreeMap<u32, String> = BTreeMap::new();
+    for l_ in text.lines() {
+        let p: Vec<&str> = l_.split_whitespace().collect();
+        if let [_, name, at, ..] = p[..]
+            && let Some(old) = l.kit.names.get(name)
+            && at.len() == 8
+        {
+            let other = s.program.functions.contains_key(old) && !same.contains(old) && (name.starts_with("_at_") || name.starts_with(RAN));
+            places.insert(*old, format!("{old:x} {at}{}\n", if other { " c" } else { "" }));
+        }
+    }
+    // Calls in a function that has other code are where they were, in it.
+    for (e, b) in made.iter().filter(|m| !same.contains(&m.0) && s.shapes.protos.get(&m.0).is_none_or(|p| p.chosen == 0)) {
+        let new = places.get(e).and_then(|l| u32::from_str_radix(l.split_whitespace().nth(1)?, 16).ok());
+        let (Some(new), Some(f)) = (new, s.program.functions.get(e)) else { continue };
+        let Some(c) = Object::read(b.clone()).and_then(|o| s.compiled(*e, &o)) else { continue };
+        for (was, is) in crate::things::calls(f, &s.target(*e), &c).into_iter().filter(|c| c.0 > 0) {
+            places.insert(e + was, format!("{:x} {:x}\n", e + was, new + is));
+            places.entry(e + was + 5).or_insert_with(|| format!("{:x} {:x} c\n", e + was + 5, new + is + 5));
+        }
+    }
+    places.into_values().collect()
+}
+
+/// What a watched function's own code is called.
+const RAN: &str = "_ran_";
+
 /// Have each function of `l` note that it ran before it does: the objects that go with that.
 fn watched(s: &Split, l: &mut Linked) -> Result<Vec<Vec<u8>>, String> {
     let unit = crate::compiler::Unit { text: LAST.into(), cpp: false };
@@ -271,7 +309,7 @@ fn watched(s: &Split, l: &mut Linked) -> Result<Vec<Vec<u8>>, String> {
     let (text, data) = (w.section(".text$seen", CODE), w.section(".data$seen", DATA));
     for (e, b) in &mut l.kit.objects {
         let own = name_of(*e);
-        let inner = format!("_ran_{e:08x}");
+        let inner = format!("{RAN}{e:08x}");
         let Some(o) = Whole::read(b) else { continue };
         if !o.symbols.values().any(|y| y.name == own && y.section > 0) {
             continue;
@@ -285,6 +323,9 @@ fn watched(s: &Split, l: &mut Linked) -> Result<Vec<Vec<u8>>, String> {
         w.sections[text].bytes.extend(k.to_le_bytes());
         w.sections[text].bytes.extend([1, 0xe9, 0, 0, 0, 0]);
         w.sections[text].places.extend([(at + 2, "_craft_seen".to_string(), DIR32), (at + 8, inner, REL32)]);
+        // Whoever looks for the function wants its code.
+        l.kit.names.remove(&own);
+        l.kit.names.insert(format!("{RAN}{e:08x}"), *e);
         w.names.insert(own, (text, at));
         l.watched.push(*e);
     }

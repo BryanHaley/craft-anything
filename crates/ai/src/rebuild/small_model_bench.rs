@@ -149,7 +149,11 @@ pub(super) fn alone(ctx: &Ctx<'_>, backend: &str, work: &Path) -> Result<(AiHub,
     // An engine of its own, as a run has: this tool holds the session it was called in.
     let hub = AiHub::with_stores(engine, ctx.session.config_dir().join("config.toml"), crate::KeyStore::system()).for_a_run(true);
     let slot = hub.build_model(&entry)?;
-    let ws = Workspace::create_at(work, "Matching benchmark", "Match functions whose source is known", TargetRef::None, None)?;
+    // One it was given before goes on.
+    let ws = match Workspace::open(work) {
+        Ok(ws) => ws,
+        Err(_) => Workspace::create_at(work, "Matching benchmark", "Match functions whose source is known", TargetRef::None, None)?,
+    };
     let small = SmallModel {
         slot,
         level: None,
