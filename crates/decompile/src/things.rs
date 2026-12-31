@@ -185,7 +185,8 @@ mod tests {
     #[test]
     fn a_name_two_exact_functions_use_for_two_places_is_wrong_in_one() {
         let all: BTreeMap<u32, Vec<Use>> =
-            [(1, uses_of(&[("_fire", 0x500), ("_hose", 0x600)])), (2, uses_of(&[("_fire", 0x504), ("_hose", 0x600)])), (3, uses_of(&[("_fire", 0x500)]))].into();
+            [(1, uses_of(&[("_fire", 0x500), ("_hose", 0x600)])), (2, uses_of(&[("_fire", 0x504), ("_hose", 0x600)])), (3, uses_of(&[("_fire", 0x500)]))]
+                .into();
         let (settled, clashes) = settle(&all, &[1, 2, 3].into());
         assert_eq!(settled["_fire"], 0x500, "as most have it");
         assert_eq!(clashes.len(), 1);

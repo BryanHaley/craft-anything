@@ -450,7 +450,8 @@ impl<'a> Printer<'a> {
             let ours = if self.p.near.contains(g) { self.l.ours } else { "" };
             let fixed = if self.l.moves && self.p.image.section(*g).is_some_and(|s| !s.writable) { "const " } else { "" };
             if let Some(t) = self.scalars.get(g) {
-                let _ = writeln!(o, "extern {fixed}{} DAT_{g:08x}{ours};", self.l.name(*t));
+                let own = self.kept_there(*g, *t).map_or_else(|| self.l.name(*t).to_string(), |l| self.star(l));
+                let _ = writeln!(o, "extern {fixed}{own} DAT_{g:08x}{ours};");
                 continue;
             }
             // Eight is the most any compiler takes for small unless it's told otherwise.
@@ -470,7 +471,7 @@ impl<'a> Printer<'a> {
         for (k, (c, types, class)) in self.made.iter().filter(|d| *d.0 != self.s.entry) {
             match &c.who {
                 Who::At { member: true, .. } => {
-                    let types = self.l.list(types.get(1..).unwrap_or(&[]), c.varargs);
+                    let types = self.taken_by(*k, c, types, 1);
                     let own = format!("C_{k:08x}");
                     if *class == own {
                         making.insert(own, format!("{class}({types}); "));
@@ -481,7 +482,7 @@ impl<'a> Printer<'a> {
                     }
                 }
                 Who::At { fast, stdcall, .. } => {
-                    apart.push(format!("{}{class} {}{}({});", self.linkage(*k), how(*fast, *stdcall), function_name(*k), self.l.list(types, c.varargs)))
+                    apart.push(format!("{}{class} {}{}({});", self.linkage(*k), how(*fast, *stdcall), function_name(*k), self.taken_by(*k, c, types, 0)))
                 }
                 _ => {}
             }
@@ -840,8 +841,18 @@ impl<'a> Printer<'a> {
             Expr::Var(v) => self.declared(*v).map(|l| self.star(l)),
             Expr::At(_, a) => self.lvalue(a)?.2.map(|l| self.star(l)),
             Expr::This => self.this().map(|l| self.star(l)),
+            Expr::Global(a) => self.data_type(*a).map(|l| self.star(l)),
             _ => None,
         }
+    }
+
+    /// What a pointer kept in the program's data points to.
+    fn kept_there(&self, a: u32, t: Ty) -> Option<usize> {
+        if !self.linked() || t != INT {
+            return None;
+        }
+        self.points(&Expr::At(INT, Box::new(Expr::Global(a))))
+            .filter(|l| self.layout(*l).is_some_and(|l| l.plain != Some(Ty::Void) && (l.plain.is_some() || !l.name.is_empty())))
     }
 
     /// An expression as a pointer to a structure.
@@ -933,6 +944,46 @@ impl<'a> Printer<'a> {
         Some(format!("{}{path}", Self::on(self.ptr(from, l, 20))))
     }
 
+    /// Both sides of a copy of a whole structure, where they're known to be of one.
+    fn copied(&self, n: u32, a: &Expr, b: &Expr) -> Option<(String, String)> {
+        let l = self.whole_at(a, n).or_else(|| self.whole_at(b, n))?;
+        Some((self.whole(a, l, n)?, self.whole(b, l, n)?))
+    }
+
+    /// The structure of so many bytes that an address is of.
+    fn whole_at(&self, e: &Expr, n: u32) -> Option<usize> {
+        if !self.linked() {
+            return None;
+        }
+        let (vars, more) = self.vars.get(&self.s.entry)?;
+        let (mut l, mut k) = self.t.within(e, self.s, vars, more)?;
+        loop {
+            let x = self.layout(l)?;
+            // One with a number of eight bytes in it is a multiple of that, as the compiler has it.
+            if !n.is_multiple_of(8) && k == 0 && x.fields.values().any(|f| f.ty.size() == 8) {
+                return None;
+            }
+            if k == 0 && x.plain.is_none() && x.size() == n as i32 && !x.name.is_empty() {
+                return Some(l);
+            }
+            let (at, (to, _)) = x.parts.range(..=k).next_back()?;
+            (l, k) = (*to, k - at);
+        }
+    }
+
+    /// The structure an address is of, as what's there and not where it is.
+    fn whole(&self, e: &Expr, l: usize, n: u32) -> Option<String> {
+        self.full(l);
+        if self.hidden(base(e)) || self.whole_at(e, n).is_some_and(|x| x != l && self.layout(x).map(|x| &x.name) != self.layout(l).map(|x| &x.name)) {
+            return None;
+        }
+        let s = self.ptr(e, l, 12);
+        Some(match s.strip_prefix("(&").and_then(|s| s.strip_suffix(')')) {
+            Some(s) if !s.contains(' ') => s.to_string(),
+            _ => format!("*{s}"),
+        })
+    }
+
     /// Whether something goes by another name in the constructor being written.
     fn hidden(&self, from: &Expr) -> bool {
         self.making
@@ -1020,7 +1071,7 @@ impl<'a> Printer<'a> {
         if let Expr::Global(g) = a
             && let Some(t) = self.scalars.get(g)
         {
-            return Some((format!("DAT_{g:08x}"), *t, None));
+            return Some((format!("DAT_{g:08x}"), *t, self.kept_there(*g, *t)));
         }
         let from = base(a);
         if let Expr::Local(v, 0) = a
@@ -1081,6 +1132,32 @@ impl<'a> Printer<'a> {
             .map(|(k, t)| self.arg(at, k, *t).map_or_else(|| t.class().unwrap_or_else(|| self.l.name(*t).to_string()), |l| self.star(l)))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// The same for one whose call makes an object, which isn't among what it's given.
+    fn taken_by(&self, at: u32, c: &Call, types: &[Ty], from: usize) -> String {
+        if c.varargs || !self.linked() || self.loose.contains(&at) {
+            return self.l.list(types.get(from..).unwrap_or(&[]), c.varargs);
+        }
+        let one = |(k, t): (usize, &Ty)| {
+            let t = self.made_takes(at, c, k, *t);
+            self.arg(at, Self::counted(c, k), t).map_or_else(|| self.l.name(t).to_string(), |l| self.star(l))
+        };
+        types.iter().enumerate().skip(from).map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The type of what a call that makes an object is given: a fraction may be handed on as a word.
+    fn made_takes(&self, at: u32, c: &Call, k: usize, t: Ty) -> Ty {
+        let member = matches!(c.who, Who::At { member: true, .. });
+        let k = Self::counted(c, k);
+        if self.linked() && t == INT && k >= usize::from(member) && self.t.fractions.contains(&(at, k - usize::from(member))) { Ty::Float(4) } else { t }
+    }
+
+    /// Which argument of the function one of a call that makes an object is: where the object goes
+    /// isn't among the call's.
+    fn counted(c: &Call, k: usize) -> usize {
+        let Who::At { member, .. } = c.who else { return k };
+        k + usize::from(c.args.first() != Some(&NEW) && k >= usize::from(member))
     }
 
     /// The compiler takes a C function never to throw, so only a library's are declared so.
@@ -1337,11 +1414,7 @@ impl<'a> Printer<'a> {
                 continue;
             }
             let Some(t) = s.things.get(&k) else { continue };
-            let own = self
-                .made
-                .iter()
-                .find(|m| m.1.2 == class && class == format!("C_{:08x}", m.0))
-                .map(|m| self.l.list(m.1.1.get(1..).unwrap_or(&[]), m.1.0.varargs));
+            let own = self.made.iter().find(|m| m.1.2 == class && class == format!("C_{:08x}", m.0)).map(|m| self.taken_by(*m.0, &m.1.0, &m.1.1, 1));
             let make = own.map(|o| format!("{class}({o}); ")).unwrap_or_default();
             let more = self.members.get(&class).filter(|_| !make.is_empty()).cloned().unwrap_or_default();
             let _ = writeln!(self.out, "struct {class} {{\n    int w[{}];\n    {make}{more}int at() {{ return (int)this; }}", self.bytes(t).div_ceil(4).max(1));
@@ -1597,6 +1670,11 @@ impl<'a> Printer<'a> {
             return self.l.named(Ty::Bool);
         }
         self.gives(at, t).map_or_else(|| self.l.named(t), |l| self.star(l))
+    }
+
+    /// Whether a function called here is declared to give a byte.
+    fn gives_byte(&self, c: &Call) -> bool {
+        matches!(c.who, Who::At { at, .. } if c.gives.size() == 1 && self.known(&at).is_none())
     }
 
     fn function(&mut self) {
@@ -1940,6 +2018,20 @@ impl<'a> Printer<'a> {
     }
 
     fn stored(&self, t: Ty, a: &Expr, e: &Expr) -> String {
+        // A fraction moved as the word it is, and nothing put where no fraction is kept.
+        if self.linked()
+            && let Some((s, own, to)) = self.lvalue(a)
+        {
+            match e {
+                Expr::At(INT, b) if t == INT && own == Ty::Float(4) => {
+                    if let Some((from, Ty::Float(4), _)) = self.lvalue(b) {
+                        return format!("{s} = {from}");
+                    }
+                }
+                Expr::Real(0.0, 4) if own == INT || to.is_some() => return format!("{s} = 0"),
+                _ => {}
+            }
+        }
         match self.lvalue(a) {
             Some((s, _, Some(to))) if t.size() == self.l.word().size() && !t.is_float() => format!("{s} = {}", self.ptr(e, to, 0)),
             _ => format!("{} = {}", self.at(t, a), self.as_type(e, t)),
@@ -1996,7 +2088,10 @@ impl<'a> Printer<'a> {
                 self.line(depth, &t);
             }
             Stmt::CopyAll(n, a, b) => {
-                let t = format!("*(S{n} *){} = *(S{n} *){};", self.loose(a), self.loose(b));
+                let t = match self.copied(*n, a, b) {
+                    Some((to, from)) => format!("{to} = {from};"),
+                    None => format!("*(S{n} *){} = *(S{n} *){};", self.loose(a), self.loose(b)),
+                };
                 self.line(depth, &t);
             }
             Stmt::Do(e) => {
@@ -2460,6 +2555,8 @@ impl<'a> Printer<'a> {
             // An address is written as this number anyway.
             Expr::Cast(t, a) if self.l.wide && *t == self.l.word() && a.is_address() => self.e(a, rank),
             Expr::Cast(Ty::Far, a) => wrap(self.made_far(a), 11),
+            // One that's declared to give that needs no word on it.
+            Expr::Cast(Ty::Int(1, _), a) if self.linked() && matches!(&**a, Expr::Call(c) if self.gives_byte(c)) => self.e(a, rank),
             Expr::Cast(t, a) => wrap(format!("({}){}", self.l.name(*t), self.tight(a)), 11),
             Expr::At(t, a) => {
                 let there = self.lvalue(a);
@@ -2467,7 +2564,7 @@ impl<'a> Printer<'a> {
                     && !t.is_float()
                     && let Some((s, _, Some(_))) = &there
                 {
-                    let word = if !self.l.visual && *t == Ty::Int(t.size(), false) { self.l.name(*t) } else { word };
+                    let word = if (!self.l.visual || self.linked()) && *t == Ty::Int(t.size(), false) { self.l.name(*t) } else { word };
                     return wrap(format!("({word}){s}"), 11);
                 }
                 let s = self.at_known(*t, a, there);
@@ -2565,14 +2662,16 @@ impl<'a> Printer<'a> {
                     (None, a) => self.as_type(a, known.takes(self.l.word().size()).get(k).copied().unwrap_or_else(|| self.arg_type(a))),
                 };
             }
-            if let (Who::At { at, .. }, false, false) = (&c.who, made, c.varargs)
+            if let (Who::At { at, .. }, false) = (&c.who, c.varargs)
+                && (!made || self.linked())
                 && !self.loose.contains(at)
-                && let Some(l) = self.arg(*at, k, types.and_then(|t| t.get(k)).copied().unwrap_or(INT))
+                && let Some(l) = self.arg(*at, if made { Self::counted(c, k) } else { k }, types.and_then(|t| t.get(k)).copied().unwrap_or(INT))
             {
                 return self.ptr(a, l, 0);
             }
             if let Some(t) = types.and_then(|t| t.get(k)) {
-                return self.as_type(a, *t);
+                let t = if let (true, Who::At { at, .. }, false) = (made, &c.who, c.varargs) { self.made_takes(*at, c, k, *t) } else { *t };
+                return self.as_type(a, t);
             }
             match &c.who {
                 Who::Virtual(_) | Who::Pointer { .. } => self.as_type(a, self.arg_type(a)),

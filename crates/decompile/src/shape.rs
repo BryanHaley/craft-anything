@@ -799,10 +799,7 @@ impl Shapes {
                             && k > 6;
                         // So is room for an object, whose address is the stack pointer: a local's is
                         // worked out with `lea`.
-                        let object = p.visual
-                            && !p.object
-                            && n > 4
-                            && room_follows(&code[k + 1..]);
+                        let object = p.visual && !p.object && n > 4 && room_follows(&code[k + 1..]);
                         let args = args || object;
                         for _ in 0..n / 4 {
                             st.words.push(if args { Word::Pushed } else { Word::Local });
@@ -1407,7 +1404,9 @@ impl Shapes {
                     let reads = is(i.memory_base())
                         || is(i.memory_index())
                         || (0..i.op_count()).any(|k| {
-                            let sets = k == 0 && matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Lea | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Pop);
+                            // How two fractions compare is put there.
+                            let sets = k == 0
+                                && matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Lea | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Pop | Mnemonic::Fnstsw);
                             i.op_kind(k) == OpKind::Register && is(i.op_register(k)) && !sets
                         });
                     let sets = i.op_count() > 0 && i.op0_kind() == OpKind::Register && is(i.op0_register());

@@ -41,7 +41,8 @@ pub fn rooms(code: &[Instruction], shape: &Shape) -> BTreeMap<u32, (i32, bool)> 
         let Some(depth) = shape.depth.get(&i.ip32()).filter(|_| takes) else { continue };
         // A call can leave what it was given as the room.
         let leaves = |j: &Instruction| j.is_call_near() && shape.left.contains_key(&j.ip32());
-        if let Some(j) = code[..k].iter().rev().take(12).take_while(|j| shape.depth.get(&j.ip32()) == Some(depth)).find(|j| j.flow_control() != FlowControl::Next)
+        if let Some(j) =
+            code[..k].iter().rev().take(12).take_while(|j| shape.depth.get(&j.ip32()) == Some(depth)).find(|j| j.flow_control() != FlowControl::Next)
             && leaves(j)
         {
             out.insert(j.ip32(), (*depth, false));

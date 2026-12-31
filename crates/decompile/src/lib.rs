@@ -23,9 +23,9 @@ pub mod field;
 pub mod first;
 pub mod floats;
 pub mod flow;
+pub mod fractions;
 pub mod frame;
 pub mod frames;
-pub mod fractions;
 pub mod front;
 pub mod guard;
 mod handed;
@@ -44,6 +44,7 @@ pub mod live;
 pub mod maker;
 pub mod mangled;
 mod many;
+mod members;
 pub mod merge;
 mod mirror;
 pub mod moves;
@@ -82,8 +83,8 @@ pub mod starts;
 pub mod structure;
 pub mod style;
 pub mod sums;
-pub mod tree;
 pub mod things;
+pub mod tree;
 pub mod tries;
 pub mod types;
 pub mod undone;
@@ -488,6 +489,17 @@ fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction], visual: b
     source.body = body;
 }
 
+/// `x * 0.1 * 3.0` is `x * 0.3` to a compiler, rounded once, and `x * 0.1 * y` is `x * y * 0.1`;
+/// `3.0 * (x * 0.1)` is what it says.
+fn twice(e: &mut tree::Expr) {
+    use tree::{Bin, Expr};
+    if let Expr::Bin(Bin::Mul, a, b) = e
+        && matches!(&**a, Expr::Bin(Bin::Mul | Bin::Div, x, y) if matches!(**x, Expr::Real(..)) || matches!(**y, Expr::Real(..)))
+    {
+        std::mem::swap(a, b);
+    }
+}
+
 /// A function's source, read one way; `objects` when its objects with destructors are to be
 /// written as such.
 fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
@@ -541,6 +553,10 @@ fn source(s: &Studied, entry: u32, lifter: &pcode::Lifter, destructors: &Destruc
         nested::arguments(&mut out);
     }
     let vars = out.vars.clone();
+    if s.program.visual {
+        tree::each_expr_mut(&mut out.body, &mut twice);
+        members::put_back(&mut out.body, &|v| vars[v].ty == tree::Ty::Float(4));
+    }
     tree::each_expr_mut(&mut out.body, &mut |e| as_whole(e, &vars));
     if deep {
         checked::only_this(&mut out);

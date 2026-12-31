@@ -11,12 +11,16 @@ fn gives_memory(p: &Program, at: u32) -> bool {
     p.names.get(&at).is_some_and(|n| n.starts_with("??2@YAPAXI") || matches!(n.trim_start_matches('_'), "malloc"))
 }
 
+/// The largest a structure without a destructor is taken for by the room its objects have.
+const SMALL: i32 = 64;
+
 /// What the program's objects say of their classes.
 #[derive(Debug, Default)]
 pub struct Objects {
-    /// The most bytes an object of each member function's class can have: as much as most
-    /// objects it's called on have, and no more than its callers' own class.
-    pub(super) rooms: BTreeMap<u32, i32>,
+    /// How many bytes what each argument of a function points to can have, `this` being a member's
+    /// first: what a good part of the objects it's given have, the smallest first, and no more than
+    /// its callers' own class.
+    pub(super) rooms: BTreeMap<(u32, u32), Vec<i32>>,
     /// A function whose class has an object in it, where, and that one's destructor.
     pub(super) parts: BTreeSet<(u32, i32, u32)>,
 }
@@ -24,12 +28,12 @@ pub struct Objects {
 impl Objects {
     /// `plain` is each function with no objects made out, and `whole` the same with them.
     pub fn of(p: &Program, plain: &[Source], whole: &[Source]) -> Self {
-        let mut out: BTreeMap<u32, i32> = BTreeMap::new();
+        let mut out: BTreeMap<(u32, u32), Vec<i32>> = BTreeMap::new();
         let mut parts = BTreeSet::new();
-        // An object may be read as two where something else is known of a part of it, and a function
-        // of a base class works on larger ones: the size seen most is the class's.
-        let mut sizes_of: BTreeMap<u32, BTreeMap<i32, u32>> = BTreeMap::new();
-        let mut note = |at: u32, n: i32| *sizes_of.entry(at).or_default().entry(n).or_default() += 1;
+        // An object may be read as two where something else is known of a part of it, or as one with
+        // what's next to it, and a function of a base class works on larger ones.
+        let mut sizes_of: BTreeMap<(u32, u32), BTreeMap<i32, u32>> = BTreeMap::new();
+        let mut note = |at: (u32, u32), n: i32| *sizes_of.entry(at).or_default().entry(n).or_default() += 1;
         for s in whole {
             // How big each object with a destructor is, and which functions work on it.
             let mut sizes: HashMap<Var, i32> = HashMap::new();
@@ -38,7 +42,7 @@ impl Objects {
                     Where::Local(v) => {
                         if let Some(Role::Object(n)) = s.vars.get(v).map(|x| &x.role) {
                             sizes.insert(v, *n as i32);
-                            note(t.by, *n as i32);
+                            note((t.by, 0), *n as i32);
                         }
                     }
                     Where::Member(at) if s.member && t.by != 0 => _ = parts.insert((s.entry, at, t.by)),
@@ -46,11 +50,16 @@ impl Objects {
                 }
             }
             each_expr(&s.body, &mut |e| {
-                if let Expr::Call(c) = e
-                    && let Some((at, Expr::Local(v, 0))) = on(c)
-                    && let Some(n) = sizes.get(v)
-                {
-                    note(at, *n);
+                let Expr::Call(c) = e else { return };
+                let Who::At { at, member, .. } = c.who else { return };
+                for (k, a) in c.args.iter().enumerate() {
+                    let Expr::Local(v, 0) = bare(a) else { continue };
+                    // One without a destructor may have been taken for more or less than it is.
+                    let all =
+                        || s.vars.get(*v).and_then(|x| if let Role::Object(n) = x.role { Some(n as i32) } else { None }).filter(|n| (8..=SMALL).contains(n));
+                    if let Some(n) = if k == 0 && member { sizes.get(v).copied().or_else(all) } else { all() } {
+                        note((at, k as u32), n);
+                    }
                 }
             });
             each_stmt(&s.body, &mut |x| {
@@ -61,7 +70,7 @@ impl Objects {
                     if let Expr::Call(c) = e
                         && let Some((at, Expr::This)) = on(c)
                     {
-                        note(at, *n);
+                        note((at, 0), *n);
                     }
                 });
             });
@@ -88,7 +97,7 @@ impl Objects {
                 match bare(object) {
                     Expr::Var(v) => {
                         if let Some(Some(n)) = new.get(v) {
-                            note(at, *n);
+                            note((at, 0), *n);
                         }
                     }
                     Expr::This if s.member => {
@@ -98,14 +107,18 @@ impl Objects {
                 }
             });
         }
-        out.extend(sizes_of.into_iter().filter_map(|(at, n)| Some((at, n.into_iter().max_by_key(|x| (x.1, x.0))?.0))));
+        out.extend(sizes_of.into_iter().map(|(at, n)| {
+            let all: u32 = n.values().sum();
+            (at, n.into_iter().filter(|x| 4 * x.1 >= all).map(|x| x.0).collect())
+        }));
         loop {
             let mut some = false;
             for (from, to) in &own {
-                if let Some(n) = out.get(from).copied()
-                    && out.get(to).is_none_or(|x| *x > n)
-                {
-                    out.insert(*to, n);
+                let Some(n) = out.get(&(*from, 0)).and_then(|n| n.last()).copied() else { continue };
+                let had = out.entry((*to, 0)).or_default();
+                if had.last().is_none_or(|x| *x > n) {
+                    had.retain(|x| *x < n);
+                    had.push(n);
                     some = true;
                 }
             }
@@ -143,12 +156,11 @@ impl Node {
 impl Graph {
     /// Say how big what each function's object is, where the function itself doesn't show more.
     pub(super) fn limit(&mut self, o: &Objects) {
-        if std::env::var("DBG").is_ok() { for (a, n) in &o.rooms { let i = self.id(Term::Arg(*a, 0)); let i = self.find(i); eprintln!("ROOM {a:08x} {n} far {}", self.nodes[i].far(self.short)); } for (a,k,b) in &o.parts { eprintln!("PART {a:08x} +{k} {b:08x}"); } }
-        for (at, n) in &o.rooms {
-            let (at, n) = (*at, *n);
-            let i = self.id(Term::Arg(at, 0));
+        for ((at, k), sizes) in &o.rooms {
+            let i = self.id(Term::Arg(*at, *k));
             let i = self.find(i);
-            if n > 0 && self.nodes[i].far(self.short) <= n {
+            let far = self.nodes[i].far(self.short);
+            if let Some(n) = sizes.iter().copied().find(|n| *n > 0 && far <= *n) {
                 self.nodes[i].room = Some(self.nodes[i].room.map_or(n, |x| x.min(n)));
             }
         }
@@ -305,7 +317,8 @@ impl Graph {
                 }
                 // What starts further in it is in it, and not beside it.
                 for (j, y) in parts[n + 1..].iter().take_while(|p| p.0 < k + size) {
-                    let fits = j + self.size(*y) <= k + size && self.nodes[x].parts.range(..=j - k).next_back().is_none_or(|(at, z)| at + self.size(*z) <= j - k);
+                    let fits =
+                        j + self.size(*y) <= k + size && self.nodes[x].parts.range(..=j - k).next_back().is_none_or(|(at, z)| at + self.size(*z) <= j - k);
                     if *y != x && fits && !self.has(*y, x) {
                         self.nodes[x].parts.insert(j - k, *y);
                     }

@@ -155,6 +155,8 @@ struct Raise<'a> {
     copies: Vec<(Id, usize, usize)>,
     /// Stores through an address of their own, and the variable for that.
     places: Vec<(Id, Var)>,
+    /// Where the number each store puts somewhere is picked up ([`picked_up`]).
+    picked: HashMap<u32, u32>,
     vars: Vec<Slot>,
     params: BTreeMap<i32, Var>,
     /// The registers its compiler chose to pass it arguments in.
@@ -215,6 +217,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         clobbers: vec![Vec::new(); s.blocks.len()],
         copies: Vec::new(),
         places: Vec::new(),
+        picked: if s.step == 1 { picked_up(&s.code) } else { HashMap::new() },
         vars: Vec::new(),
         params: BTreeMap::new(),
         chosen: s.regs.chosen(&proto).collect(),
@@ -749,6 +752,40 @@ pub fn copied_stores(code: &[Instruction]) -> BTreeSet<u32> {
         let store = near.iter().chain(code[k.saturating_sub(2)..k].iter());
         let stores = |s: &&Instruction| s.mnemonic() == Mnemonic::Mov && s.op0_kind() == OpKind::Memory && s.op1_register() == from;
         out.extend(store.filter(stores).map(Instruction::ip32));
+    }
+    out
+}
+
+/// The stores of a fraction that was put in the frame and picked up from there as a word, by where
+/// it's picked up: that's where the source puts it in its other place. Written later, the compiler
+/// goes on with the number it had before it was made a `float`.
+fn picked_up(code: &[Instruction]) -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    for (k, i) in code.iter().enumerate() {
+        let kept = i.mnemonic() == Mnemonic::Fstp && i.memory_size().size() == 4 && matches!(i.memory_base(), Register::ESP | Register::EBP);
+        if !kept || i.memory_index() != Register::None {
+            continue;
+        }
+        let plain = |j: &&Instruction| j.flow_control() == iced_x86::FlowControl::Next && j.stack_pointer_increment() == 0;
+        let near = || code[k + 1..].iter().take(8).take_while(plain);
+        let same = |j: &Instruction| {
+            j.memory_base() == i.memory_base() && j.memory_index() == Register::None && j.memory_displacement32() == i.memory_displacement32()
+        };
+        let mov = |j: &&Instruction| j.mnemonic() == Mnemonic::Mov;
+        let Some(up) =
+            near().filter(mov).find(|j| j.op0_kind() == OpKind::Register && j.op0_register().size() == 4 && j.op1_kind() == OpKind::Memory && same(j))
+        else {
+            continue;
+        };
+        let to = near().filter(mov).filter(|j| j.ip32() > up.ip32()).find(|j| {
+            j.op0_kind() == OpKind::Memory
+                && j.op1_kind() == OpKind::Register
+                && j.op1_register() == up.op0_register()
+                && !matches!(j.memory_base(), Register::ESP | Register::EBP)
+        });
+        if let Some(j) = to {
+            out.insert(j.ip32(), up.ip32());
+        }
     }
     out
 }
@@ -1380,7 +1417,8 @@ impl<'a> Raise<'a> {
                 let c = &self.s.nodes[n.ins[0] as usize];
                 let (at, block) = (c.at, c.block);
                 // A call whose other register is looked at too is made once, by itself.
-                let twice = self.users[n.ins[0] as usize].iter().filter(|u| matches!(u, User::Node(g) if matches!(self.node(*g).kind, Kind::Gave(_)))).count() > 1;
+                let twice =
+                    self.users[n.ins[0] as usize].iter().filter(|u| matches!(u, User::Node(g) if matches!(self.node(*g).kind, Kind::Gave(_)))).count() > 1;
                 phi || twice || !self.reaches(id, at, block, &points) || self.p.visual && !self.p.object && self.read_between(at, block, &points)
             }
             Kind::Op(_) if phi => true,
@@ -1865,6 +1903,27 @@ impl<'a> Raise<'a> {
             &self.s.nodes[i as usize].kind
         };
         matches!(root(local), Kind::Stack(_)) && matches!(root(other), Kind::Entry(_) | Kind::Const(_))
+    }
+
+    /// Where a store comes when it's written where its number is picked up, unless something in
+    /// between could be about the same place.
+    fn sooner(&self, store: Id, up: u32) -> Option<u32> {
+        let n = self.node(store);
+        if n.kind != Kind::Store || self.p.object {
+            return None;
+        }
+        let (base, low) = place_of(self.s, n.ins[0]);
+        let same = |x: &Node| x.block == n.block && x.at < n.at && x.addr >= up && x.addr < n.addr;
+        let all = || self.s.nodes.iter().filter(|x| same(x));
+        let clear = all().all(|x| match x.kind {
+            Kind::Load => {
+                let (b, at) = place_of(self.s, x.ins[0]);
+                matches!(self.node(x.ins[0]).kind, Kind::Const(_)) || b == base && (at + i64::from(x.size) <= low || low + i64::from(n.size) <= at)
+            }
+            Kind::Store | Kind::Call(_) | Kind::Text(_) | Kind::Assembly(..) => false,
+            _ => true,
+        });
+        all().map(|x| x.at).min().filter(|_| clear)
     }
 
     /// Whether what's stored at a point can't be what a load reads: another place from the same
@@ -2954,18 +3013,30 @@ impl<'a> Raise<'a> {
         if !self.p.visual || self.p.object || n.kind != Kind::Op(OpCode::Int(IntOp::Add)) {
             return None;
         }
-        let one = |a: Id, b: Id| {
-            let Kind::Stack(k) = self.node(a).kind else { return None };
-            let index = self.node(b);
+        let scale = |i: Id| {
+            let index = self.node(i);
             let by = match index.kind {
                 Kind::Op(OpCode::Int(IntOp::Multiply)) => self.s.constant(index.ins[1])?,
                 Kind::Op(OpCode::Int(IntOp::ShiftLeft)) => 1 << self.s.constant(index.ins[1]).filter(|c| *c < 8)?,
                 _ => return None,
             };
-            let by = i32::try_from(by).ok().filter(|b| (4..=256).contains(b))?;
-            let whole = |at: i32| self.objects.iter().find(|o| o.0 == at);
-            let (small, next) = (whole(k)?, whole(k + by)?);
-            (small.1 == next.0 && next.1 - next.0 >= 2 * by).then(|| Expr::bin(Bin::Add, Expr::Local(next.2, -by), self.value(b)))
+            i32::try_from(by).ok().filter(|b| (4..=256).contains(b))
+        };
+        let one = |a: Id, b: Id| {
+            let Kind::Stack(k) = self.node(a).kind else { return None };
+            let by = scale(b)?;
+            let small = self.objects.iter().find(|o| k >= o.0 && k < o.1)?;
+            let next = self.objects.iter().find(|o| o.0 == k + by)?;
+            // Of one that's more than that, only the end is looked at so, and the other is an array elsewhere.
+            let elsewhere = || {
+                self.s.nodes.iter().any(|m| {
+                    m.kind == Kind::Op(OpCode::Int(IntOp::Add))
+                        && m.ins.iter().any(|i| self.node(*i).kind == Kind::Stack(next.0))
+                        && m.ins.iter().any(|i| scale(*i) == Some(by))
+                })
+            };
+            (small.1 == next.0 && next.1 - next.0 >= 2 * by && (small.0 == k || elsewhere()))
+                .then(|| Expr::bin(Bin::Add, Expr::Local(next.2, -by), self.value(b)))
         };
         one(n.ins[0], n.ins[1]).or_else(|| one(n.ins[1], n.ins[0]))
     }
@@ -3849,6 +3920,12 @@ impl<'a> Raise<'a> {
                 }
             }
             list.extend(put_off);
+            for e in &block.effects {
+                if let Some(at) = self.picked.get(&self.node(*e).addr).and_then(|up| self.sooner(*e, *up)) {
+                    let was = self.node(*e).at;
+                    list.iter_mut().filter(|l| l.0 == was && matches!(l.1, Stmt::Store(..))).for_each(|l| l.0 = at);
+                }
+            }
             list.sort_by_key(|l| l.0);
             let mut ats: Vec<u32> = list.iter().map(|l| l.0).collect();
             let mut early: HashMap<Var, u32> = HashMap::new();

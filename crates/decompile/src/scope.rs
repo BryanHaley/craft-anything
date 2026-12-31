@@ -103,6 +103,7 @@ pub fn scopes(s: &mut Source, visual: bool) -> Result<(), Bad> {
     }
     if visual {
         let locals: BTreeMap<usize, Var> = s.things.iter().filter_map(|(k, t)| if let Where::Local(v) = t.at { Some((*k, v)) } else { None }).collect();
+        each_body_mut(&mut body, &mut |b| made_first(b, &locals));
         each_body_mut(&mut body, &mut |b| sooner(b, &locals));
         each_body_mut(&mut body, &mut |b| temporaries(b, s));
         // What it gives back is made in place, by a constructor that has another `this`.
@@ -154,6 +155,20 @@ fn sooner(b: &mut Vec<Stmt>, locals: &BTreeMap<usize, Var>) {
         if from > 0 && b[from..i].iter().any(looks) && b[from..i].iter().all(|s| looks(s) || !touches(s, *o)) && touches(&b[from - 1], *o) {
             let mark = b.remove(i);
             b.insert(from, mark);
+        }
+    }
+}
+
+/// An object that's noted only after an argument was made of it is there from the call that made it.
+fn made_first(b: &mut Vec<Stmt>, locals: &BTreeMap<usize, Var>) {
+    for i in 1..b.len() {
+        let Stmt::Mark(k, true) = b[i] else { continue };
+        let Some(o) = locals.get(&k) else { continue };
+        let Some(room) = b[..i].iter().rposition(|s| matches!(s, Stmt::Mark(..)) || leaves(s)) else { continue };
+        let makes_it = |s: &Stmt| matches!(s, Stmt::Do(Expr::Call(c)) if makes(c, *o));
+        if matches!(b[room], Stmt::Mark(r, true) if r >= ROOM) && room > 0 && makes_it(&b[room - 1]) && b[room..i].iter().any(|s| hands_on(s, *o)) {
+            let mark = b.remove(i);
+            b.insert(room, mark);
         }
     }
 }
@@ -488,7 +503,10 @@ fn given_back(body: &mut Vec<Stmt>, locals: &BTreeSet<Var>) {
             let Expr::Call(c) = e else { continue };
             // The room for what it hands back says it, before the object it's a member of.
             let there = room(c).and_then(|k| locals.iter().find(|o| c.args.get(k) == Some(&Expr::Local(**o, 0))));
-            let Some(o) = there.or_else(|| locals.iter().find(|o| makes(c, **o))).or_else(|| locals.iter().find(|o| (matches!(c.who, Who::Virtual(_)) && c.args.get(1) == Some(&Expr::Local(**o, 0))))) else {
+            let Some(o) = there
+                .or_else(|| locals.iter().find(|o| makes(c, **o)))
+                .or_else(|| locals.iter().find(|o| (matches!(c.who, Who::Virtual(_)) && c.args.get(1) == Some(&Expr::Local(**o, 0)))))
+            else {
                 continue;
             };
             // Noted as there right after, but for what's only worked out.
@@ -1219,7 +1237,11 @@ fn then(steps: &mut usize, before: &mut Vec<Stmt>, done: Vec<Stmt>, value: Expr)
 fn apart(list: &mut [Stmt], k: usize, old: Var, new: Var) {
     let Some(up) = list.iter().position(|s| *s == Stmt::Mark(k, true)) else { return };
     // What made it had its address; what came after may only have read it.
-    let made = list[..up].iter().rposition(|s| hands_on(s, old));
+    let made = list[..up].iter().rposition(|s| hands_on(s, old)).map(|last| {
+        // Something may have been done with it before the compiler noted that it's there.
+        let since = list[..last].iter().rposition(|s| leaves(s) && !matches!(s, Stmt::Mark(r, _) if *r >= ROOM)).map_or(0, |i| i + 1);
+        (since..last).find(|i| list[*i].bodies().is_empty() && hands_on(&list[*i], old)).unwrap_or(last)
+    });
     let mut from = made.or_else(|| list[..up].iter().rposition(|s| touches(s, old))).unwrap_or(up);
     while from > 0 && touches(&list[from - 1], old) && list[from - 1].bodies().is_empty() {
         from -= 1;

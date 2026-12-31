@@ -118,7 +118,8 @@ impl Split {
             .filter_map(|e| Some(Module::read(&e.file_name().to_string_lossy(), Image::pe(std::fs::read(e.path()).ok()?)?)))
             .collect();
         let shapes = Shapes::beside(&program, &crate::facts::import_sizes(&libraries), &modules);
-        let mut s = Self { studied: Studied { program, shapes, list: Vec::new() }, library, library_blocks, compiler, targets: BTreeMap::new(), libraries: libs };
+        let mut s =
+            Self { studied: Studied { program, shapes, list: Vec::new() }, library, library_blocks, compiler, targets: BTreeMap::new(), libraries: libs };
         s.studied.list = s.own();
         s.targets = s.own().into_iter().filter_map(|e| Some((e, Target::new(&s.program, s.program.functions.get(&e)?)))).collect();
         Ok(s)
@@ -143,8 +144,7 @@ impl Split {
         let theirs: BTreeSet<u32> = self.program.functions.iter().filter(|f| not(f.0)).flat_map(|f| self.uses(f.1)).collect();
         used.retain(|a| !theirs.contains(a));
         loop {
-            let (new, rest): (Vec<_>, Vec<_>) =
-                later.into_iter().partition(|(e, u)| used.contains(e) || u.iter().any(|a| used.contains(a) || own.contains(a)));
+            let (new, rest): (Vec<_>, Vec<_>) = later.into_iter().partition(|(e, u)| used.contains(e) || u.iter().any(|a| used.contains(a) || own.contains(a)));
             later = rest;
             if new.is_empty() {
                 return own.into_iter().collect();

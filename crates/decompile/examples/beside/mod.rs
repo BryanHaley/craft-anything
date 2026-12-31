@@ -142,11 +142,24 @@ impl Known {
         let bare = |n: &str| n.trim_start_matches(['_', '@']).split('@').next().unwrap_or_default().to_string();
         let mut runs: BTreeSet<u32> = p.names.iter().filter(|(_, n)| PLAIN.iter().any(|w| bare(n).starts_with(w))).map(|(a, _)| *a).collect();
         // `cmp ecx, [cookie]; jne; ret`: an array of another type isn't looked after.
-        runs.extend(p.functions.values().filter(|f| {
-            let c = p.instructions(f);
-            c.len() < 6 && c.first().is_some_and(|i| i.mnemonic() == Mnemonic::Cmp && i.op0_register() == Register::ECX && i.memory_base() == Register::None && i.op1_kind() == OpKind::Memory)
-        }).map(|f| f.entry));
-        let short = |f: &&craft_anything_decompile::program::Function| p.instructions(f).len() <= SMALL && !p.never.contains(&f.entry) && !p.names.contains_key(&f.entry);
+        runs.extend(
+            p.functions
+                .values()
+                .filter(|f| {
+                    let c = p.instructions(f);
+                    c.len() < 6
+                        && c.first().is_some_and(|i| {
+                            i.mnemonic() == Mnemonic::Cmp
+                                && i.op0_register() == Register::ECX
+                                && i.memory_base() == Register::None
+                                && i.op1_kind() == OpKind::Memory
+                        })
+                })
+                .map(|f| f.entry),
+        );
+        let short = |f: &&craft_anything_decompile::program::Function| {
+            p.instructions(f).len() <= SMALL && !p.never.contains(&f.entry) && !p.names.contains_key(&f.entry)
+        };
         let small = p.functions.values().filter(short).map(|f| (f.entry, f.end)).collect();
         let image = &p.image;
         let sections = image
@@ -372,7 +385,9 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
     // What it only puts something in has something then, the same in both.
     for (n, a) in given.iter().enumerate().filter(|(_, a)| STACK.contains(a)) {
         let place = if n < how.words as usize { Some(4 * n as i32 + 4) } else { None };
-        let Some(place) = place.or_else(|| (how.registers[n - how.words as usize] == Register::ECX).then_some(craft_anything_decompile::reach::ECX)) else { continue };
+        let Some(place) = place.or_else(|| (how.registers[n - how.words as usize] == Register::ECX).then_some(craft_anything_decompile::reach::ECX)) else {
+            continue;
+        };
         if (reads.is_some_and(|r| !r.contains(&place)) || place == 4 && known.back.contains(&to))
             && let Some(bytes) = reach.and_then(|r| r.get(&place))
         {
@@ -380,7 +395,8 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
             let _ = uc.mem_write(u64::from(*a), &words);
         }
     }
-    let behind = given.iter().enumerate().map(|(n, a)| if STACK.contains(a) { (0..far(n) / 4).map(|k| word(uc, a + 4 * k)).collect() } else { Vec::new() }).collect();
+    let behind =
+        given.iter().enumerate().map(|(n, a)| if STACK.contains(a) { (0..far(n) / 4).map(|k| word(uc, a + 4 * k)).collect() } else { Vec::new() }).collect();
     let ecx = register(uc, Register::ECX);
     let d = uc.get_data_mut();
     d.calls.push(Called { to, how: how.clone(), given: given.clone(), ecx, behind });
@@ -608,7 +624,8 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
     let whole = f.entry..f.end;
     let first = s.program.instructions(f).iter().filter(|i| i.is_call_near() && i.near_branch32() == m.entry).count();
     let code = known.made.1.get((m.at - known.made.0) as usize..(m.object.end - known.made.0) as usize).unwrap_or_default();
-    let second = Decoder::with_ip(32, code, u64::from(m.at), DecoderOptions::NONE).into_iter().filter(|i| i.is_call_near() && i.near_branch32() == m.at).count();
+    let second =
+        Decoder::with_ip(32, code, u64::from(m.at), DecoderOptions::NONE).into_iter().filter(|i| i.is_call_near() && i.near_branch32() == m.at).count();
     let again = first != second;
     let (mut doubt, mut ran) = (None, 0);
     for trial in 0..TRIALS {
@@ -631,7 +648,10 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
                 let (p, q) = (*p, *q);
                 if STACK.contains(&p) && STACK.contains(&q) {
                     let unset = unset(trial);
-                    let same = a.behind[n].iter().zip(&b.behind[n]).all(|(x, y)| x == y || floats(*x, *y) || STACK.contains(x) && STACK.contains(y) || like(known, &mut BTreeMap::new(), *x, *y));
+                    let same = a.behind[n]
+                        .iter()
+                        .zip(&b.behind[n])
+                        .all(|(x, y)| x == y || floats(*x, *y) || STACK.contains(x) && STACK.contains(y) || like(known, &mut BTreeMap::new(), *x, *y));
                     if like(known, &mut places, p, q) || same {
                         // What's there and wasn't put there here may be left from something else.
                         if !same && a.behind[n].iter().zip(&b.behind[n]).any(|(x, y)| x != y && *x != unset && *y == unset) {

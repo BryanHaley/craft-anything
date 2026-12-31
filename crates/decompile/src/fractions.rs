@@ -57,7 +57,10 @@ pub fn made(code: &[Instruction], constant: &dyn Fn(&Instruction) -> Option<f64>
     for i in code {
         let memory = (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory);
         let looked = |held: &HashMap<_, Made>| -> Made {
-            let whole = matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fiadd | Mnemonic::Fisub | Mnemonic::Fisubr | Mnemonic::Fimul | Mnemonic::Fidiv | Mnemonic::Fidivr);
+            let whole = matches!(
+                i.mnemonic(),
+                Mnemonic::Fild | Mnemonic::Fiadd | Mnemonic::Fisub | Mnemonic::Fisubr | Mnemonic::Fimul | Mnemonic::Fidiv | Mnemonic::Fidivr
+            );
             if let Some(v) = constant(i).filter(|_| !whole) {
                 return format!("{v}");
             }
@@ -68,7 +71,7 @@ pub fn made(code: &[Instruction], constant: &dyn Fn(&Instruction) -> Option<f64>
         match i.mnemonic() {
             Mnemonic::Fld if memory => stack.push(looked(&held)),
             Mnemonic::Fld => {
-                let k = nth(i.op0_register());
+                let k = nth(if i.op_count() > 1 { i.op1_register() } else { i.op0_register() });
                 stack.push(stack.len().checked_sub(k + 1).and_then(|k| stack.get(k)).cloned().unwrap_or_else(|| "?".into()));
             }
             Mnemonic::Fild => stack.push(looked(&held)),
@@ -92,7 +95,9 @@ pub fn made(code: &[Instruction], constant: &dyn Fn(&Instruction) -> Option<f64>
             Mnemonic::Fstp => {
                 let k = nth(i.op0_register());
                 let v = top(&mut stack);
-                if k > 0 && let Some(at) = stack.len().checked_sub(k) {
+                if k > 0
+                    && let Some(at) = stack.len().checked_sub(k)
+                {
                     stack[at] = v;
                 }
             }
@@ -207,7 +212,8 @@ pub fn mend(s: &Split, w: &crate::Writer<'_>, drafts: &mut [(u32, String)]) -> u
         s.compiler.compile_each(&units, &of)
     };
     let (places, list): (Vec<usize>, Vec<(u32, String)>) = drafts.iter().enumerate().filter(|(_, d)| some(d.0)).map(|(k, d)| (k, d.clone())).unzip();
-    let mut open: Vec<(usize, u32, usize)> = wrong(&list).into_iter().enumerate().filter_map(|(k, n)| Some((places[k], list[k].0, n.filter(|n| *n > 0)?))).collect();
+    let mut open: Vec<(usize, u32, usize)> =
+        wrong(&list).into_iter().enumerate().filter_map(|(k, n)| Some((places[k], list[k].0, n.filter(|n| *n > 0)?))).collect();
     let mut mended = 0;
     for forms in [WIDE] {
         let entries: Vec<u32> = open.iter().map(|o| o.1).collect();
@@ -251,6 +257,13 @@ mod tests {
         assert_eq!(unlike(&of(&FIRST), &of(&FIRST)), (vec![], vec![]));
         let (a, b) = unlike(&of(&LATER), &of(&OTHER));
         assert_eq!((a.len(), b.len()), (1, 1), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn a_number_from_further_down_is_that_one() {
+        // fld [ecx]; fld [ecx+4]; fadd [ecx+8]; fld st(1); fadd st, st(1); fstp [edx]
+        let lower = [0xd9, 0x01, 0xd9, 0x41, 0x04, 0xd8, 0x41, 0x08, 0xd9, 0xc1, 0xd8, 0xc1, 0xd9, 0x1a];
+        assert!(of(&lower).contains_key("((f4+f4)+f4)"), "{:?}", of(&lower));
     }
 
     #[test]

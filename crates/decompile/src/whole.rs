@@ -3,8 +3,8 @@
 //! linker to put together. Everything is found by name there, so a name that stands for two things,
 //! or a function that comes out right and calls the wrong one, shows as soon as the program runs.
 
-use crate::image::{u16_at, u32_at};
 use crate::image::Image;
+use crate::image::{u16_at, u32_at};
 use crate::join::{Names, Whole};
 use crate::object::Object;
 use crate::program::Program;
@@ -285,7 +285,8 @@ pub fn theirs(s: &Split, entry: u32, tables: &[(u32, u32)]) -> Option<Vec<u8>> {
 pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit {
     let mut out = Kit::default();
     let p = &s.program;
-    let (library, asked): (BTreeMap<u32, String>, BTreeMap<u32, String>) = library_names(p, &libraries.known).into_iter().partition(|n| libraries.defined.contains(&n.1));
+    let (library, asked): (BTreeMap<u32, String>, BTreeMap<u32, String>) =
+        library_names(p, &libraries.known).into_iter().partition(|n| libraries.defined.contains(&n.1));
     let names = Names::of(s);
     // What the library has isn't the program's, though it was taken for it.
     let objects: Vec<&(u32, Vec<u8>)> = objects.iter().filter(|o| !library.contains_key(&o.0)).collect();
@@ -338,7 +339,8 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
         let own: HashMap<String, u32> = s.names_used(*entry, &read);
         let tables = s.compiled(*entry, &read).map(|c| s.tables_in_order(*entry, &c)).unwrap_or_default();
         let by_register = s.shapes.protos.get(entry).is_some_and(|p| p.chosen != 0);
-        let calls = o.symbols.values().find(|y| y.section > 0 && y.name != own_name && y.name.contains("craft_calls_")).map(|y| y.name.clone()).filter(|_| by_register);
+        let calls =
+            o.symbols.values().find(|y| y.section > 0 && y.name != own_name && y.name.contains("craft_calls_")).map(|y| y.name.clone()).filter(|_| by_register);
         let public = calls.unwrap_or_else(|| own_name.clone());
         let new = renamed(bytes, &o, &mut |y| {
             if y.class != EXTERNAL {
@@ -416,13 +418,18 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
                 b[i..i + 4].fill(0);
                 continue;
             }
-            let within = p.functions.range(..=to).next_back().filter(|f| code && !text && taken.contains(f.0) && *f.0 != to && f.1.contains(to) && piece(f.1, to));
+            let within =
+                p.functions.range(..=to).next_back().filter(|f| code && !text && taken.contains(f.0) && *f.0 != to && f.1.contains(to) && piece(f.1, to));
             if let Some((e, _)) = within {
                 w.sections[k].places.push((i as u32, name_of(*e), DIR32));
                 b[i..i + 4].copy_from_slice(&(to - e).to_le_bytes());
                 continue;
             }
-            if text || !p.image.mapped(to) || p.image.imports.contains_key(&(va + i as u32)) || code && !functions(to) && !library.contains_key(&to) && !table(to) {
+            if text
+                || !p.image.mapped(to)
+                || p.image.imports.contains_key(&(va + i as u32))
+                || code && !functions(to) && !library.contains_key(&to) && !table(to)
+            {
                 continue;
             }
             let n = called(to, &mut imports);
@@ -489,8 +496,7 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
     for at in &imports {
         from.entry(p.image.imports[at].library.as_str()).or_default().push(*at);
     }
-    let (dirs, looks, slots, texts) =
-        (w.section(".idata$2", WORDS), w.section(".idata$4", WORDS), w.section(".idata$5", WORDS), w.section(".idata$6", WORDS));
+    let (dirs, looks, slots, texts) = (w.section(".idata$2", WORDS), w.section(".idata$4", WORDS), w.section(".idata$5", WORDS), w.section(".idata$6", WORDS));
     let here = |w: &Writer, k: usize| w.sections[k].bytes.len() as u32;
     for (n, (file, list)) in from.iter().enumerate() {
         let (l, t, f, d) = (format!("_looks_{n}"), format!("_slots_{n}"), format!("_file_{n}"), here(&w, dirs));
@@ -526,7 +532,8 @@ pub fn kit(s: &Split, objects: &[(u32, Vec<u8>)], libraries: &Libraries) -> Kit 
     }
     let mut wanted = wanted.into_inner();
     wanted.extend(data.iter().map(|d| d.1));
-    out.names = library.iter().chain(&libraries.imports).map(|(at, n)| (n.clone(), *at)).chain(wanted.iter().chain(&have).map(|at| (name_of(*at), *at))).collect();
+    out.names =
+        library.iter().chain(&libraries.imports).map(|(at, n)| (n.clone(), *at)).chain(wanted.iter().chain(&have).map(|at| (name_of(*at), *at))).collect();
     for at in wanted.iter().filter(|a| !have.contains(a) || !out.objects.iter().any(|o| o.0 == **a)) {
         if let Some((k, a, _)) = data.iter().find(|d| (d.1..d.2).contains(at) || d.2 == *at && !p.image.is_code(*at)) {
             w.names.insert(name_of(*at), (*k, at - a));
@@ -564,7 +571,8 @@ impl Libraries {
         let mut files: BTreeMap<std::path::PathBuf, HashMap<String, Vec<u8>>> = BTreeMap::new();
         let mut out = Self::default();
         for f in v["functions"].as_array().into_iter().flatten() {
-            let (Some(at), Some(name), Some(member), Some(file)) = (f["entry"].as_u64(), f["library_name"].as_str(), f["member"].as_str(), f["archive"].as_str())
+            let (Some(at), Some(name), Some(member), Some(file)) =
+                (f["entry"].as_u64(), f["library_name"].as_str(), f["member"].as_str(), f["archive"].as_str())
             else {
                 continue;
             };
@@ -584,7 +592,9 @@ impl Libraries {
         for o in &out.objects {
             let all = Whole::read(o).map(|w| w.symbols).unwrap_or_default();
             // What has no place and a size is given one by the linker.
-            out.defined.extend(all.into_values().filter(|y| y.class == EXTERNAL && (y.section > 0 || y.section == 0 && y.value > 0 || y.section == -1)).map(|y| y.name));
+            out.defined.extend(
+                all.into_values().filter(|y| y.class == EXTERNAL && (y.section > 0 || y.section == 0 && y.value > 0 || y.section == -1)).map(|y| y.name),
+            );
         }
         out
     }
@@ -639,7 +649,8 @@ impl Libraries {
                 return Some(false);
             }
             let part = o.parts.get(&y.section)?;
-            let end = o.symbols.values().filter(|z| z.section == y.section && z.value > y.value && z.class == EXTERNAL).map(|z| z.value).min().unwrap_or(part.size);
+            let end =
+                o.symbols.values().filter(|z| z.section == y.section && z.value > y.value && z.class == EXTERNAL).map(|z| z.value).min().unwrap_or(part.size);
             Some(part.places.iter().filter(|r| r.2 == REL32 && (y.value..end).contains(&r.0)).any(|(off, sym, _)| {
                 let at = k.at + off - y.value;
                 let to = image.u32(at).map(|w| w.wrapping_add(at + 4).wrapping_sub(u32_at(part.bytes, *off as usize).unwrap_or(0)));
@@ -655,22 +666,31 @@ impl Libraries {
     /// object, or the data they use, says which is which. Gives the names that were another's.
     pub fn settle(&mut self, image: &Image) -> BTreeMap<u32, String> {
         let read: Vec<Whole<'_>> = self.objects.iter().filter_map(|b| Whole::read(b)).collect();
-        let mut by: HashMap<u8, Vec<(usize, &crate::join::Symbol)>> = HashMap::new();
+        // Each function by its first byte, with its first bytes: those the linker fills in are none.
+        let mut by: HashMap<u8, Vec<Start<'_>>> = HashMap::new();
         for (k, o) in read.iter().enumerate() {
             for y in o.symbols.values().filter(|y| y.class == EXTERNAL && y.section > 0) {
-                if let Some(b) = o.parts.get(&y.section).filter(|x| x.code).and_then(|x| x.bytes.get(y.value as usize)) {
-                    by.entry(*b).or_default().push((k, y));
+                let Some(x) = o.parts.get(&y.section).filter(|x| x.code) else { continue };
+                let last = o.symbols.values().filter(|z| z.section == y.section && z.value > y.value && z.class == EXTERNAL).map(|z| z.value).min();
+                let end = last.unwrap_or(x.size).min(y.value + SURE as u32) as usize;
+                let mut start: Vec<Option<u8>> = x.bytes.get(y.value as usize..end).unwrap_or(&[]).iter().copied().map(Some).collect();
+                for (off, ..) in x.places.iter().filter(|p| p.0 >= y.value) {
+                    start.iter_mut().skip((off - y.value) as usize).take(4).for_each(|b| *b = None);
+                }
+                if let Some(Some(b)) = start.first().copied() {
+                    by.entry(b).or_default().push((k, y, start));
                 }
             }
         }
         let mut better = Vec::new();
         for (i, k) in self.known.iter().enumerate() {
             let Some(first) = image.read(k.at, 1).map(|b| b[0]) else { continue };
+            let is = |c: &&Start<'_>| image.read(k.at, c.2.len()).is_some_and(|b| b.iter().zip(&c.2).all(|(b, c)| c.is_none_or(|c| c == *b)));
             let mut best = Whole::read(&k.object)
                 .and_then(|o| o.symbols.values().find(|y| y.name == k.name && y.section > 0).and_then(|y| fits(image, &o, y, k.at, 3)))
                 .unwrap_or(SURE - CHANCE);
             let mut found = None;
-            for (j, y) in by.get(&first).into_iter().flatten().filter(|c| c.1.name != k.name) {
+            for (j, y, _) in by.get(&first).into_iter().flatten().filter(is).filter(|c| c.1.name != k.name) {
                 if let Some(n) = fits(image, &read[*j], y, k.at, 3).filter(|n| *n >= best + CHANCE) {
                     best = n;
                     found = Some((*j, y.name.clone()));
@@ -716,6 +736,9 @@ impl Libraries {
         n
     }
 }
+
+/// A library's function: which object it's in, and its first bytes, as far as they're known.
+type Start<'a> = (usize, &'a crate::join::Symbol, Vec<Option<u8>>);
 
 /// As many bytes the same as this are no chance.
 pub const SURE: usize = 24;

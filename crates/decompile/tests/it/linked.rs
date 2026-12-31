@@ -499,7 +499,7 @@ fn a_local_copied_word_by_word_is_a_structure() {
     // mov edx, [esp]; mov [ecx], edx; mov edx, [esp+4]; mov [ecx+4], edx; mov edx, [esp+8]; mov [ecx+8], edx; add esp, 12; ret
     c.put(&[0x8b, 0x14, 0x24, 0x89, 0x11, 0x8b, 0x54, 0x24, 4, 0x89, 0x51, 4, 0x8b, 0x54, 0x24, 8, 0x89, 0x51, 8, 0x83, 0xc4, 12, 0xc3]);
     let s = c.source(f);
-    assert!(s.matches("*(S12 *)").count() == 4 && !s.contains("o1"), "{s}");
+    assert!(!s.contains("*(S12 *)") && s.matches(" = *").count() == 2 && !s.contains("o1"), "{s}");
 }
 
 /// A number without a sign is made a fraction in two steps, which is one conversion.
@@ -1480,7 +1480,7 @@ fn a_structure_handed_back_is_a_value() {
     );
     let s = c.source(0x4010a0);
     // at = plus(at, times(way, t)); len = plus(way, at).square();
-    assert!(s.contains("&sub_00401040(") && s.contains("(int)&sub_00401070(") && s.contains("K12 sub_00401040("), "{s}");
+    assert!(s.contains("&sub_00401040(") && s.contains("&sub_00401070(") && !s.contains("*(S12 *)") && s.contains("K12 sub_00401040("), "{s}");
     assert!(s.lines().any(|l| l.contains("&sub_00401040(") && l.matches("->field_").count() > 2), "{s}");
 }
 
@@ -1632,7 +1632,7 @@ fn a_new_object_has_what_was_put_in_it() {
     // The compiler has it in ecx too when the object is there, and goes on with that.
     // Str s(a); if (same(s.p[3], 5)) s.add(6); return find(s.p[3]);
     let (make, body) = s.split_once("Class_00401020::").or_else(|| s.split_once("int sub_00401020(")).unwrap_or_default();
-    assert!(make.contains("__forceinline T0(") && make.contains("!= (void *)&DAT_00409000"), "{s}");
+    assert!(make.contains("__forceinline T0(") && make.contains("!= &DAT_00409000"), "{s}");
     assert!(!body.contains("DAT_00409000") && !s.contains("// State"), "{s}");
 }
 

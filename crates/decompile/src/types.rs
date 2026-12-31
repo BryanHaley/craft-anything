@@ -11,7 +11,7 @@ pub use parts::Objects;
 use crate::classes::Classes;
 use crate::language::Language;
 use crate::program::Program;
-use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
+use crate::tree::{Bin, Call, Expr, INT, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Something that can hold a pointer.
@@ -113,7 +113,16 @@ impl Graph {
                 return false;
             }
         }
-        depth == 0 || self.nodes[a].holds.iter().all(|(k, p)| self.nodes[b].holds.get(k).is_none_or(|q| self.agree(*p, *q, depth - 1)))
+        depth == 0
+            || self.nodes[a]
+                .holds
+                .iter()
+                .all(|(k, p)| self.nodes[b].holds.get(k).is_none_or(|q| self.fraction(a, *k) || self.fraction(b, *k) || self.agree(*p, *q, depth - 1)))
+    }
+
+    /// Whether a word is used as a fraction, so that what it's copied to as a word points to nothing.
+    fn fraction(&self, i: usize, at: i32) -> bool {
+        self.apart && self.nodes[i].uses.contains_key(&(at, Ty::Float(4)))
     }
 
     /// The same if they can be.
@@ -158,6 +167,7 @@ impl Graph {
             }
             for (k, x) in old.holds {
                 match self.nodes[a].holds.get(&k) {
+                    Some(_) if self.fraction(a, k) => {}
                     // What's counted with somewhere is a number, whatever pointer once went there.
                     Some(y) if self.apart && self.is_count(x) != self.is_count(*y) => {
                         if self.is_count(x) {
@@ -231,6 +241,9 @@ impl Graph {
         })
     }
 }
+
+/// The most bytes copied at once that are taken for one structure.
+const WHOLE: u32 = 64;
 
 /// Whether an expression is how far into an array something is: a number of whole elements.
 fn scaled(e: &Expr) -> bool {
@@ -444,7 +457,11 @@ impl Types {
         let (mut inside, mut calls) = (Vec::new(), Vec::new());
         // Which part of a structure each argument that's one is.
         let mut inner: Vec<(usize, usize, i32)> = Vec::new();
+        // Those only handed on: what's counted with is a number all the same.
+        let mut given_on: Vec<(usize, usize, i32)> = Vec::new();
         let linked = p.visual && !p.object;
+        // The same for what's copied whole.
+        let mut whole: Vec<(usize, usize, i32)> = Vec::new();
         let mut callers: HashMap<u32, u32> = HashMap::new();
         let mut outside: BTreeSet<u32> = BTreeSet::new();
         let mut tables: BTreeSet<u32> = BTreeSet::new();
@@ -510,7 +527,9 @@ impl Types {
                 Stmt::Store(t, a, e, _) => {
                     if let Some((i, k)) = g.of(a, s, &own) {
                         let i = g.find(i);
-                        *g.nodes[i].uses.entry((k, *t)).or_default() += 1;
+                        // Nothing is the same bytes whatever it's kept in.
+                        let (t, times) = if linked && matches!(e, Expr::Real(0.0, 4)) { (&INT, 0) } else { (t, 1) };
+                        *g.nodes[i].uses.entry((k, *t)).or_default() += times;
                         if t.size() == g.word && !t.is_float() {
                             let (to, from) = (g.held(i, k), g.of(e, s, &own));
                             same(&mut inside, Some((to, 0)), from);
@@ -520,6 +539,15 @@ impl Types {
                 Stmt::Return(Some(e)) => {
                     let (a, b) = (g.id(Term::Gives(s.entry)), g.of(e, s, &own));
                     same(&mut inside, Some((a, 0)), b);
+                }
+                // What's copied whole is one thing on both sides, whatever each is in.
+                Stmt::CopyAll(n, a, b) if linked && (8..=WHOLE).contains(n) => {
+                    let sides = [g.of(a, s, &own), g.of(b, s, &own)];
+                    if sides.iter().flatten().count() == 2 {
+                        let one = g.new_node();
+                        g.nodes[one].room = Some(*n as i32);
+                        whole.extend(sides.into_iter().flatten().map(|(i, k)| (one, i, k)));
+                    }
                 }
                 _ => {}
             });
@@ -557,7 +585,7 @@ impl Types {
                             let (x, y) = (g.id(Term::Arg(at, k as u32)), g.of(a, s, &own));
                             match y {
                                 Some((y, 0)) => calls.push((at, k, x, y, s.entry)),
-                                Some((y, off)) if linked => inner.push((x, y, off)),
+                                Some((y, off)) if linked => given_on.push((x, y, off)),
                                 _ => {}
                             }
                         }
@@ -593,11 +621,17 @@ impl Types {
                 g.join_alike(a, b, by, &mut doubtful);
                 // What a function's object isn't all of is what it's in, but one place on the stack is
                 // used for several objects after one another.
-                if k == 0 && !places.contains(&b) {
+                if (k == 0 || g.nodes[g.find(a)].room.is_some()) && !places.contains(&b) {
                     inner.push((a, b, 0));
                 }
             }
             g.settle_doubts(doubtful);
+            for (one, i, k) in whole {
+                if k == 0 {
+                    g.join(one, i);
+                }
+                inner.push((one, i, k));
+            }
         } else {
             for (a, b) in inside {
                 g.join(a, b);
@@ -608,6 +642,7 @@ impl Types {
             g.join(a, b);
         }
         if linked {
+            inner.extend(given_on.into_iter().filter(|x| !g.is_count(x.1)));
             for (part, whole, at) in inner {
                 let i = g.find(part);
                 // A lone number is a member like any other.
@@ -741,11 +776,8 @@ impl Types {
             self.layouts.push(Layout { plain: Some(ty), ..Layout::bytes() });
         }
         // A library's says itself.
-        let named: BTreeMap<u32, (u32, Vec<Option<bool>>)> = p
-            .names
-            .iter()
-            .filter_map(|(at, n)| Some((*at, (u32::from(crate::mangled::proto(n)?.ecx), crate::mangled::addresses(n)?))))
-            .collect();
+        let named: BTreeMap<u32, (u32, Vec<Option<bool>>)> =
+            p.names.iter().filter_map(|(at, n)| Some((*at, (u32::from(crate::mangled::proto(n)?.ecx), crate::mangled::addresses(n)?)))).collect();
         for (k, g) in all {
             if let Some((object, takes)) = named.get(&k.0).filter(|n| k.1 >= n.0) {
                 if let Some(Some(text)) = takes.get((k.1 - object) as usize) {

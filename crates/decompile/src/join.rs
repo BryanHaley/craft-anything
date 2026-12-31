@@ -2,9 +2,9 @@
 //! object goes in a new part of the program, and the original's function starts with a jump there.
 //! So everything written runs, whether it came out the same or not, and what it does can be compared.
 
-use crate::shape::{Gives, Proto};
 use crate::image::{text_at, u16_at, u32_at};
 use crate::score::address_in;
+use crate::shape::{Gives, Proto};
 use crate::split::Split;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -129,8 +129,9 @@ impl<'a> Whole<'a> {
     pub fn read(b: &'a [u8]) -> Option<Self> {
         let (n, symptr, nsym) = (u16_at(b, 2)?, u32_at(b, 8)? as usize, u32_at(b, 12)?);
         let strings = symptr + 18 * nsym as usize;
-        let name =
-            |o: usize| -> Option<String> { if u32_at(b, o)? == 0 { Some(text_at(b, strings + u32_at(b, o + 4)? as usize)) } else { Some(text_at(b.get(o..o + 8)?, 0)) } };
+        let name = |o: usize| -> Option<String> {
+            if u32_at(b, o)? == 0 { Some(text_at(b, strings + u32_at(b, o + 4)? as usize)) } else { Some(text_at(b.get(o..o + 8)?, 0)) }
+        };
         let mut parts = BTreeMap::new();
         for i in 0..n as usize {
             let o = 20 + 40 * i;

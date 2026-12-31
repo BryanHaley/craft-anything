@@ -297,7 +297,7 @@ fn pcode(s: &Split, entry: &str) {
 fn shapes(s: &Split) {
     let sh = &s.shapes;
     for e in s.own() {
-        println!("{e:08x} {:?} unbalanced={}", sh.protos.get(&e), sh.shapes.get(&e).is_some_and(|s| s.unbalanced));
+        println!("{e:08x} {:?} {:?}", sh.protos.get(&e), sh.shapes.get(&e).map(|s| (s.unbalanced, s.float_at_return, s.tail)));
     }
 }
 
@@ -309,7 +309,7 @@ fn write(s: &Split, dir: &Path, file: &str, forms: u32) {
     let w = craft_anything_decompile::Writer::new(s);
     let mut made = w.write(&want, forms, true);
     if forms == 0 {
-        println!("{} functions' numbers are rounded as the original's again", craft_anything_decompile::fractions::mend(s, &w, &mut made));
+        eprintln!("{} functions' numbers are rounded as the original's again", craft_anything_decompile::fractions::mend(s, &w, &mut made));
     }
     eprintln!("written in {:.1}s", start.elapsed().as_secs_f32());
     for (e, t) in &made {
@@ -391,11 +391,8 @@ fn join(s: &Split, dir: &Path, out: &Path, file: &str) {
 /// What a folder of sources names and works out otherwise than the original, over the whole program.
 fn check(s: &Split, dir: &Path) {
     use craft_anything_decompile::{fractions, things};
-    let want: Vec<(u32, Unit)> = s
-        .own()
-        .into_iter()
-        .filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(dir.join(format!("{e:08x}.cpp"))).ok()?, cpp: true })))
-        .collect();
+    let want: Vec<(u32, Unit)> =
+        s.own().into_iter().filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(dir.join(format!("{e:08x}.cpp"))).ok()?, cpp: true }))).collect();
     let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
     let (mut all, mut exact, mut made) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
     for ((e, _), m) in want.iter().zip(s.compiler.compile(&texts)) {
@@ -434,18 +431,16 @@ fn check(s: &Split, dir: &Path) {
 /// `link <folder> <program to write>`.
 fn link(s: &Split, dir: &Path, out: &Path, only: &str) {
     use craft_anything_decompile::whole;
-    let want: Vec<(u32, Unit)> = s
-        .own()
-        .into_iter()
-        .filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(dir.join(format!("{e:08x}.cpp"))).ok()?, cpp: true })))
-        .collect();
+    let want: Vec<(u32, Unit)> =
+        s.own().into_iter().filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(dir.join(format!("{e:08x}.cpp"))).ok()?, cpp: true }))).collect();
     let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
     // Functions to take from the original, to find a draft that's at fault.
     let asked: BTreeSet<u32> = std::fs::read_to_string(only).unwrap_or_default().lines().filter_map(|l| u32::from_str_radix(l.trim(), 16).ok()).collect();
     let tables: Vec<(u32, u32)> = s.cover().iter().filter(|c| c.what == craft_anything_decompile::cover::What::Table).map(|c| (c.from, c.to)).collect();
     let bound = whole::bound(s);
     let whole_group = bound.iter().all(|e| asked.contains(e) || !want.iter().any(|w| w.0 == *e));
-    let theirs: BTreeMap<u32, Vec<u8>> = asked.iter().filter(|e| whole_group || !bound.contains(e)).filter_map(|e| Some((*e, whole::theirs(s, *e, &tables)?))).collect();
+    let theirs: BTreeMap<u32, Vec<u8>> =
+        asked.iter().filter(|e| whole_group || !bound.contains(e)).filter_map(|e| Some((*e, whole::theirs(s, *e, &tables)?))).collect();
     if !asked.is_empty() {
         let not: Vec<String> = asked.iter().filter(|e| !theirs.contains_key(e)).map(|e| format!("{e:08x}")).collect();
         println!("{} of the original's own; not {}", theirs.len(), not.join(" "));
@@ -499,7 +494,13 @@ fn link(s: &Split, dir: &Path, out: &Path, only: &str) {
         Err(e) => eprintln!("{e}"),
     }
     // Where everything is now: `original new`, and `c` for a function that has other code.
-    let same: Vec<u32> = made.iter().filter(|m| theirs.contains_key(&m.0) || craft_anything_decompile::object::Object::read(m.1.clone()).is_some_and(|o| s.score(m.0, &o).is_some_and(|n| n.exact))).map(|m| m.0).collect();
+    let same: Vec<u32> = made
+        .iter()
+        .filter(|m| {
+            theirs.contains_key(&m.0) || craft_anything_decompile::object::Object::read(m.1.clone()).is_some_and(|o| s.score(m.0, &o).is_some_and(|n| n.exact))
+        })
+        .map(|m| m.0)
+        .collect();
     let text = std::fs::read_to_string(out.with_extension("map")).unwrap_or_default();
     let mut places: BTreeMap<u32, String> = BTreeMap::new();
     for l in text.lines() {
