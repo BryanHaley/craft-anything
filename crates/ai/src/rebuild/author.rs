@@ -98,6 +98,7 @@ fn falls_far(new: &Graded, before: &Graded) -> bool {
 
 /// One function's new text, judged.
 fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Came, ToolError> {
+    let text = language(r).map_or(text.clone(), |l| tidy::without_thoughts(&text, l));
     let (Some(before), one) = (was.graded.get(&r.entry), [was.as_tried(r.entry, &text)]) else { return Ok(Came::No) };
     let graded = match l.grade_these(now, &one)?.pop() {
         Some(Ok(g)) => g,
@@ -389,7 +390,7 @@ impl Worker {
             }
             // Names for the variables that are left change nothing the compiler makes.
             let mut texts: BTreeMap<u64, (String, String)> = BTreeMap::new();
-            for r in job.iter().filter(|r| taken.contains_key(&r.entry) || !was.apart.contains(&r.entry)) {
+            for r in job {
                 let text = taken.get(&r.entry).map_or(&r.text, |t| &t.text);
                 if language(r).is_some_and(|l| tidy::made_up(text, l).iter().any(|n| tidy::is_variable(n))) {
                     texts.insert(r.entry, (r.symbol.clone(), text.clone()));

@@ -1,5 +1,6 @@
 //! Jumps to a label said as a person would, with no model: one past the end of a loop as `break`, one
-//! to its next round as `continue`, one to a function's last few lines as those lines. Compilers make
+//! to its next round as `continue`, one to a function's last few lines as those lines, one past what
+//! follows an `if` as that `if` the other way round. Compilers make
 //! one of such copies again, so many come out the same. A change stays when the function's code is the
 //! same or no further from the original's, and it doesn't do anything else.
 
@@ -167,11 +168,39 @@ fn without_idle(text: &str) -> String {
     out
 }
 
+/// `if (c) goto L; more; L:` as `if (!(c)) { more; }`, with the jump at `at`.
+fn skipping(text: &str, q: &str, at: usize, name: &str) -> Option<String> {
+    let before = q[..at].trim_end();
+    let end = at + q[at..].find(';')? + 1;
+    let (on, after) = match before.strip_suffix('{') {
+        Some(b) => (b.trim_end(), q[blank(q, end)..].starts_with('}').then(|| blank(q, end) + 1)?),
+        None => (before, end),
+    };
+    let open = on.char_indices().filter(|(_, c)| *c == '(').map(|(i, _)| i).find(|i| past(q, *i) == Some(on.len()) && q[..*i].trim_end().ends_with("if"))?;
+    let word = q[..open].trim_end().len() - 2;
+    if q[..word].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') || word_at(q, blank(q, after)) == "else" {
+        return None;
+    }
+    let mut to = after;
+    while labelled(q, blank(q, to)).is_none() {
+        to = statement_end(q, to)?;
+    }
+    let label = blank(q, to);
+    // With nothing between them there's nothing to skip.
+    if word_at(q, label) != name || text[after..to].trim().is_empty() {
+        return None;
+    }
+    let inner = blank(q, open + 1);
+    let all = q[inner..].starts_with("!(").then(|| past(q, inner + 1)).flatten().is_some_and(|e| blank(q, e) == on.len() - 1);
+    let when = if all { text[inner + 1..on.len() - 1].trim().to_string() } else { format!("(!{})", &text[open..on.len()]) };
+    Some(format!("{}if {when} {{\n{}\n}}\n{}", &text[..word], text[after..to].trim(), &text[label..]))
+}
+
 /// The ways to say the jump at `at` another way.
 fn ways(text: &str, q: &str, at: usize) -> Vec<String> {
     let name = word_at(q, blank(q, at + 5));
     let Some(end) = q[at..].find(';').map(|i| at + i + 1) else { return Vec::new() };
-    let mut out = Vec::new();
+    let mut out: Vec<String> = skipping(text, q, at, name).map(|t| without_idle(&t)).into_iter().collect();
     let with = |s: &str| without_idle(&format!("{}{s}{}", &text[..at], &text[end..]));
     // A loop it's inside of.
     let mut open: Vec<usize> = Vec::new();
@@ -258,6 +287,16 @@ mod tests {
             "int f(int a)\n{\n    if (a) {\n        g();\n    L1:;\n        h(\"}\");\n    } else {\n        if (k()) {\n            goto L1;\n        }\n        m();\n    }\n    return 0;\n}\n",
         );
         assert_eq!(all, ["int f(int a) { if (a) { g(); h(\"}\"); } else { if (k()) { { h(\"}\"); return 0; } } m(); } return 0; }"]);
+    }
+
+    #[test]
+    fn a_jump_past_what_follows_is_the_test_the_other_way_round() {
+        let all = said(
+            "int f(int a)\n{\n    if (!(a < 1)) {\n        goto L1;\n    }\n    if (a > -1) {\n        return 0;\n    }\nL1:;\n    a = g(a);\n    return a;\n}\n",
+        );
+        assert!(all.contains(&"int f(int a) { if (a < 1) { if (a > -1) { return 0; } } a = g(a); return a; }".to_string()), "{all:?}");
+        let all = said("void f(int a)\n{\n    if (a)\n        goto L1;\n    g();\nL1:\n    h();\n}\n");
+        assert!(all.iter().any(|t| t.starts_with("void f(int a) { if (!(a)) { g(); }")), "{all:?}");
     }
 
     #[test]

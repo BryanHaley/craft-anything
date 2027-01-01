@@ -1379,7 +1379,7 @@ impl Worker {
 
     /// The jumps that are left said as a person would, without a model.
     fn jumps(&self, split: &Split, l: &light::Light, s: &Stages) -> Result<String, ToolError> {
-        let all: Vec<st::Rough> = st::written(&split.folder).into_iter().filter(|r| s.works_on(r.entry) && !s.own_copies.contains(&key(r.entry))).collect();
+        let all: Vec<st::Rough> = st::written(&split.folder).into_iter().filter(|r| s.works_on(r.entry)).collect();
         let new = craft_anything_engine::tools::reasm_tools::jumps::fewer(l, &l.now()?, &all, &|| self.stop.is_cancelled())?;
         let count = |t: &str| t.matches("goto ").count();
         let before: usize = all.iter().map(|r| count(&r.text)).sum();
@@ -1410,7 +1410,7 @@ impl Worker {
         let mut asked: BTreeSet<String> = BTreeSet::new();
         let mut looked = 0;
         for u in &left {
-            let new: Vec<String> = asked_for(u, &shared).into_iter().filter(|n| !asked.contains(n)).collect();
+            let new: Vec<String> = asked_for(u, &with_own_types(&folder, &shared, [u])).into_iter().filter(|n| !asked.contains(n)).collect();
             let other = jobs.last().and_then(|j| j.of.last()).is_some_and(|l| l.file != u.file && l.file.starts_with("src/"));
             let many = jobs.last().is_some_and(|j| j.asked.len() + new.len() > NAMED_AT_ONCE);
             if other || many || size.saturating_add(source_shown(&u.source).len()) > NAMING_AT_ONCE {
@@ -1437,7 +1437,7 @@ impl Worker {
         let (done, error) = on_all(small, &jobs, &|_, slot, _, job: &Naming| {
             let mut given = tidy::Names { settle: true, ..tidy::Names::default() };
             let mut file = None;
-            let first = naming_text(&split.module, job, &shared) + &note;
+            let first = naming_text(&split.module, job, &with_own_types(&folder, &shared, job.of.iter().copied())) + &note;
             // There's nothing to work out that the source shown doesn't say.
             talk(slot, Some(Effort::None), NAMING, first, 2, &Line { stop: &stop, say: &say, kept: &talks, spent: &spent }, &mut |text| {
                 file = file.take().or_else(|| named_in(text, job, &mut given));
@@ -1654,10 +1654,31 @@ struct Naming<'a> {
     asked: Vec<String>,
 }
 
-/// What a function has that needs a name.
+/// The shared declarations and those the source files of `of` have for themselves.
+fn with_own_types<'a>(folder: &Path, shared: &str, of: impl IntoIterator<Item = &'a st::Unnamed>) -> String {
+    use craft_anything_engine::tools::reasm_tools::small_model::{Kind, items};
+    let files: BTreeSet<&String> = of.into_iter().map(|u| &u.file).filter(|f| f.starts_with("src/")).collect();
+    let mut all = shared.to_string();
+    for f in files {
+        let text = std::fs::read_to_string(folder.join(f)).unwrap_or_default();
+        for i in items(&text).iter().filter(|i| i.kind == Kind::Declaration && !i.key.starts_with("fwd ")) {
+            all.push('\n');
+            all.push_str(&text[i.start..i.end]);
+        }
+    }
+    all
+}
+
+/// What a function has that needs a name: what its code uses, not all its declarations mention.
 fn asked_for(u: &st::Unnamed, shared: &str) -> Vec<String> {
     let Some(l) = lookup::language_of(&u.file, true) else { return u.left.clone() };
-    let members = tidy::members_used(&[&u.source], shared, l);
+    let mut members = tidy::members_used(&[&u.source], shared, l);
+    use craft_anything_engine::tools::reasm_tools::small_model::{Kind, items};
+    let code: String = items(&u.source).iter().filter(|i| i.kind == Kind::Definition).map(|i| &u.source[i.start..i.end]).collect();
+    if !code.is_empty() {
+        let said: BTreeSet<&str> = code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+        members.retain(|(_, m)| said.contains(m.as_str()));
+    }
     let is_member = |n: &String| ["field_", "unknown_", "then_"].iter().any(|p| n.starts_with(p));
     // `T0` is another thing in each function that has one.
     let helper = |n: &String| n.len() < 9 && n[1..].split('_').all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));

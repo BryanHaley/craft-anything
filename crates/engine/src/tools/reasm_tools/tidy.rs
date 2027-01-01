@@ -1140,6 +1140,27 @@ pub fn with_names(text: &str, language: &Language, names: &BTreeMap<String, Stri
     replaced(text, &at)
 }
 
+/// `text` without the comments in which its writer thinks aloud about the work, or about a name
+/// made up from a number: a run of them goes as a whole.
+pub fn without_thoughts(text: &str, language: &Language) -> String {
+    const TELLS: [&str; 9] = ["decompil", "the prompt", "let's ", "but wait", "wait,", "actually,", "hmm", "looking at ", "i think "];
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let comment = |l: &str| l.trim_start().strip_prefix("//").map(|c| c.trim().to_string());
+    let thinks = |c: &str| {
+        let low = c.to_lowercase();
+        TELLS.iter().any(|t| low.contains(t)) || !made_up(c, language).is_empty()
+    };
+    let (mut out, mut k) = (String::with_capacity(text.len()), 0);
+    while k < lines.len() {
+        let run: Vec<String> = lines[k..].iter().map_while(|l| comment(l)).collect();
+        if !run.iter().any(|c| thinks(c)) {
+            out.extend(lines[k..k + run.len().max(1)].iter().copied());
+        }
+        k += run.len().max(1);
+    }
+    out
+}
+
 /// `text` with what its language had before words that `why`, a compiler's message, says it doesn't
 /// know. None when it has none of those.
 pub fn in_older_words(text: &str, language: &Language, why: &str) -> Option<String> {
@@ -2365,6 +2386,14 @@ mod tests {
         assert_eq!(rec.functions[0].symbol, "Heat");
         assert_eq!(rec.symbols["?Heat@Fire@@QAEXPAVSmoke@@@Z"], 0x1000, "the compiler's name for it too");
         assert_eq!(rec.symbols["Heat"], 0x1000, "its address no longer in its name");
+    }
+
+    #[test]
+    fn a_comment_about_the_work_goes_and_one_about_the_code_stays() {
+        let cpp = lookup::language_of("a.cpp", true).unwrap();
+        let text =
+            "// Turns it.\nvoid f()\n{\n    // Let's look at `sub_496d00`:\n    // it takes two\n    a = 1; // one\n    // Twice as fast.\n    b();\n}\n";
+        assert_eq!(without_thoughts(text, cpp), "// Turns it.\nvoid f()\n{\n    a = 1; // one\n    // Twice as fast.\n    b();\n}\n");
     }
 
     #[test]
