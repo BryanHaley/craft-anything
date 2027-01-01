@@ -44,6 +44,10 @@ pub struct CheckParams {
     /// Only run these beside the original's (0x…), exact ones too, and say what came of each.
     #[serde(default)]
     pub functions: Vec<String>,
+    /// Absolute path of a program to write: the original with every function taken from the source,
+    /// exact or not. What plays in it and not in the linked one is wrong outside the functions.
+    #[serde(default)]
+    pub joined: Option<PathBuf>,
     /// Absolute path of a program to write, linked with none of the original's code.
     #[serde(default)]
     pub link: Option<PathBuf>,
@@ -125,6 +129,17 @@ fn native_match_check(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     });
     if !each.is_empty() {
         out["each"] = Value::Object(each);
+    }
+    if let Some(at) = &p.joined {
+        if !at.is_absolute() {
+            return Err(ToolError::invalid("The program to write needs an absolute path."));
+        }
+        let (n, left) = l.joined(at)?;
+        out["joined"] = json!({
+            "program": at.display().to_string(),
+            "functions": n,
+            "still_the_original's": left.iter().map(|(e, why)| (hex(*e), why)).collect::<BTreeMap<_, _>>(),
+        });
     }
     if let Some(at) = &p.link {
         out["linked"] = linked(&l, at, false)?;

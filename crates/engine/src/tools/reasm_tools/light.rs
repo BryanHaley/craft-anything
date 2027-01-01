@@ -482,6 +482,17 @@ impl Light {
         Ok(done)
     }
 
+    /// The original with every function taken from the source, exact or not, written to `out`.
+    /// Gives how many are in it, and why others aren't.
+    pub fn joined(&self, out: &Path) -> Result<(usize, BTreeMap<u32, String>), ToolError> {
+        let made = self.all_objects()?;
+        let s = &self.split;
+        let done = deep(|| join::join(s, &s.program.image.data, &made))
+            .ok_or_else(|| ToolError::invalid("There's no room in the program for functions beside its own."))?;
+        craft_anything_platform::fs::write_atomic(out, &done.program)?;
+        Ok((done.places.len(), done.left))
+    }
+
     /// The functions' objects, for a program linked from them alone.
     pub fn all_objects(&self) -> Result<Vec<(u32, Vec<u8>)>, ToolError> {
         Ok(deep(|| self.objects(&self.now()?, None))?.into_iter().filter_map(|(e, _, o)| Some((e, o.ok()?.bytes().to_vec()))).collect())
