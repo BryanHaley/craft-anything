@@ -58,6 +58,9 @@ pub struct Options {
     /// Function ranges known to be code (start, length), such as an ELF program's unwind records:
     /// what the analysis didn't reach inside them is decoded one instruction after another.
     pub extents: Vec<(u64, u64)>,
+    /// Where a function starts for sure: nothing decoded before one runs across it, as a table read
+    /// as code may.
+    pub sure: BTreeSet<u64>,
     /// The original as the assembly files name it for `.incbin` (relative to where the assembler
     /// runs).
     pub original: String,
@@ -171,6 +174,11 @@ pub fn symbol_name(name: &str, entry: u64) -> String {
 /// The instruction starts the analysis found, by address with their lengths: every block of every
 /// function decoded from its start to its end. Where two overlap, the first wins.
 pub fn instruction_starts(img: &Image, prog: &Program, extents: &[(u64, u64)]) -> BTreeMap<u64, u8> {
+    starts_apart(img, prog, extents, &BTreeSet::new())
+}
+
+/// The same, with no instruction running across a start that's `sure`.
+fn starts_apart(img: &Image, prog: &Program, extents: &[(u64, u64)], sure: &BTreeSet<u64>) -> BTreeMap<u64, u8> {
     let mut starts: BTreeMap<u64, u8> = BTreeMap::new();
     let Some(mode) = img.mode else { return starts };
     let mut blocks: Vec<(u64, u64)> = prog.functions.values().flat_map(|f| f.blocks.iter().map(|b| (b.start, b.end))).collect();
@@ -191,11 +199,12 @@ pub fn instruction_starts(img: &Image, prog: &Program, extents: &[(u64, u64)]) -
             if insn.len == 0 || at + u64::from(insn.len) > end && !mode.delay_slots() {
                 break;
             }
-            if starts.range(at..at + u64::from(insn.len)).next().is_some_and(|(&a, _)| a != at) {
+            let next = at + u64::from(insn.len);
+            if starts.range(at..next).next().is_some_and(|(&a, _)| a != at) || sure.range(at + 1..next).next().is_some() {
                 break;
             }
             starts.entry(at).or_insert(insn.len);
-            at += u64::from(insn.len);
+            at = next;
         }
         covered_to = covered_to.max(at);
     }
@@ -676,6 +685,12 @@ impl Writer<'_> {
                     };
                     if named {
                         self.split.address_fields.insert(a + u64::from(f.offset), f.size);
+                        // `loop` and `jecxz` reach no further than a byte says, written as text too.
+                        if let gas::FieldKind::Branch { target } = f.kind
+                            && f.size == 1
+                        {
+                            self.split.ties.push((a, target));
+                        }
                     }
                 }
                 if !mode.is_x86() && (flow_target.is_some_and(|t| !inside.contains(&t)) || region_jump(mode, bytes)) {
@@ -1072,7 +1087,7 @@ pub fn split_modes(analyses: &[(&Image, &Program)], opts: &Options) -> Result<Sp
         modes.push(mode);
     }
     let mode = modes[0];
-    let all_starts: Vec<BTreeMap<u64, u8>> = analyses.iter().map(|(i, p)| instruction_starts(i, p, &opts.extents)).collect();
+    let all_starts: Vec<BTreeMap<u64, u8>> = analyses.iter().map(|(i, p)| starts_apart(i, p, &opts.extents, &opts.sure)).collect();
     // Each function entry, with the analysis that found it.
     let mut found: BTreeMap<u64, (usize, String)> = BTreeMap::new();
     for (k, (_, p)) in analyses.iter().enumerate() {
@@ -1741,6 +1756,30 @@ mod tests {
         assert_eq!(s.functions.len(), 3);
         let script = s.moved_script.unwrap_or_default();
         assert_eq!(script.matches(". += 0x10;").count(), 2, "{script}");
+    }
+
+    /// A table read as code ends where a function surely starts.
+    #[test]
+    fn nothing_runs_across_a_start_that_is_sure() {
+        // A table's last byte with the next function's first two: mov eax, imm32. Then ret.
+        let (img, prog) = analysed(vec![0xB8, 0x31, 0xC0, 0x40, 0x90, 0xC3], Mode::X32, 0x1000, &[0x1000, 0x1001], true);
+        let entries = |sure: &[u64]| -> Vec<u64> {
+            let opts = Options { original: "o".into(), sure: sure.iter().copied().collect(), ..Options::default() };
+            split(&img, &prog, &opts).unwrap_or_else(|e| panic!("{e}")).functions.iter().map(|f| f.entry).collect()
+        };
+        assert!(!entries(&[]).contains(&0x1001));
+        assert!(entries(&[0x1001]).contains(&0x1001));
+    }
+
+    /// `loope` has no longer form, so nothing goes between it and where it leads.
+    #[test]
+    fn a_loop_into_another_function_is_kept_in_reach() {
+        // f: ret. g: ret. h: loope f; ret.
+        let (img, prog) = analysed(vec![0xC3, 0xC3, 0xE1, 0xFC, 0xC3], Mode::X32, 0x1000, &[0x1000, 0x1001, 0x1002], true);
+        let facts = crate::reasm_portable::Facts { moved_at: Some((0x2000, 0x10)), moving: vec![(0x1000, 0x1005)], moved_align: 1, ..Default::default() };
+        let opts = Options { original: "o".into(), portable: Some(Portable { facts, pad: 16 }), ..Options::default() };
+        let s = split(&img, &prog, &opts).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(s.unpadded, 2, "{:?}", s.ties);
     }
 
     /// A function whose last instruction isn't a way out runs on into the next: one that ends in

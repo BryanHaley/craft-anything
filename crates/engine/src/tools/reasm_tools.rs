@@ -1125,6 +1125,7 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         v.extend(facts.names);
         v
     };
+    let mut sure = all.clone();
     for _ in 0..SEED_ROUNDS {
         let before = all.len();
         all.extend(pending.drain(..));
@@ -1133,7 +1134,9 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         // Neither knows a compiler's own tables from code: the decompiler accounts for every byte.
         if p.raw.is_none() && img.mode == Some(Mode::X32) {
             let known = prog.functions.keys().filter_map(|f| u32::try_from(*f).ok()).collect();
-            all.extend(craft_anything_decompile::split::missed(input.bytes.to_vec(), &known).into_iter().map(u64::from));
+            let missed = craft_anything_decompile::split::missed(input.bytes.to_vec(), &known);
+            sure.extend(missed.iter().map(|a| u64::from(*a)));
+            all.extend(missed.into_iter().map(u64::from));
         }
         if all.len() == before || Instant::now() >= deadline {
             break;
@@ -1192,7 +1195,7 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         };
         reasm::Portable { facts: craft_anything_analysis::reasm_portable::facts(&img, &in_code), pad: p.pad }
     });
-    let mut opts = Options { as_bytes: BTreeSet::new(), labels: true, original: ORIGINAL.into(), extents: extents.clone(), portable: portable.clone() };
+    let mut opts = Options { as_bytes: BTreeSet::new(), labels: true, original: ORIGINAL.into(), extents: extents.clone(), sure, portable: portable.clone() };
     let mut rounds = Vec::new();
     let mut identical = false;
     let mut stopped: Option<String> = None;
