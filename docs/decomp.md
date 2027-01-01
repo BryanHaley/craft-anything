@@ -208,6 +208,17 @@ No model and, unless it says so, no search. "Casts" are to an integer type.
   took an argument's place for a new variable. Beside the original's code none of it showed.
 - **Made-up inputs seldom sit on an edge.** Random numbers miss `<` for `<=`. The emulator now notes
   where each compared number came from, and runs again with just that number there.
+- **A loop used up every run.** Each round of a loop compares another number, and every one got a run
+  of its own, so nothing after the loop was tried. A lookup that could never find anything passed
+  as the same. A comparison now gets a few runs, and only one before a table gets one for each number.
+- **What a library function was given went unseen** when nothing said how much it takes. Who calls it
+  takes that off the stack after, which says it.
+- **"It can't be told" isn't "it's the same".** A function that made-up inputs don't get far into
+  kept a rewrite that matched less. It had put a list's first item and a zero in one variable, and
+  only a 119,517-frame recording showed it. Where running it can't tell, a rewrite now has to match
+  as much as before.
+- **The text that was graded, not the one that came.** A rewrite was mended, graded and then kept as
+  it was before the mending, in words the compiler doesn't have.
 - **One emulator for each thread.** On Windows an emulator handles the faults of the whole process.
   Closing one while another thread is in its handler overflows the stack.
 

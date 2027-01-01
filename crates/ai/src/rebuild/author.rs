@@ -63,6 +63,8 @@ struct Taken {
     graded: Graded,
     /// Why it's kept though it matches less.
     lower: Option<String>,
+    /// What matched of it before another wording was found.
+    reworded: Option<u64>,
 }
 
 /// What came of a text.
@@ -132,7 +134,7 @@ fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Cam
     if !apart && (text.trim() == r.text.trim() || !better(&reads(r, &text), &reads(r, &r.text))) {
         return Ok(Came::No);
     }
-    Ok(Came::Kept(Taken { text, graded, lower: None }))
+    Ok(Came::Kept(Taken { text, graded, lower: None, reworded: None }))
 }
 
 /// Other wordings of a text that does the same and matches less, until it matches as much as
@@ -168,7 +170,12 @@ fn reworded(l: &Light, now: &Now, r: &Rough, was: &Was, from: &Graded, text: &st
     let code = run.code?;
     let graded = l.grade_these(now, &[was.as_tried(r.entry, &code)]).ok()?.pop()?.ok()?;
     let enough = if before.exact { graded.exact } else { graded.matched >= before.matched };
-    (enough && (was.apart.contains(&r.entry) || better(&reads(r, &code), &reads(r, &r.text)))).then_some(Taken { text: code, graded, lower: None })
+    (enough && (was.apart.contains(&r.entry) || better(&reads(r, &code), &reads(r, &r.text)))).then_some(Taken {
+        text: code,
+        graded,
+        lower: None,
+        reworded: Some(from.matched),
+    })
 }
 
 /// What a request to write functions again shows.
@@ -377,7 +384,7 @@ impl Worker {
                         "{} of {} instructions, {} before: it does the same with {} casts for {}, {} jumps for {} and {} made-up names for {}, and no wording tried matched more",
                         g.matched, g.out_of, before.matched, new.casts, old.casts, new.jumps, old.jumps, new.made_up_names, old.made_up_names
                     );
-                    taken.insert(r.entry, Taken { text: text.clone(), graded: g.clone(), lower: Some(why) });
+                    taken.insert(r.entry, Taken { text: text.clone(), graded: g.clone(), lower: Some(why), reworded: None });
                 }
             }
             // Names for the variables that are left change nothing the compiler makes.
@@ -399,13 +406,13 @@ impl Worker {
                     let (Some(names), Some((_, old)), Some(l2)) = (given.get(&r.entry), texts.get(&r.entry), language(r)) else { continue };
                     let text = tidy::with_names(old, l2, names);
                     let Some(Ok(g)) = l.grade_these(&now, &[was.as_tried(r.entry, &text)])?.pop() else { continue };
-                    let (before, lower) = match taken.get(&r.entry) {
-                        Some(t) => (t.graded.print.clone(), t.lower.clone()),
-                        None => (was.graded[&r.entry].print.clone(), None),
+                    let (before, lower, reworded) = match taken.get(&r.entry) {
+                        Some(t) => (t.graded.print.clone(), t.lower.clone(), t.reworded),
+                        None => (was.graded[&r.entry].print.clone(), None, None),
                     };
                     if g.print == before && text != *old {
                         let lower = lower.or_else(|| reasons.get(&key(r.entry)).cloned());
-                        taken.insert(r.entry, Taken { text, graded: g, lower });
+                        taken.insert(r.entry, Taken { text, graded: g, lower, reworded });
                     }
                 }
             }
@@ -433,7 +440,10 @@ impl Worker {
                     b.map_or(0, |b| b.matched),
                     b.map_or(0, |b| b.out_of),
                     count(&r.text),
-                    now.map_or("as it was".to_string(), |t| format!("{} matched, {}", t.graded.matched, count(&t.text)))
+                    now.map_or("as it was".to_string(), |t| {
+                        let by = t.reworded.map_or(String::new(), |n| format!(" ({n} before another wording)"));
+                        format!("{} matched{by}, {}", t.graded.matched, count(&t.text))
+                    })
                 ));
                 let Some(t) = taken.get(&r.entry) else { continue };
                 if was.apart.contains(&r.entry) {
