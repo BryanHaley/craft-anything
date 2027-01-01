@@ -92,6 +92,8 @@ struct State {
     tiny: BTreeSet<u32>,
     /// What each comparison would take to come out just at its edge, by where it is.
     edges: BTreeMap<(u32, u32), Put>,
+    /// Those of them before a table, each of whose numbers goes elsewhere.
+    tables: BTreeSet<u32>,
 }
 
 /// What a run needs to know of the program.
@@ -351,6 +353,8 @@ fn thread(uc: &mut Emulator<'_>, i: &Instruction) {
 
 /// The most cases of a table that are each tried.
 const CASES: u32 = 40;
+/// Numbers a comparison is tried at: one in a loop has another each time round, and they're no news.
+const EACH: u32 = 4;
 
 /// Whether what's at `at` goes elsewhere for a number above what it was held against, as before a table.
 fn above(uc: &Emulator<'_>, at: u32) -> bool {
@@ -426,6 +430,9 @@ fn note(uc: &mut Emulator<'_>, i: &Instruction) {
                 // Each of a table's cases is its own.
                 let cases =
                     matches!(i.op1_kind(), OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate32) && p.2 <= CASES && above(uc, i.next_ip32());
+                if cases {
+                    uc.get_data_mut().tables.insert(i.ip32());
+                }
                 for n in if cases { 0..=p.2 } else { p.2..=p.2 } {
                     uc.get_data_mut().edges.entry((i.ip32(), n)).or_insert((p.0, p.1, n));
                 }
@@ -650,6 +657,7 @@ struct Outcome {
     kept: [u32; 4],
     pages: BTreeMap<u32, Vec<u8>>,
     edges: BTreeMap<(u32, u32), Put>,
+    tables: BTreeSet<u32>,
     tiny: BTreeSet<u32>,
     /// The instructions that were run.
     code: Vec<u32>,
@@ -708,6 +716,7 @@ fn run(
         steps: 0,
         from: HashMap::new(),
         edges: BTreeMap::new(),
+        tables: BTreeSet::new(),
         top: None,
         tiny: BTreeSet::new(),
     };
@@ -816,6 +825,7 @@ fn ran(uc: &mut Emulator<'static>, known: &Arc<Known>, (entry, start): (u32, u32
     let tiny = std::mem::take(&mut d.tiny);
     let code = d.code.keys().copied().collect();
     let (over, steps, calls, wrong, edges) = (d.over, d.steps, std::mem::take(&mut d.calls), d.wrong.take(), std::mem::take(&mut d.edges));
+    let tables = std::mem::take(&mut d.tables);
     watched.extend(d.lazy.iter().copied().filter(|p| *p != 0));
     let pages = watched.into_iter().filter_map(|p| Some((p, uc.mem_read_as_vec(u64::from(p), PAGE as usize).ok()?))).collect();
     let mut st = [0u8; 10];
@@ -834,6 +844,7 @@ fn ran(uc: &mut Emulator<'static>, known: &Arc<Known>, (entry, start): (u32, u32
         kept: if over { [0; 4] } else { std::array::from_fn(|k| now[k] ^ kept[k]) },
         pages,
         edges,
+        tables,
         tiny,
         code,
     })
@@ -894,6 +905,7 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
     let (mut doubt, mut ran) = (None, 0);
     let mut tries: Vec<(u32, Vec<Put>)> = (0..TRIALS).map(|t| (t, Vec::new())).collect();
     let mut seen: BTreeMap<(u32, u32, usize), u32> = BTreeMap::new();
+    let mut tried: BTreeMap<(u32, usize), u32> = BTreeMap::new();
     let mut reached: BTreeSet<u32> = BTreeSet::new();
     let mut turns: BTreeMap<u32, usize> = BTreeMap::new();
     let mut next = 0;
@@ -918,8 +930,10 @@ pub fn compare(s: &Split, known: &Arc<Known>, m: &Made) -> (Verdict, u32, String
         for (at, put) in &x.edges {
             // With others already so, it's another matter.
             let n = seen.entry((at.0, at.1, puts.len().min(2))).or_default();
-            if *n < 2 && tries.len() < RUNS && !puts.contains(put) {
+            let all = tried.entry((at.0, puts.len().min(2))).or_default();
+            if *n < 2 && (*all < EACH || x.tables.contains(&at.0)) && tries.len() < RUNS && !puts.contains(put) {
                 *n += 1;
+                *all += 1;
                 tries.push((trial, puts.iter().copied().chain([*put]).collect()));
             }
         }

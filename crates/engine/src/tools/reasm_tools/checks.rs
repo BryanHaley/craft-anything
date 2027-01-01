@@ -41,6 +41,9 @@ pub struct CheckParams {
     /// Run each function that isn't exact beside the original's (default true).
     #[serde(default = "yes")]
     pub beside: bool,
+    /// Only run these beside the original's (0x…), exact ones too, and say what came of each.
+    #[serde(default)]
+    pub functions: Vec<String>,
     /// Absolute path of a program to write, linked with none of the original's code.
     #[serde(default)]
     pub link: Option<PathBuf>,
@@ -78,9 +81,18 @@ fn native_match_check(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let mut different: Vec<Value> = Vec::new();
     let mut ran = BTreeMap::new();
     let mut not: Vec<Value> = Vec::new();
+    let asked: Vec<u64> = p
+        .functions
+        .iter()
+        .map(|f| u64::from_str_radix(f.trim().trim_start_matches("0x"), 16).map_err(|_| ToolError::invalid(format!("{f:?} isn't an address (0x…)"))))
+        .collect::<Result<_, _>>()?;
+    let mut each = serde_json::Map::new();
     if p.beside {
-        let open: BTreeSet<u64> = graded.keys().filter(|e| !exact.contains(e)).copied().collect();
+        let open: BTreeSet<u64> = graded.keys().filter(|e| if asked.is_empty() { !exact.contains(e) } else { asked.contains(e) }).copied().collect();
         for (e, (v, why)) in l.behaves(&open)? {
+            if !asked.is_empty() {
+                each.insert(format!("{e:#x}"), json!([said(v), why]));
+            }
             *ran.entry(said(v)).or_insert(0usize) += 1;
             if v == Verdict::Unknown {
                 not.push(
@@ -111,6 +123,9 @@ fn native_match_check(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         "reads": all,
         "files": files,
     });
+    if !each.is_empty() {
+        out["each"] = Value::Object(each);
+    }
     if let Some(at) = &p.link {
         out["linked"] = linked(&l, at, false)?;
     }

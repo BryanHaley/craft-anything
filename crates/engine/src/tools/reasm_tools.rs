@@ -66,6 +66,7 @@ pub mod headers;
 pub(crate) mod hybrid;
 mod inlined;
 pub mod inside;
+pub mod jumps;
 pub mod layouts;
 mod library;
 pub mod light;

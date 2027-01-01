@@ -952,12 +952,13 @@ impl Worker {
             }
             s.readable = true;
             s.sessions.clear();
+            let jumps = self.jumps(split, &l, s)?;
             if !std::mem::replace(&mut s.named_again, true) && unnamed(&folder).iter().any(|u| s.works_on(u.entry)) {
                 s.named = false;
             }
             // Whether they're the same compiled as anyone who builds the source will.
             let whole = if movable && s.only.is_empty() { self.whole_files(&folder)? } else { String::new() };
-            return Ok(Some(format!("{}: every file has been written again as far as it could be{whole}", split.module)));
+            return Ok(Some(format!("{}: every file has been written again as far as it could be, and {jumps}{whole}", split.module)));
         }
         Ok(None)
     }
@@ -1374,6 +1375,17 @@ impl Worker {
         }
         self.stop.check()?;
         Ok(format!("{}: {} of {} functions say the same more plainly: {after} casts, {before} before", split.module, new.len(), all.len()))
+    }
+
+    /// The jumps that are left said as a person would, without a model.
+    fn jumps(&self, split: &Split, l: &light::Light, s: &Stages) -> Result<String, ToolError> {
+        let all: Vec<st::Rough> = st::written(&split.folder).into_iter().filter(|r| s.works_on(r.entry) && !s.own_copies.contains(&key(r.entry))).collect();
+        let new = craft_anything_engine::tools::reasm_tools::jumps::fewer(l, &l.now()?, &all, &|| self.stop.is_cancelled())?;
+        let count = |t: &str| t.matches("goto ").count();
+        let before: usize = all.iter().map(|r| count(&r.text)).sum();
+        let after: usize = all.iter().map(|r| count(new.get(&r.entry).unwrap_or(&r.text))).sum();
+        craft_anything_engine::tools::reasm_tools::agree::write_all(&all.iter().collect::<Vec<_>>(), &new)?;
+        Ok(format!("{after} jumps to labels are left of {before}"))
     }
 
     /// A round of names: the models each name the things in a few functions, and what they give is

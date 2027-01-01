@@ -69,7 +69,7 @@ struct Taken {
 enum Came {
     Kept(Taken),
     /// It does the same and matches less.
-    Less(Graded),
+    Less(String, Graded),
     /// It isn't better, so what was there stays.
     No,
     /// What the model is told.
@@ -89,6 +89,11 @@ fn better(new: &Reads, old: &Reads) -> bool {
     new.cost() < old.cost() || new.cost() == old.cost() && new.lines < old.lines
 }
 
+/// Whether so much less matches that how near it was said more than how it reads now.
+fn falls_far(new: &Graded, before: &Graded) -> bool {
+    before.exact && !new.exact || before.matched.saturating_sub(new.matched) * 10 > before.out_of
+}
+
 /// One function's new text, judged.
 fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Came, ToolError> {
     let (Some(before), one) = (was.graded.get(&r.entry), [was.as_tried(r.entry, &text)]) else { return Ok(Came::No) };
@@ -102,7 +107,7 @@ fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Cam
     if !(same || graded.exact) {
         if before.exact {
             // Whatever it does, one that matched goes on matching.
-            return Ok(Came::Less(graded));
+            return Ok(Came::Less(text, graded));
         }
         let behaves = l.these_behave(now, &one)?;
         let (v, why) = behaves.get(&r.entry).cloned().unwrap_or((Verdict::Unknown, String::new()));
@@ -112,7 +117,7 @@ fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Cam
             return Ok(Came::Wrong(format!("{} doesn't do what the original does ({why})", r.symbol)));
         }
         if graded.matched < before.matched {
-            return Ok(Came::Less(graded));
+            return Ok(Came::Less(text, graded));
         }
     }
     // The same code, or no worse: what decides is how it reads.
@@ -326,7 +331,7 @@ impl Worker {
                             taken.insert(r.entry, t);
                         }
                         Came::No => _ = open.remove(&r.entry),
-                        Came::Less(g) => {
+                        Came::Less(text, g) => {
                             let before = &was.graded[&r.entry];
                             let better = less.get(&r.entry).is_none_or(|(_, b)| g.matched > b.matched);
                             if before.exact {
@@ -334,11 +339,16 @@ impl Worker {
                                     "{} compiled to exactly the original's instructions and no longer does ({} of {} now): say it in a way nearer to how it was, with what reads better kept",
                                     r.symbol, g.matched, g.out_of
                                 ));
+                            } else if falls_far(&g, before) {
+                                wrong.push(format!(
+                                    "{} had {} of the original's {} instructions and has {} now: say it in a way nearer to how it was, with what reads better kept",
+                                    r.symbol, before.matched, before.out_of, g.matched
+                                ));
                             } else {
                                 open.remove(&r.entry);
                             }
                             if better {
-                                less.insert(r.entry, (text.clone(), g));
+                                less.insert(r.entry, (text, g));
                             }
                         }
                         Came::Wrong(why) => wrong.push(why),
@@ -355,7 +365,7 @@ impl Worker {
                 }
                 if let Some(t) = reworded(l, &now, r, &was, g, text, &|| cancel.is_cancelled()) {
                     taken.insert(r.entry, t);
-                } else if !before.exact {
+                } else if !falls_far(g, before) {
                     let why = format!(
                         "{} of {} instructions, {} before: it does the same with {} casts for {}, {} jumps for {} and {} made-up names for {}, and no wording tried matched more",
                         g.matched, g.out_of, before.matched, new.casts, old.casts, new.jumps, old.jumps, new.made_up_names, old.made_up_names

@@ -61,6 +61,8 @@ struct Places {
     /// Constructors and destructors, by their class: what they take may be written otherwise now.
     of_class: HashMap<(String, char), u32>,
     functions: HashMap<String, u32>,
+    /// Where each name is, whatever its class and types, if that is one place.
+    only: HashMap<String, Option<u32>>,
 }
 
 impl Places {
@@ -81,7 +83,18 @@ impl Places {
                 Some((name.rsplit("::").next()?.to_string(), short(f.entry)?))
             })
             .collect();
-        Self { names, of_class, functions }
+        let mut only: HashMap<String, Option<u32>> = HashMap::new();
+        for (n, a) in &names {
+            let Some(own) = Self::own_name(n) else { continue };
+            only.entry(own.to_string()).and_modify(|x| *x = x.filter(|x| x == a)).or_insert(Some(*a));
+        }
+        Self { names, of_class, functions, only }
+    }
+
+    /// What a name is without its class and its types, where a person gave it.
+    fn own_name(name: &str) -> Option<&str> {
+        let own = name.strip_prefix('?').unwrap_or(name).split('@').next()?;
+        (!own.is_empty() && !own.starts_with('?')).then_some(own)
     }
 
     /// The class a constructor's or a destructor's name says, and which it is.
@@ -107,6 +120,8 @@ impl Places {
             .copied()
             .or_else(class)
             .or_else(member)
+            // Said with other types than it was first: by what it's called, where that's one place.
+            .or_else(|| self.only.get(Self::own_name(name).filter(|_| name.starts_with('?'))?).copied().flatten())
             .or_else(|| if name.starts_with('?') { None } else { self.functions.get(plain).or_else(|| self.names.get(plain)).copied() })
     }
 }
@@ -511,4 +526,21 @@ fn print_of(c: &Compiled) -> String {
         });
     }
     sha256_hex([code, said.into_bytes()].concat().as_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_other_types_is_the_one_place_its_called_that() {
+        let rec: Record = serde_json::from_value(serde_json::json!({
+            "version": 1, "compiler": {"family": "msvc", "program": "cl", "runs_in": "host"}, "flags": [], "flags_from": "", "functions": [],
+            "symbols": {"?Make@@YAHH@Z": 4096, "Make": 4096, "?Draw@Fire@@QAEXXZ": 8192, "?Draw@Hose@@QAEXXZ": 12288}
+        }))
+        .unwrap();
+        let places = Places::of(&rec);
+        assert_eq!(places.find("?Make@@YAPAHH@Z"), Some(4096));
+        assert_eq!(places.find("?Draw@Truck@@QAEXXZ"), None, "two are called that");
+    }
 }
