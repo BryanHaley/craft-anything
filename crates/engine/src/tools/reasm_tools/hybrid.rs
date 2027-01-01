@@ -1606,6 +1606,61 @@ impl Declared {
         self.reached(text).into_iter().map(|k| self.items[k].as_str()).collect::<Vec<_>>().join("\n")
     }
 
+    /// What someone who reads `text` needs of them, in at most so many bytes: what it names, and
+    /// what the members it uses are, nearest first. Member functions it doesn't call are left out.
+    pub(super) fn shown_for(&self, text: &str, most: usize) -> String {
+        let words = words_of(text);
+        let mut out: BTreeMap<usize, String> = BTreeMap::new();
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        let (mut level, mut bytes) = (self.used_in(text), 0);
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for k in std::mem::take(&mut level) {
+                let item = &self.items[k];
+                // That there is such a type is plain from its use.
+                if !seen.insert(k) || !item.contains(['{', '(', '=']) && item.split_whitespace().count() == 2 {
+                    continue;
+                }
+                let (said, reaches) = self.said_of(item, &words);
+                if bytes + said.len() > most {
+                    continue;
+                }
+                bytes += said.len() + 1;
+                out.insert(k, said);
+                next.extend(reaches);
+            }
+            level = next;
+        }
+        out.into_values().collect::<Vec<_>>().join("\n")
+    }
+
+    /// A declaration without the member functions `words` don't name, and the declarations that
+    /// the members they do name use.
+    fn said_of(&self, item: &str, words: &BTreeSet<&str>) -> (String, Vec<usize>) {
+        let (mut said, mut reaches) = (String::new(), Vec::new());
+        let whole = !item.contains('{');
+        for (i, line) in item.lines().enumerate() {
+            let called = line
+                .trim_end()
+                .strip_suffix(");")
+                .and_then(|l| l.split('(').next())
+                .and_then(|l| l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next_back());
+            if let Some(f) = called
+                && !whole
+                && i > 0
+                && !words.contains(f)
+            {
+                continue;
+            }
+            said.push_str(line);
+            said.push('\n');
+            if whole || i == 0 || words_of(line).into_iter().any(|w| words.contains(w) && !self.named.contains_key(w)) {
+                reaches.extend(self.used_in(line));
+            }
+        }
+        (said.trim_end().to_string(), reaches)
+    }
+
     fn reached(&self, text: &str) -> BTreeSet<usize> {
         let mut seen: BTreeSet<usize> = BTreeSet::new();
         let mut todo = self.used_in(text);
@@ -3271,6 +3326,21 @@ mod tests {
         };
         assert!(ask(json!({"index": 0, "rebuild_offset": 0})).is_some_and(|w| w.contains("ido")));
         assert_eq!(ask(Value::Null), None);
+    }
+
+    /// Who reads a function is shown the types it reaches, however many more the program has.
+    #[test]
+    fn what_a_function_reaches_is_shown_before_what_it_doesnt() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        let other: String = (0..200).map(|k| format!("struct A{k} {{\n    A{}* next;\n    int heat;\n}};\n", (k + 1) % 200)).collect();
+        let header = format!(
+            "struct Hose;\n{other}struct Hose {{\n    A0* first;\n    Truck truck;\n    void Spray(int);\n    void Coil(int);\n}};\nstruct Truck {{\n    int wheels;\n}};\n"
+        );
+        std::fs::write(d.path().join(super::super::small_model::HEADER), header).unwrap();
+        let shown = Declared::open(d.path()).shown_for("void Hose::Spray(int n) { truck.wheels = n; }", 400);
+        assert!(shown.contains("int wheels;") && shown.contains("void Spray(int);"), "{shown}");
+        assert!(!shown.contains("Coil") && !shown.contains("struct A7 ") && shown.len() <= 400, "{shown}");
     }
 
     /// A shared header's names go to objcopy in a file, as they can be more than a command line

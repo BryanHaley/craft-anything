@@ -162,7 +162,7 @@ fn writing_text(file: &str, parts: &[&Rough], now: &Now) -> String {
     let (name, fence) = parts.first().map(|r| fence_of(&r.source)).unwrap_or(("source", ""));
     format!(
         "What the program declares that these functions use:\n```{fence}\n{}\n```\n\nFunctions of {file}, in {name}, in the file's order:\n```{fence}\n{}\n```\n\nWrite them as their author would have:\n- Reach memory through the types' members, indexes and functions, never through an address worked out from a number. Leave out every cast the declarations make needless.\n- Write loops, conditions and early returns in place of jumps to labels, and a condition the way it's thought of.\n- Leave out variables that only carry a value to its one use, and give each that stays, and each parameter, a name that says what it holds (a1, i3 and o2 are made up). Give a number that means something its meaning (a character as 'a', a mask in hexadecimal, a fraction as one).\n- A short comment above a function whose name doesn't say all it does; inside, only where the code can't show why.\nKeep each function's name, its parameters' types and what it returns, the order things happen in and the order of the functions. Use only what is declared. One that reads well already comes back as it is. Answer with every function, whole, in one ```{fence} block, and nothing else in it.",
-        smm::cut(&now.declared(&all), NAMING_BYTES),
+        now.shown_for(&all, NAMING_BYTES),
         all.trim()
     )
 }

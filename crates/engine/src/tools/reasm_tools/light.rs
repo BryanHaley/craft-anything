@@ -149,6 +149,11 @@ impl Now {
     pub fn declared(&self, text: &str) -> String {
         self.declared.used_by(text)
     }
+
+    /// What someone who reads `text` needs of the declarations, in at most so many bytes.
+    pub fn shown_for(&self, text: &str, most: usize) -> String {
+        self.declared.shown_for(text, most)
+    }
 }
 
 impl Light {

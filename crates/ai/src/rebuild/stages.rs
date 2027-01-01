@@ -1398,7 +1398,7 @@ impl Worker {
             let new: Vec<String> = asked_for(u, &shared).into_iter().filter(|n| !asked.contains(n)).collect();
             let other = jobs.last().and_then(|j| j.of.last()).is_some_and(|l| l.file != u.file && l.file.starts_with("src/"));
             let many = jobs.last().is_some_and(|j| j.asked.len() + new.len() > NAMED_AT_ONCE);
-            if other || many || size.saturating_add(u.source.len()) > NAMING_AT_ONCE {
+            if other || many || size.saturating_add(source_shown(&u.source).len()) > NAMING_AT_ONCE {
                 if jobs.len() >= (1 + small.workers.len()) * NAMING_EACH {
                     break;
                 }
@@ -1409,7 +1409,7 @@ impl Worker {
             *s.sessions.entry(key(u.entry)).or_default() += 1;
             asked.extend(new.iter().cloned());
             if let Some(j) = jobs.last_mut().filter(|_| !new.is_empty()) {
-                size += u.source.len().min(SOURCE_BYTES);
+                size += source_shown(&u.source).len();
                 j.of.push(u);
                 j.asked.extend(new);
             }
@@ -1654,6 +1654,27 @@ fn asked_for(u: &st::Unnamed, shared: &str) -> Vec<String> {
         .collect()
 }
 
+/// A function and the declarations its file has, without those that only say there's such a type.
+/// Where not all of it fits, the function is what stays.
+fn source_shown(source: &str) -> String {
+    use craft_anything_engine::tools::reasm_tools::small_model::{Kind, items};
+    let all = items(source);
+    let Some(first) = all.iter().find(|i| i.kind == Kind::Definition) else { return smm::cut(source, SOURCE_BYTES).to_string() };
+    let function = smm::cut(source[first.start..].trim(), SOURCE_BYTES).to_string();
+    let mut room = SOURCE_BYTES.saturating_sub(function.len());
+    let mut before: Vec<&str> = Vec::new();
+    // The nearest to it are the calls it makes and the data it uses.
+    for i in all.iter().rev().filter(|i| i.start < first.start && !i.key.starts_with("fwd ")) {
+        let text = source[i.start..i.end].trim();
+        if text.len() < room {
+            room -= text.len() + 1;
+            before.push(text);
+        }
+    }
+    before.reverse();
+    format!("{}\n{function}", before.join("\n"))
+}
+
 /// What a naming request shows: a few functions whole, and what's in the types they use.
 fn naming_text(module: &str, job: &Naming<'_>, shared: &str) -> String {
     let types_of: BTreeSet<&str> = job.asked.iter().map(|n| n.split('.').next().unwrap_or(n)).collect();
@@ -1664,7 +1685,7 @@ fn naming_text(module: &str, job: &Naming<'_>, shared: &str) -> String {
         .flat_map(|i| shared[i.start..i.end].lines().filter(|l| !l.trim_end().ends_with(");")))
         .map(|l| format!("{l}\n"))
         .collect();
-    let functions: String = job.of.iter().map(|u| format!("\n{}\n", smm::cut(&u.source, SOURCE_BYTES))).collect();
+    let functions: String = job.of.iter().map(|u| format!("\n{}\n", source_shown(&u.source))).collect();
     let file = job.of.first().map(|u| u.file.as_str()).filter(|f| tidy::is_made_up_file(f));
     let last = match file {
         Some(f) => {

@@ -2279,6 +2279,11 @@ impl<'a> Printer<'a> {
         self.l.visual && self.p.visual && !self.p.object
     }
 
+    /// Whether a pointer and a number are as big, so that one reads through the other by words.
+    fn by_words(&self) -> bool {
+        self.linked() || !self.l.visual && !self.l.wide && !self.l.short
+    }
+
     /// What a function gives a pointer to, where that's written.
     fn gives(&self, at: u32, t: Ty) -> Option<usize> {
         self.t.given(at).filter(|_| (self.l.wide || self.linked()) && t.size() == self.l.word().size() && !t.is_float() && !matches!(t, Ty::Class(..)))
@@ -3008,7 +3013,7 @@ impl<'a> Printer<'a> {
     fn pointer_in<'s>(&self, e: &Expr, s: &'s str) -> Option<&'s str> {
         // A fraction made a whole number is no pointer.
         let whole = |x: &Expr| !self.ty(x).is_float() && !matches!(self.ty(x), Ty::Int(8, _));
-        let fits = self.l.visual && whole(e) && !matches!(e, Expr::Cast(_, x) if !whole(x));
+        let fits = (self.l.visual || self.by_words()) && whole(e) && !matches!(e, Expr::Cast(_, x) if !whole(x));
         without_int(s).filter(|_| fits)
     }
 
@@ -3040,7 +3045,7 @@ impl<'a> Printer<'a> {
             Some((s, own, None)) if own == t => s,
             Some((s, ..)) => format!("*({} *)&{s}", self.l.name(t)),
             None if self.l.short => self.at_short(t, a),
-            None if self.linked()
+            None if self.by_words()
                 && let Some(s) = self.counted_off(t, a) =>
             {
                 s
@@ -3052,10 +3057,12 @@ impl<'a> Printer<'a> {
 
     /// Memory so many of its own size from where a pointer points.
     fn counted_off(&self, t: Ty, a: &Expr) -> Option<String> {
-        let Expr::Bin(Bin::Add, x, n) = a else { return None };
+        let Expr::Bin(o @ (Bin::Add | Bin::Sub), x, n) = a else { return None };
         let size = i64::from(t.size());
         let index = match &**n {
-            Expr::Num(n, _) if *n > 0 && n % size == 0 => (n / size).to_string(),
+            Expr::Num(n, _) if *o == Bin::Sub && !self.l.visual && *n > 0 && n % size == 0 => (-n / size).to_string(),
+            _ if *o == Bin::Sub => return None,
+            Expr::Num(n, _) if (*n > 0 || !self.l.visual) && *n != 0 && n % size == 0 => (n / size).to_string(),
             Expr::Bin(Bin::Mul, i, n) if **n == Expr::num(size) && self.ty(i).size() == 4 => self.e(i, 0),
             Expr::Bin(Bin::Shl, i, n) if matches!(**n, Expr::Num(n @ 0..31, _) if 1i64 << n == size) && self.ty(i).size() == 4 => self.e(i, 0),
             _ => return None,
@@ -3246,11 +3253,12 @@ impl<'a> Printer<'a> {
                 if self.l.short && matches!(o, Bin::Shl | Bin::Shr) && ta.size() == 8 && **b == Expr::num(32) {
                     return wrap(format!("{} {} 16", self.e(a, r), o.text()), r);
                 }
-                if self.l.visual && matches!(o, Bin::Eq | Bin::Ne) {
+                if (self.l.visual || self.by_words()) && matches!(o, Bin::Eq | Bin::Ne) {
                     let (x, y) = (self.tight(a), self.tight(b));
                     match (self.pointer_in(a, &x), self.pointer_in(b, &y)) {
                         (Some(x), None) if y == "0" => return wrap(format!("{x} {} 0", o.text()), r),
-                        (Some(x), Some(y)) => {
+                        // Which of two a compiler takes first can hang on their being pointers.
+                        (Some(x), Some(y)) if self.l.visual => {
                             let same = self.pointer_type(a).is_some_and(|t| Some(t) == self.pointer_type(b));
                             return wrap(format!("{x} {} {}{y}", o.text(), if same { "" } else { "(void *)" }), r);
                         }
@@ -3330,7 +3338,8 @@ impl<'a> Printer<'a> {
                     && !matches!(**p, Expr::Global(_) | Expr::Local(..))
                 {
                     let s = self.at(*t, p);
-                    found = Some(!s.starts_with('*') || s.contains('&'));
+                    let words = s.starts_with("((") && s.ends_with(']');
+                    found = Some(!s.starts_with('*') && !words || s.contains('&'));
                 }
             });
             found
