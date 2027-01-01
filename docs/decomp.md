@@ -172,8 +172,36 @@ No model and, unless it says so, no search. "Casts" are to an integer type.
 - FDNYFirefighter.exe with nothing of the original's code in it, linked by the toolchain's linker,
   plays all 12 recordings to the end, the longest 119,517 frames.
 - No recording reaches 1,907 of its 3,606 functions.
-- Of 19 mistakes planted one at a time, the checks catch 18. The one missed is in a function that
+- Of 19 mistakes planted one at a time, the checks caught 18. Since comparisons after a loop and what
+  library functions are given are looked at too, they caught 11 of 11 others. The one missed was in a function that
   made-up inputs seldom get far into.
+
+### Ten source files, from drafts to source, with nobody helping
+
+Ten of FDNYFirefighter.exe's source files, 253 functions, through the readable steps with one small
+local model (qwen3.8-flash-next). Before is the draft after its search.
+
+| | before | after | wanted |
+|---|---|---|---|
+| Exact functions in the program | 2,683 | 2,684, none lost | none lost |
+| Casts to integer types in the ten files | 1,950 | 1,896 | about 284 |
+| Jumps to labels in them | 50 | 30, in 15 functions | 0 |
+| Made-up names of functions, globals, classes and members in their code | nearly all | 0 | 0 |
+| Others made up: variables, and types that stand in for a piece of code | over 1,000 uses | about 12 variables, 30 types | 0 |
+| Recordings played to the end, linked with nothing of the original | 12 of 12 | 12 of 12 | all |
+| Recordings played to the end, in the original's place | | 12 of 12 | all |
+
+- 36 functions match less than they did, each with its reason recorded. In the last run another wording
+  won back what 6 rewrites had lost, and found nothing for 13.
+- In the original's place, 3,619 of 3,629 functions are ours. Two are left out as the recorder patches
+  calls inside them, five have a table or an import that isn't found, and three have no room for a jump.
+- **Casts are far from what was wanted.** Most come from declarations that are wrong, which no wording
+  mends: the string class's inline copies and releases are written out in every caller, strings are
+  passed by value as helper types, and members are reached at a number from `this`. The decompiler has
+  to know these as calls before a model sees them.
+- The jumps left are ones whose other wordings match less, or can't be told to do the same.
+- It took several runs. The first ones finished didn't play: six rewrites were wrong and had passed
+  (see below). Each became a rule, and the run was made again from the start.
 
 ## What it cost to learn
 
