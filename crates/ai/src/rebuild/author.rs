@@ -45,7 +45,6 @@ const WRITING: &str = "You make the source of a program that was rebuilt from it
 /// How the functions were before.
 struct Was {
     graded: BTreeMap<u64, Graded>,
-    behaved: BTreeMap<u64, Verdict>,
     /// Functions that still have declarations of their own, in place of the program's.
     apart: BTreeSet<u64>,
 }
@@ -114,16 +113,13 @@ fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Cam
         }
         let behaves = l.these_behave(now, &one)?;
         let (v, why) = behaves.get(&r.entry).cloned().unwrap_or((Verdict::Unknown, String::new()));
-        let fine = v == Verdict::Same || v == Verdict::Doubt && was.behaved.get(&r.entry).is_some_and(|b| matches!(b, Verdict::Doubt | Verdict::Different));
-        if !fine {
-            let why = if why.is_empty() { "it can't be told whether it does the same".to_string() } else { why };
-            return Ok(Came::Wrong(format!("{} doesn't do what the original does ({why})", r.symbol)));
-        }
-        if v == Verdict::Doubt && graded.matched < before.matched {
-            // Where running it doesn't tell, how near it is to the original is all that does.
+        // Where running it doesn't tell, only the same code is known to do the same: one that matched
+        // more than before was wrong all the same.
+        if v != Verdict::Same {
+            let why = if why.is_empty() { "nothing shows whether it does".to_string() } else { why };
             return Ok(Came::Wrong(format!(
-                "{} can't be told to do what the original does ({why}), and {} of its instructions match for {} before: say it in a way nearer to how it was",
-                r.symbol, graded.matched, before.matched
+                "{} can't be taken to do what the original does ({why}): say it nearer to how it was, changing only what the compiler makes the same code of",
+                r.symbol
             )));
         }
         if graded.matched < before.matched {
@@ -291,9 +287,8 @@ impl Worker {
         let now = l.now()?;
         let graded: BTreeMap<u64, Graded> = l.grade()?.into_iter().filter_map(|(e, g)| Some((e, g.ok()?))).collect();
         let which: BTreeSet<u64> = jobs.iter().flatten().map(|r| r.entry).collect();
-        let behaved = l.behaves(&which)?.into_iter().map(|(e, v)| (e, v.0)).collect();
         // One that can't do with what's shared is written again with its own.
-        let mut was = Was { graded, behaved, apart: which.iter().filter(|e| s.own_copies.contains(&key(**e))).copied().collect() };
+        let mut was = Was { graded, apart: which.iter().filter(|e| s.own_copies.contains(&key(**e))).copied().collect() };
         let own: Vec<&&Rough> = jobs.iter().flatten().filter(|r| was.apart.contains(&r.entry)).collect();
         let tried: Vec<(u64, String)> = own.iter().map(|r| was.as_tried(r.entry, &r.text)).collect();
         let can: BTreeSet<u64> = own.iter().zip(l.grade_these(&now, &tried)?).filter(|(_, g)| g.is_ok()).map(|(r, _)| r.entry).collect();

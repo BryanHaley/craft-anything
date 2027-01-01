@@ -215,8 +215,9 @@ No model and, unless it says so, no search. "Casts" are to an integer type.
   takes that off the stack after, which says it.
 - **"It can't be told" isn't "it's the same".** A function that made-up inputs don't get far into
   kept a rewrite that matched less. It had put a list's first item and a zero in one variable, and
-  only a 119,517-frame recording showed it. Where running it can't tell, a rewrite now has to match
-  as much as before.
+  only a 119,517-frame recording showed it. Having it match at least as much as before wasn't enough:
+  another rewrite matched 6 more of 390 instructions and was wrong too. Where running it can't tell, a
+  rewrite now has to compile to the same code.
 - **The text that was graded, not the one that came.** A rewrite was mended, graded and then kept as
   it was before the mending, in words the compiler doesn't have.
 - **One emulator for each thread.** On Windows an emulator handles the faults of the whole process.
