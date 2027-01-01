@@ -163,7 +163,7 @@ No model and, unless it says so, no search. "Casts" are to an integer type.
 | The same after a 30-minute search, drafts that did something else written again | | 2,683 | | |
 | D3DDrv.dll | 95 | 100 | 1,331 | 723 |
 | Genesis.dll | 652 | 720 | | |
-| A BREW game for ARM (ADS 1.2), 2,597 functions of its own | 1,113 | 1,114 | 36,130 | 21,076 |
+| A BREW game for ARM (ADS 1.2), 2,597 functions of its own | 1,113 | 1,114 | 36,130 | 21,214 |
 | 20 other compilers, the medium set | 765 | 767 | | |
 
 - D3DDrv.dll's and the BREW game's exact functions all stayed exact. They were only measured, and
