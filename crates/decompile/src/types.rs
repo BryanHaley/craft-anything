@@ -196,7 +196,17 @@ impl Graph {
     }
 
     fn held(&mut self, i: usize, at: i32) -> usize {
-        let i = self.find(i);
+        let (mut i, mut at) = (self.find(i), at);
+        // What's in an object inside it is that object's. Joining can have put one in itself.
+        let mut deep = 0;
+        while deep < 16
+            && !self.nodes[i].holds.contains_key(&at)
+            && let Some((k, x)) = self.nodes[i].parts.range(..=at).next_back().map(|(k, x)| (*k, self.find(*x)))
+            && at - k < self.size(x)
+        {
+            (i, at) = (x, at - k);
+            deep += 1;
+        }
         if let Some(x) = self.nodes[i].holds.get(&at) {
             return *x;
         }
@@ -291,6 +301,18 @@ pub fn apart(e: &Expr) -> (&Expr, i32) {
         return (x, if *o == Bin::Add { j.wrapping_add(k) } else { j.wrapping_sub(k) });
     }
     (e, 0)
+}
+
+/// Whether all a member function gives back is its object, as a constructor does.
+fn gives_itself(s: &Source) -> bool {
+    let (mut some, mut all) = (false, true);
+    each_stmt(&s.body, &mut |x| {
+        if let Stmt::Return(Some(e)) = x {
+            some = true;
+            all &= *e == Expr::This;
+        }
+    });
+    some && all
 }
 
 /// The arguments of a function's own that a call's go to, numbered as [`Term::Arg`] does.
@@ -602,7 +624,9 @@ impl Types {
                             let i = g.find(i);
                             g.nodes[i].text = true;
                         }
-                        if through.contains(&(at, k as u32)) || k == 0 && outside.contains(&at) {
+                        // A member function's object is of its class, whatever it does with it.
+                        let object = k == 0 && linked && matches!(c.who, Who::At { member: true, .. });
+                        if object || through.contains(&(at, k as u32)) || k == 0 && outside.contains(&at) {
                             let (x, y) = (g.id(Term::Arg(at, k as u32)), g.of(a, s, &own));
                             match y {
                                 Some((y, 0)) => calls.push((at, k, x, y, s.entry)),
@@ -616,6 +640,8 @@ impl Types {
             });
             whose.resize(inside.len(), s.entry);
         }
+        let mut again: Vec<(usize, usize, i32)> = Vec::new();
+        let members: BTreeSet<usize> = sources.iter().filter(|s| linked && s.member).map(|s| g.id(Term::Arg(s.entry, 0))).collect();
         if linked {
             g.limit(objects);
             inner.extend(objects.parts.iter().map(|(of, at, by)| (g.id(Term::Arg(*by, 0)), g.id(Term::Arg(*of, 0)), *at)));
@@ -636,9 +662,19 @@ impl Types {
             for ((a, b), by) in first.into_iter().chain(last) {
                 g.join_alike(a, b, by, &mut doubtful);
             }
-            calls.sort_by_key(|(at, k, ..)| (*k > 0, callers.get(at).copied().unwrap_or_default(), *at));
+            // What makes an object where there is one says which class it is, whoever else is given it.
+            let there: BTreeSet<usize> = g.ids.iter().filter(|t| matches!(t.0, Term::Global(..))).map(|t| *t.1).collect();
+            let makes: BTreeSet<u32> = sources.iter().filter(|s| s.member && gives_itself(s)).map(|s| s.entry).collect();
+            calls.sort_by_key(|(at, k, _, b, _)| {
+                let sure = *k == 0 && there.contains(b) && (makes.contains(at) || objects.rooms.contains_key(&(*at, 0)));
+                (*k > 0, !sure, callers.get(at).copied().unwrap_or_default(), *at)
+            });
             let places: BTreeSet<usize> = g.ids.iter().filter(|t| matches!(t.0, Term::Local(..))).map(|t| *t.1).collect();
+            let mut objects_of: Vec<(usize, usize, i32)> = Vec::new();
             for (_, k, a, b, by) in std::mem::take(&mut calls) {
+                if k == 0 && !places.contains(&b) {
+                    objects_of.push((a, b, 0));
+                }
                 g.join_alike(a, b, by, &mut doubtful);
                 // What a function's object isn't all of is what it's in, but one place on the stack is
                 // used for several objects after one another.
@@ -647,6 +683,7 @@ impl Types {
                 }
             }
             g.settle_doubts(doubtful);
+            again = objects_of;
             for (one, i, k) in whole {
                 if k == 0 {
                     g.join(one, i);
@@ -663,6 +700,7 @@ impl Types {
             g.join(a, b);
         }
         if linked {
+            again.extend(given_on.iter().filter(|x| members.contains(&x.0)).copied());
             inner.extend(given_on.into_iter().filter(|x| !g.is_count(x.1)));
             for (part, whole, at) in inner {
                 let i = g.find(part);
@@ -672,6 +710,10 @@ impl Types {
                 }
             }
             g.settle();
+            // With each part's members its own, more can be seen to be the same.
+            if g.join_objects(&again) {
+                g.settle();
+            }
         }
         if p.wide {
             let mut counted = Vec::new();

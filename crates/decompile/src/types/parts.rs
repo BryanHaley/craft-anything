@@ -220,6 +220,35 @@ impl Graph {
         least >= SEVERAL && x.intersection(&y).count() * 2 < least || further(&x) && further(&y) && !x.intersection(&y).any(|k| *k >= START)
     }
 
+    /// Objects that functions are called on and those functions' own, `at` into what has them, joined
+    /// where nothing speaks against it. Whether any were.
+    pub(super) fn join_objects(&mut self, all: &[(usize, usize, i32)]) -> bool {
+        let mut some = false;
+        for (own, whole, at) in all {
+            let (mut i, mut at) = (self.find(*whole), *at);
+            for _ in 0..16 {
+                let Some((k, x)) = self.nodes[i].parts.range(..=at).next_back().map(|(k, x)| (*k, self.find(*x))) else { break };
+                if at - k >= self.size(x) || at == 0 && x == self.find(*own) {
+                    break;
+                }
+                // The whole itself may be it, and not what's at its start.
+                if at == 0 && self.agree(*own, i, 2) && !self.unlike(self.find(*own), i) {
+                    break;
+                }
+                (i, at) = (x, at - k);
+            }
+            let own = self.find(*own);
+            // As large as each other, where that's known of both.
+            let sizes = (self.nodes[own].room, self.nodes[i].room);
+            let alike = matches!(sizes, (Some(a), Some(b)) if a == b);
+            if at == 0 && own != i && alike && !self.nodes[i].text && self.agree(own, i, 2) && !self.unlike(own, i) && !self.has(own, i) && !self.has(i, own) {
+                self.unify(own, i);
+                some |= self.find(own) == self.find(i);
+            }
+        }
+        some
+    }
+
     /// Those many places agree on are the same after all.
     pub(super) fn settle_doubts(&mut self, mut doubtful: Vec<(usize, usize, u32)>) {
         // Functions that say so.
