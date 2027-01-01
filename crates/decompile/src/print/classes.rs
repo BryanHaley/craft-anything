@@ -108,7 +108,10 @@ impl<'a> Printer<'a> {
 
     /// What a call gives such a method, the object left out.
     fn shaped(&self, s: &Shape, args: &[Expr]) -> String {
-        args.iter().skip(1).enumerate().map(|(k, a)| self.as_type(a, s.takes.get(k).copied().flatten().unwrap_or(INT))).collect::<Vec<_>>().join(", ")
+        let given = args.iter().skip(1).enumerate().map(|(k, a)| self.as_type(a, s.takes.get(k).copied().flatten().unwrap_or(INT)));
+        // One it's not seen to be given is something all the same.
+        let left = (args.len().saturating_sub(1)..s.takes.len()).map(|_| "0".to_string());
+        given.chain(left).collect::<Vec<_>>().join(", ")
     }
 
     /// An argument as a function takes it.
@@ -193,16 +196,16 @@ impl<'a> Printer<'a> {
             body.push_str(self.members.get(&name).map_or("", |m| m));
             let from = class.parent.and_then(|p| known.list[p].size).unwrap_or(if class.table.is_some() { 4 } else { 0 });
             let unseen = self.unseen.as_ref().filter(|_| own == self.is_of(self.s.entry).filter(|o| o.0 == c).and(own) && own.is_some());
-            let split = unseen.as_ref().map_or(from, |u| u.1.max(from));
+            let split = unseen.as_ref().map_or(from, |u| u.2.max(from));
             let named = |x: usize| self.star(x);
-            if let Some((text, _)) = unseen {
+            if let Some((takes, ..)) = unseen {
                 let on = parent.as_ref().map_or(String::new(), |p| format!(" : {p}"));
                 let table = if class.parent.is_none() && class.table.is_some() {
                     body.split_inclusive("; ").filter(|d| d.starts_with("virtual")).collect::<String>().replace(&name, &format!("{name}_base"))
                 } else {
                     String::new()
                 };
-                let _ = writeln!(out, "struct {name}_base{on} {{ {table}{}\n{text}}};", l.members_from(from, &named, &named, Some(split), self.l));
+                let _ = writeln!(out, "struct {name}_base{on} {{ {table}{}{takes}; }};", l.members_from(from, &named, &named, Some(split), self.l));
                 let _ = writeln!(out, "struct {name} : {name}_base {{ {body}{}}};", l.members_from(split, &named, &named, class.size, self.l));
                 continue;
             }
@@ -215,7 +218,7 @@ impl<'a> Printer<'a> {
     /// Where a constructor sets members before the object has its own table, a class between it and
     /// its parent did, whose constructor was put inline: that class's constructor, and where its
     /// members end.
-    fn unseen_base(&mut self, class: usize) -> Option<(String, i32)> {
+    fn unseen_base(&mut self, class: usize) -> Option<(String, String, i32)> {
         let s = self.s;
         if s.inherited == 0 || self.is_of(s.entry) != Some((class, Is::Constructor)) {
             return None;
@@ -236,10 +239,13 @@ impl<'a> Printer<'a> {
         let params = self.parameters();
         let out = std::mem::take(&mut self.out);
         self.variables(&crate::scope::assigned(theirs));
+        self.in_unseen = true;
         self.body(theirs, 1);
+        self.in_unseen = false;
         let text = std::mem::replace(&mut self.out, out);
         let on = s.base.as_ref().map_or(String::new(), |b| format!(" : {}", self.base_call(b)));
-        Some((format!("{name}_base({params}){on}\n{{\n{text}}}\n"), (end + 3) / 4 * 4))
+        let takes = format!("{name}_base({params})");
+        Some((takes.clone(), format!("inline {name}_base::{takes}{on}\n{{\n{text}}}\n"), (end + 3) / 4 * 4))
     }
 
     fn base_call(&self, b: &Call) -> String {
@@ -265,6 +271,9 @@ impl<'a> Printer<'a> {
         match is {
             Is::Constructor => {
                 self.unseen = self.unseen_base(class);
+                if let Some((_, text, _)) = &self.unseen {
+                    let _ = writeln!(self.out, "\n{text}");
+                }
                 let params = self.parameters();
                 let on = match &s.base {
                     _ if s.inherited > 0 => {

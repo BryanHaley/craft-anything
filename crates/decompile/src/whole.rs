@@ -173,7 +173,8 @@ pub fn library_names(p: &Program, known: &[Known]) -> BTreeMap<u32, String> {
     out
 }
 
-/// What writes down which functions ran as the program ends: in C, for the project's own compiler.
+/// What writes down which functions ran, four times a second and as the program ends: whatever plays
+/// a recording may end the program itself. In C, for the project's own compiler.
 const LAST: &str = r#"
 typedef unsigned long D;
 typedef void *H;
@@ -182,19 +183,41 @@ __declspec(dllimport) int __stdcall WriteFile(H, const void *, D, D *, void *);
 __declspec(dllimport) int __stdcall CloseHandle(H);
 __declspec(dllimport) H __stdcall GetCurrentProcess(void);
 __declspec(dllimport) int __stdcall TerminateProcess(H, unsigned);
+__declspec(dllimport) H __stdcall CreateThread(void *, D, D (__stdcall *)(void *), void *, D, D *);
+__declspec(dllimport) void __stdcall Sleep(D);
 extern unsigned char craft_seen[];
 extern D craft_count;
-static void __stdcall craft_end(unsigned code)
+static void craft_write(void)
 {
     D n;
-    H f = CreateFileA("craft-seen.bin", 0x40000000, 0, 0, 2, 0x80, 0);
+    H f = CreateFileA("craft-seen.bin", 0x40000000, 3, 0, 4, 0x80, 0);
     if (f != (H)-1) {
         WriteFile(f, craft_seen, craft_count, &n, 0);
         CloseHandle(f);
     }
+}
+static void __stdcall craft_end(unsigned code)
+{
+    craft_write();
     TerminateProcess(GetCurrentProcess(), code);
 }
+static D __stdcall craft_now_and_then(void *p)
+{
+    for (;;) {
+        Sleep(250);
+        craft_write();
+    }
+}
+static int craft_start(void)
+{
+    D n;
+    CreateThread(0, 0, craft_now_and_then, 0, 0, &n);
+    return 0;
+}
 void (__stdcall *craft_exit)(unsigned) = craft_end;
+#pragma data_seg(".CRT$XIU")
+int (*craft_begin)(void) = craft_start;
+#pragma data_seg()
 "#;
 
 /// The file a watched program leaves where it was run: a byte for each function, 1 when it ran.

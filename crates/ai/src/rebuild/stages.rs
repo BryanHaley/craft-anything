@@ -1202,7 +1202,9 @@ impl Worker {
         }
         let ran = l.behaves(&open.iter().chain(&c.other).copied().collect())?;
         let same = |e: &u64| ran.get(e).is_some_and(|v| v.0 == Verdict::Same);
-        worse.extend(open.iter().chain(&c.other).filter(|e| !same(e)));
+        // Where the runs can't tell, one that matches as much as before is as good.
+        let doubt = |e: &u64| ran.get(e).is_some_and(|v| v.0 == Verdict::Doubt);
+        worse.extend(open.iter().filter(|e| !same(e)).chain(c.other.iter().filter(|e| !same(e) && !doubt(e))));
         let less = |e: &u64| {
             Some((*e, format!("{} of {} instructions, {} before", now.get(&key(*e))?.matched, now.get(&key(*e))?.out_of, before.get(&key(*e))?.matched)))
         };
@@ -1312,13 +1314,36 @@ impl Worker {
         let before = self.scores(&split.folder)?;
         let was = Snapshot::take(&split.folder)?;
         let mut agreed = agree::agree(l, &|| self.stop.is_cancelled())?;
-        if !self.worse(&split.folder, &before)?.is_empty() {
+        // With its own copies one is the draft it was, which is no worse unless it was exact since.
+        let exact = |e: &u64| before.get(&key(*e)).is_some_and(|m| m.matched >= m.out_of);
+        let fine = |e: &u64, apart: &BTreeSet<u64>| apart.contains(e) && !exact(e);
+        // The few that are worse for it keep their own copies.
+        for _ in 0..3 {
+            let worse: BTreeSet<u64> = self.worse(&split.folder, &before)?.into_iter().filter(|e| !fine(e, &agreed.apart)).collect();
+            if worse.is_empty() {
+                break;
+            }
+            agreed.log.push(format!("{} are worse for it: {}", worse.len(), worse.iter().take(40).map(|e| key(*e)).collect::<Vec<_>>().join(" ")));
+            let _ = std::fs::write(split.folder.join("agree.log"), agreed.log.join("\n"));
+            if worse.len() > 100 || worse.iter().any(|e| agreed.apart.contains(e)) || tidy::own_again(&split.folder, &worse)?.len() < worse.len() {
+                was.put_back()?;
+                agreed = agree::Agreed::default();
+                break;
+            }
+            agreed.apart.extend(worse);
+        }
+        if self.worse(&split.folder, &before)?.iter().any(|e| !fine(e, &agreed.apart)) {
             was.put_back()?;
             agreed = agree::Agreed::default();
         }
         s.own_copies.extend(agreed.apart.iter().map(|e| key(*e)));
         self.stop.check()?;
-        Ok(format!("{}: {} things are declared as what the program uses them as", split.module, agreed.changes))
+        Ok(format!(
+            "{}: {} things are declared as what the program uses them as; {} functions keep their own copies for it",
+            split.module,
+            agreed.changes,
+            agreed.apart.len()
+        ))
     }
 
     /// Say what the functions do more plainly wherever the compiler makes the same of it.
@@ -1483,10 +1508,16 @@ impl Worker {
         let mut alone: Vec<String> = Vec::new();
         let apart: BTreeSet<u64> = worse.iter().filter(|e| !s.works_on(**e)).copied().collect();
         if !apart.is_empty() && apart.len() <= before.len() / 50 {
+            let shared = Snapshot::take(folder)?;
             let own = tidy::own_again(folder, &apart)?;
-            came.log.push(format!("  {} functions nobody works on have their own declarations again", own.len()));
-            alone = own.iter().map(|e| key(*e)).collect();
-            worse = self.worse(folder, before)?;
+            let left = self.worse(folder, before)?;
+            came.log.push(format!("  {} functions nobody works on have their own declarations again: {} worse", own.len(), left.len()));
+            if left.len() < worse.len() {
+                alone = own.iter().map(|e| key(*e)).collect();
+                worse = left;
+            } else {
+                shared.put_back()?;
+            }
         }
         let first = |w: &[u64]| w.iter().take(8).map(|e| key(*e)).collect::<Vec<_>>().join(", ");
         came.log.push(format!("{} answers, {names} names, {refused} refused: {} functions worse {}", given.len(), worse.len(), first(&worse)));

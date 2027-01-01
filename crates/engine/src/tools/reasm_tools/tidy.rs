@@ -620,7 +620,9 @@ pub fn own_again(folder: &Path, entries: &BTreeSet<u64>) -> Result<BTreeSet<u64>
         let mut rec = record(folder)?;
         for f in &mut rec.functions {
             if let Some(n) = back.remove(&f.entry) {
-                f.symbol = n;
+                // Everyone else calls it by the name it has been given since.
+                let given = std::mem::replace(&mut f.symbol, n);
+                rec.symbols.insert(given, f.entry);
             }
         }
         write(&folder.join(RECORD), &serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::invalid(e.to_string()))?)?;

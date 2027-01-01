@@ -386,13 +386,59 @@ pub fn written(folder: &Path) -> Vec<Rough> {
 /// program. One with no such place goes with the one before it.
 pub fn by_place(folder: &Path) -> BTreeMap<String, Vec<u64>> {
     let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    let mut last = String::from("src/Program.cpp");
-    for (entry, _, _, place) in listed(folder) {
+    let mut nowhere: Vec<(u64, Vec<u64>)> = Vec::new();
+    let mut last = String::new();
+    let all = listed(folder);
+    let at: BTreeMap<&str, u64> = all.iter().map(|f| (f.1.as_str(), f.0)).collect();
+    for (entry, _, uses, place) in &all {
         if !place.is_empty() {
-            last = place;
+            last.clone_from(place);
         }
-        out.entry(last.clone()).or_default().push(entry);
+        if last.is_empty() {
+            nowhere.push((*entry, uses.iter().filter_map(|u| at.get(u.as_str()).copied()).collect()));
+        } else {
+            out.entry(last.clone()).or_default().push(*entry);
+        }
     }
+    for part in parts(&nowhere) {
+        if let Some(first) = part.first() {
+            out.insert(format!("src/Program_{first:08x}.cpp"), part);
+        }
+    }
+    out
+}
+
+/// The most functions in a file that nothing in the program says the name of.
+const IN_A_FILE: usize = 60;
+
+/// Functions in the order they are in the program, with what each calls, cut into files: each time
+/// where the fewest calls cross, away from the ends.
+fn parts(all: &[(u64, Vec<u64>)]) -> Vec<Vec<u64>> {
+    if all.len() <= IN_A_FILE {
+        return vec![all.iter().map(|f| f.0).collect()];
+    }
+    let place: BTreeMap<u64, usize> = all.iter().enumerate().map(|(k, f)| (f.0, k)).collect();
+    // How many more calls cross each place than the one before it.
+    let mut change = vec![0i64; all.len() + 1];
+    for (k, f) in all.iter().enumerate() {
+        for to in f.1.iter().filter_map(|u| place.get(u)) {
+            change[k.min(*to) + 1] += 1;
+            change[k.max(*to) + 1] -= 1;
+        }
+    }
+    let crossing: Vec<i64> = change
+        .iter()
+        .scan(0, |n, c| {
+            Some({
+                *n += c;
+                *n
+            })
+        })
+        .collect();
+    let (half, quarter) = (all.len() / 2, all.len() / 4);
+    let cut = (quarter..=all.len() - quarter).min_by_key(|k| (crossing[*k], k.abs_diff(half))).unwrap_or(half);
+    let mut out = parts(&all[..cut]);
+    out.extend(parts(&all[cut..]));
     out
 }
 
@@ -440,6 +486,28 @@ mod tests {
         let after: BTreeMap<String, Made> =
             [("0x10", made(8, "a")), ("0x20", made(8, "x")), ("0x30", made(7, "y")), ("0x40", made(10, "z"))].map(|(k, m)| (k.to_string(), m)).into();
         assert_eq!(changed(&before, &after), Changed { fell: vec![0x30, 0x50], other: vec![0x20] }, "one that came to match in full is what it should be");
+    }
+
+    #[test]
+    fn a_program_that_names_no_files_is_cut_where_few_calls_cross() {
+        // Two halves of their own, the second a bit longer, and one call between them.
+        let all: Vec<(u64, Vec<u64>)> = (0..130u64)
+            .map(|k| {
+                (
+                    k,
+                    if k == 20 {
+                        vec![100]
+                    } else if k == 54 || k == 129 {
+                        vec![]
+                    } else {
+                        vec![k + 1]
+                    },
+                )
+            })
+            .collect();
+        let files = parts(&all);
+        assert!(files.iter().all(|f| f.len() <= IN_A_FILE) && files.concat() == (0..130).collect::<Vec<_>>(), "all of them, in order");
+        assert!(files.iter().any(|f| f.last() == Some(&54)), "cut between the halves");
     }
 
     #[test]

@@ -66,7 +66,9 @@ struct Printer<'a> {
     /// Data declared as the number it is.
     scalars: BTreeMap<u32, Ty>,
     /// The constructor of a class between the function's and its parent, and where its members end.
-    unseen: Option<(String, i32)>,
+    unseen: Option<(String, String, i32)>,
+    /// That class's constructor is being written, where `this` is its own.
+    in_unseen: bool,
     /// Library functions called here with fewer arguments than they take.
     unlike: BTreeSet<u32>,
     /// The structure that the class being written is built on.
@@ -146,6 +148,7 @@ fn printed<'a>(p: &'a Program, t: &'a Types, s: &'a Source, l: &'a Language, cla
         members: BTreeMap::new(),
         scalars: BTreeMap::new(),
         unseen: None,
+        in_unseen: false,
         built: None,
         own_members: Vec::new(),
         back: None,
@@ -538,9 +541,16 @@ impl<'a> Printer<'a> {
         }
         // Those whose type is a structure come after it.
         let mut typed = String::new();
+        // What a function puts something in can't be said to stay as it is.
+        let mut put: BTreeSet<u32> = BTreeSet::new();
+        each_stmt(&self.s.body, &mut |x| {
+            if let Stmt::Store(_, Expr::Global(g), ..) = x {
+                put.insert(*g);
+            }
+        });
         for g in &data {
             let ours = if self.p.near.contains(g) { self.l.ours } else { "" };
-            let fixed = if self.l.moves && self.p.image.section(*g).is_some_and(|s| !s.writable) { "const " } else { "" };
+            let fixed = if self.l.moves && !put.contains(g) && self.p.image.section(*g).is_some_and(|s| !s.writable) { "const " } else { "" };
             if let Some(t) = self.scalars.get(g) {
                 let own = self.kept_there(*g, *t).map_or_else(|| self.l.name(*t).to_string(), |l| self.star(l));
                 let _ = writeln!(o, "extern {fixed}{own} DAT_{g:08x}{ours};");
@@ -1071,10 +1081,18 @@ impl<'a> Printer<'a> {
                 let s = format!("&{}", self.calling(c, true));
                 return if rank > 11 { format!("({s})") } else { s };
             }
+            Expr::This if self.in_unseen => {
+                let s = format!("({})this", self.star(l));
+                return if rank > 11 { format!("({s})") } else { s };
+            }
             Expr::This if self.this().is_some_and(|k| k == l || self.derives(k, l)) => return "this".to_string(),
             Expr::Outer if self.making && self.outer_this() == Some(l) => return "me".to_string(),
             Expr::Local(v, 0) if self.making && !self.within.contains(v) && self.outer_type(*v) == Some(l) => return format!("p{v}"),
-            Expr::Var(v) if self.declared(*v).is_some_and(|k| self.derives(k, l)) => return self.var(*v),
+            Expr::Var(v) if let Some(k) = self.declared(*v).filter(|k| self.derives(*k, l)) => {
+                // The compiler has to see what it's built on.
+                self.full(k);
+                return self.var(*v);
+            }
             Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s, self.l.returns),
             Expr::At(t, a) if t.size() == self.l.word().size() && !t.is_float() => {
                 if let Some((s, _, Some(to))) = self.lvalue(a) {
@@ -1168,7 +1186,10 @@ impl<'a> Printer<'a> {
     /// Both sides of a copy of a whole structure, where they're known to be of one.
     fn copied(&self, n: u32, a: &Expr, b: &Expr) -> Option<(String, String)> {
         let l = self.whole_at(a, n).or_else(|| self.whole_at(b, n))?;
-        Some((self.whole(a, l, n)?, self.whole(b, l, n)?))
+        let (to, from) = (self.whole(a, l, n)?, self.whole(b, l, n)?);
+        // One with room behind it isn't the structure itself: nothing puts that in the whole of it.
+        let more = matches!(a, Expr::Local(v, 0) if self.object(*v).is_some_and(|o| self.layout(l).is_some_and(|x| x.name != o)));
+        Some((if more && !to.starts_with('*') { format!("*({})&{to}", self.star(l)) } else { to }, from))
     }
 
     /// The structure of so many bytes that an address is of.
