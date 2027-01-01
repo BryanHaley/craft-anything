@@ -116,6 +116,13 @@ fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Cam
             let why = if why.is_empty() { "it can't be told whether it does the same".to_string() } else { why };
             return Ok(Came::Wrong(format!("{} doesn't do what the original does ({why})", r.symbol)));
         }
+        if v == Verdict::Doubt && graded.matched < before.matched {
+            // Where running it doesn't tell, how near it is to the original is all that does.
+            return Ok(Came::Wrong(format!(
+                "{} can't be told to do what the original does ({why}), and {} of its instructions match for {} before: say it in a way nearer to how it was",
+                r.symbol, graded.matched, before.matched
+            )));
+        }
         if graded.matched < before.matched {
             return Ok(Came::Less(text, graded));
         }

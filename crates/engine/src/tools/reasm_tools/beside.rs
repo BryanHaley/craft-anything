@@ -94,6 +94,8 @@ struct State {
     edges: BTreeMap<(u32, u32), Put>,
     /// Those of them before a table, each of whose numbers goes elsewhere.
     tables: BTreeSet<u32>,
+    /// The stack's top before anything was put on it for the next call.
+    bare: u32,
 }
 
 /// What a run needs to know of the program.
@@ -356,6 +358,18 @@ const CASES: u32 = 40;
 /// Numbers a comparison is tried at: one in a loop has another each time round, and they're no news.
 const EACH: u32 = 4;
 
+/// How many words the instruction at `at` takes off the stack.
+fn taken_off(uc: &Emulator<'_>, at: u32) -> u32 {
+    let mut b = [0u8; 16];
+    let _ = uc.mem_read(u64::from(at), &mut b);
+    let i = Decoder::with_ip(32, &b, u64::from(at), DecoderOptions::NONE).decode();
+    match i.mnemonic() {
+        Mnemonic::Add if i.op0_kind() == OpKind::Register && i.op0_register() == Register::ESP && i.op1_kind() != OpKind::Register => i.immediate(1) as u32 / 4,
+        Mnemonic::Pop if i.op0_register() == Register::ECX => 1,
+        _ => 0,
+    }
+}
+
 /// Whether what's at `at` goes elsewhere for a number above what it was held against, as before a table.
 fn above(uc: &Emulator<'_>, at: u32) -> bool {
     let mut b = [0u8; 16];
@@ -509,6 +523,13 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
     if uc.get_data().before.is_none() {
         note(uc, &i);
     }
+    // What's been taken off it isn't for the next call.
+    if i.op0_kind() == OpKind::Register && i.op0_register() == Register::ESP && i.mnemonic() == Mnemonic::Add || i.mnemonic() == Mnemonic::Pop {
+        let by = if i.mnemonic() == Mnemonic::Pop { 4 } else { i.immediate(1) as u32 };
+        let top = register(uc, Register::ESP).wrapping_add(by);
+        let d = uc.get_data_mut();
+        d.bare = d.bare.max(top);
+    }
     let call = matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
     let jump = matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::ConditionalBranch);
     if !call && !jump {
@@ -551,6 +572,11 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
             None => How { loose: true, ..How::default() },
         },
     };
+    if d.before.is_none() && call && how.words == 0 && how.pops == 0 && known.imports.contains(&to) {
+        // Nobody knows what a library's function takes: who calls it takes that off the stack after.
+        how.words = taken_off(uc, back).min(uc.get_data().bare.saturating_sub(args) / 4);
+    }
+    let d = uc.get_data();
     if let Some(before) = &d.before {
         match before.get(k) {
             Some(b) if b.to == to => how = b.how.clone(),
@@ -627,6 +653,7 @@ fn step(uc: &mut Emulator<'_>, at: u32) {
     if writes & 4 != 0 {
         let _ = uc.reg_write(X::EDX, u64::from(gives >> 31));
     }
+    uc.get_data_mut().bare = args + pops;
     let _ = uc.reg_write(X::ESP, u64::from(args + pops));
     if float {
         let f = [0.5f32, 2.0, -3.0, 40.0][(k + trial as usize) % 4];
@@ -717,6 +744,7 @@ fn run(
         from: HashMap::new(),
         edges: BTreeMap::new(),
         tables: BTreeSet::new(),
+        bare: TOP,
         top: None,
         tiny: BTreeSet::new(),
     };
