@@ -27,6 +27,8 @@ pub(super) const READABLE_TOOL: &str = "native_match_readable";
 const WRITING_BYTES: usize = 7 * 1024;
 const WRITING_EACH: usize = 12;
 const WRITING_ANSWERS: u32 = 3;
+/// Lines of a function a second turn names.
+const LINES_LEFT: usize = 20;
 /// Times a function is written again.
 const WRITING_SESSIONS: u32 = 2;
 /// What still stands between a function and a person's source for it to be written once more.
@@ -92,6 +94,7 @@ fn judge(l: &Light, now: &Now, r: &Rough, was: &Was, text: String) -> Result<Cam
     let (Some(before), one) = (was.graded.get(&r.entry), [was.as_tried(r.entry, &text)]) else { return Ok(Came::No) };
     let graded = match l.grade_these(now, &one)?.pop() {
         Some(Ok(g)) => g,
+        Some(Err(why)) if let Some(older) = language(r).and_then(|l| tidy::in_older_words(&text, l, &why)) => return judge(l, now, r, was, older),
         Some(Err(why)) => return Ok(Came::Wrong(format!("{} doesn't compile:\n{}", r.symbol, smm::cut(&why, 700)))),
         None => return Ok(Came::No),
     };
@@ -161,10 +164,17 @@ fn writing_text(file: &str, parts: &[&Rough], now: &Now) -> String {
     let all: String = parts.iter().map(|r| format!("{}\n\n", r.text.trim())).collect();
     let (name, fence) = parts.first().map(|r| fence_of(&r.source)).unwrap_or(("source", ""));
     format!(
-        "What the program declares that these functions use:\n```{fence}\n{}\n```\n\nFunctions of {file}, in {name}, in the file's order:\n```{fence}\n{}\n```\n\nWrite them as their author would have:\n- Reach memory through the types' members, indexes and functions, never through an address worked out from a number. Leave out every cast the declarations make needless.\n- Write loops, conditions and early returns in place of jumps to labels, and a condition the way it's thought of.\n- Leave out variables that only carry a value to its one use, and give each that stays, and each parameter, a name that says what it holds (a1, i3 and o2 are made up). Give a number that means something its meaning (a character as 'a', a mask in hexadecimal, a fraction as one).\n- A short comment above a function whose name doesn't say all it does; inside, only where the code can't show why.\nKeep each function's name, its parameters' types and what it returns, the order things happen in and the order of the functions. Use only what is declared. One that reads well already comes back as it is. Answer with every function, whole, in one ```{fence} block, and nothing else in it.",
+        "What the program declares that these functions use:\n```{fence}\n{}\n```\n\nFunctions of {file}, in {name}, in the file's order:\n```{fence}\n{}\n```\n\nWrite them as their author would have:\n- Reach memory through the types' members, indexes and functions, never through an address worked out from a number. Leave out every cast the declarations make needless.\n- Write loops, conditions and early returns in place of jumps to labels, and a condition the way it's thought of.\n- Leave out variables that only carry a value to its one use, and give each that stays, and each parameter, a name that says what it holds (a1, i3 and o2 are made up). Give a number that means something its meaning (a character as 'a', a mask in hexadecimal, a fraction as one).\n- A short comment above a function whose name doesn't say all it does; inside, only where the code can't show why.\nKeep each function's name, its parameters' types and what it returns, the order things happen in and the order of the functions. Use only what is declared, and only what {} knows of the language. One that reads well already comes back as it is. Answer with every function, whole, in one ```{fence} block, and nothing else in it.",
         now.shown_for(&all, NAMING_BYTES),
-        all.trim()
+        all.trim(),
+        now.compiler()
     )
+}
+
+/// The lines of a function that don't read as a person's, as many as say what's wrong with it.
+fn left_in(r: &Rough) -> String {
+    let lines = r.text.lines().filter(|l| reads(r, l).cost() > 0).take(LINES_LEFT);
+    lines.map(|l| format!("{}\n", smm::cut(l.trim(), 200))).collect()
 }
 
 /// What the parameters and variables of functions are called by an answer, by function: a line is
@@ -242,7 +252,7 @@ impl Worker {
     ) -> Result<Option<String>, ToolError> {
         let folder = split.folder.clone();
         let had = |s: &Stages, e: u64| s.sessions.get(&key(e)).copied().unwrap_or(0);
-        let left: Vec<Rough> = st::written(&folder)
+        let mut left: Vec<Rough> = st::written(&folder)
             .into_iter()
             .filter(|r| {
                 let most = if had(s, r.entry) == 0 { 0 } else { WORTH_AGAIN };
@@ -251,6 +261,11 @@ impl Worker {
             .collect();
         if left.is_empty() {
             return Ok(None);
+        }
+        let turns_left = left.len();
+        // A second turn takes the model many times as long, so each has its first before.
+        if left.iter().any(|r| had(s, r.entry) == 0) {
+            left.retain(|r| had(s, r.entry) == 0);
         }
         let jobs = requests(&left, (1 + small.workers.len()) * WRITING_EACH);
         let now = l.now()?;
@@ -269,14 +284,19 @@ impl Worker {
         let (say, spent) = self.told_to(small);
         let talks = ws.root.join(TALKS);
         let reasons = s.lower.clone();
-        // The first time without long thought: most answers are right without it, and take a minute less.
         let first: BTreeSet<u64> = which.iter().filter(|e| had(s, **e) == 0).copied().collect();
-        let (done, error) = on_all(small, &jobs, &|_, slot, level, job: &Vec<&Rough>| {
-            let level = if job.iter().all(|r| first.contains(&r.entry)) { Some(Effort::None) } else { level.or(Some(Effort::Low)) };
+        let (done, error) = on_all(small, &jobs, &|_, slot, _, job: &Vec<&Rough>| {
+            // Without long thought: most answers are right without it, and take minutes less. What a
+            // second turn needs is to be told what the first left.
+            let level = Some(Effort::None);
             let mut taken: BTreeMap<u64, Taken> = BTreeMap::new();
             let mut less: BTreeMap<u64, (String, Graded)> = BTreeMap::new();
             let file = job.first().map(|r| r.source.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
             let mut ask = writing_text(&file, job, &now) + &note;
+            let rest: String = job.iter().filter(|r| !first.contains(&r.entry)).map(|r| left_in(r)).collect();
+            if !rest.is_empty() {
+                ask.push_str(&format!("\n\nThey were gone over once. These lines still have a needless cast, a jump, an address from a number or a made-up name; change what the declarations let you:\n{rest}"));
+            }
             for r in job.iter().filter(|r| was.apart.contains(&r.entry)) {
                 if let Some(Err(why)) = l.grade_these(&now, &[was.as_tried(r.entry, &r.text)])?.pop() {
                     ask.push_str(&format!(
@@ -445,7 +465,7 @@ impl Worker {
         Ok(Some(format!(
             "{}: {better} of {turns} functions written again and kept, {lower} of them matching less for a reason that's recorded; {} turns left",
             split.module,
-            left.len() - turns
+            turns_left - turns
         )))
     }
 }

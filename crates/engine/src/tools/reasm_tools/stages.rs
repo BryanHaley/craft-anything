@@ -89,6 +89,9 @@ pub struct Stages {
     pub plain: bool,
     #[serde(default)]
     pub named: bool,
+    /// What had no name was asked about again once the code around it read well.
+    #[serde(default)]
+    pub named_again: bool,
     #[serde(default)]
     pub readable: bool,
     #[serde(default)]

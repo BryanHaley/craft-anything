@@ -150,6 +150,12 @@ impl Now {
         self.declared.used_by(text)
     }
 
+    /// The compiler that makes the program, with its version: `msvc 13.00.9466`.
+    pub fn compiler(&self) -> String {
+        let c = &self.rec.compiler;
+        format!("{} {}", c.family, c.version.as_deref().unwrap_or_default()).trim().to_string()
+    }
+
     /// What someone who reads `text` needs of the declarations, in at most so many bytes.
     pub fn shown_for(&self, text: &str, most: usize) -> String {
         self.declared.shown_for(text, most)

@@ -31,6 +31,8 @@ pub struct Language {
     /// Whether [`super::small_model`] can take its source apart (`items`), which splicing an
     /// answer into a split needs.
     pub taken_apart: bool,
+    /// Words its older compilers don't know, and what was written before them.
+    pub before_words: &'static [(&'static str, &'static str)],
     /// Whether clang-format lays it out ([`super::format`]).
     pub clang_format: bool,
     /// The decompiler's own names of types and what the language calls each, when the decompiler
@@ -74,6 +76,7 @@ const C: Language = Language {
     lines_matter: false,
     directive: Some('#'),
     taken_apart: true,
+    before_words: &[],
     clang_format: true,
     decompiled: Some(GHIDRA_TYPES),
     decompiled_code: "typedef int code();",
@@ -84,6 +87,7 @@ pub const LANGUAGES: &[Language] = &[
     C,
     Language {
         name: "C++",
+        before_words: &[("nullptr", "0")],
         extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "inl"],
         fences: &["cpp", "c++", "cxx"],
         decompiled_code: "typedef int code(...);",

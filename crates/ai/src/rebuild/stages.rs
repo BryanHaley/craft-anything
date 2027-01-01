@@ -952,6 +952,9 @@ impl Worker {
             }
             s.readable = true;
             s.sessions.clear();
+            if !std::mem::replace(&mut s.named_again, true) && unnamed(&folder).iter().any(|u| s.works_on(u.entry)) {
+                s.named = false;
+            }
             // Whether they're the same compiled as anyone who builds the source will.
             let whole = if movable && s.only.is_empty() { self.whole_files(&folder)? } else { String::new() };
             return Ok(Some(format!("{}: every file has been written again as far as it could be{whole}", split.module)));

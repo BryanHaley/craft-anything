@@ -1140,6 +1140,14 @@ pub fn with_names(text: &str, language: &Language, names: &BTreeMap<String, Stri
     replaced(text, &at)
 }
 
+/// `text` with what its language had before words that `why`, a compiler's message, says it doesn't
+/// know. None when it has none of those.
+pub fn in_older_words(text: &str, language: &Language, why: &str) -> Option<String> {
+    let old: BTreeMap<&str, &str> = language.before_words.iter().filter(|(w, _)| why.contains(&format!("'{w}'"))).copied().collect();
+    let at: BTreeMap<usize, (usize, &str)> = words_in(text, language).iter().filter_map(|(at, w)| Some((*at, (w.len(), *old.get(w)?)))).collect();
+    (!at.is_empty()).then(|| replaced(text, &at))
+}
+
 /// `text` with the words at `at` replaced.
 fn replaced(text: &str, at: &BTreeMap<usize, (usize, &str)>) -> String {
     let (mut out, mut pos) = (String::with_capacity(text.len()), 0);
