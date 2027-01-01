@@ -153,6 +153,28 @@ The last steps on FDNYFirefighter.exe, one pass:
 | Constructors and destructors with their virtual functions and base classes | 13 | 0 |
 | `new`, and a value kept for the return though a call gave it | 18 | 0 |
 
+### A whole program's types first, and checks on what a draft does
+
+No model and, unless it says so, no search. "Casts" are to an integer type.
+
+| | exact before | exact after | casts before | casts after |
+|---|---|---|---|---|
+| FDNYFirefighter.exe | 1,862 | 2,451 | 40,142 | 4,708 |
+| The same after a 30-minute search, drafts that did something else written again | | 2,683 | | |
+| D3DDrv.dll | 95 | 100 | 1,331 | 723 |
+| Genesis.dll | 652 | 720 | | |
+| A BREW game for ARM (ADS 1.2), 2,597 functions of its own | 1,113 | 1,114 | 36,130 | 21,076 |
+| 20 other compilers, the medium set | 765 | 767 | | |
+
+- D3DDrv.dll's and the BREW game's exact functions all stayed exact. They were only measured, and
+  nothing was tuned on them but mistakes the compiler itself reported and casts their language
+  doesn't need. Genesis.dll lost one, a function that is only a jump to another.
+- FDNYFirefighter.exe with nothing of the original's code in it, linked by the toolchain's linker,
+  plays all 12 recordings to the end, the longest 119,517 frames.
+- No recording reaches 1,907 of its 3,606 functions.
+- Of 19 mistakes planted one at a time, the checks catch 18. The one missed is in a function that
+  made-up inputs seldom get far into.
+
 ## What it cost to learn
 
 - **Callees in the same file.** The compiler knows what a function it has already compiled touches.
@@ -172,6 +194,10 @@ The last steps on FDNYFirefighter.exe, one pass:
 - **What a linker sees.** Comparing one object at a time says nothing about names. The first linked
   builds failed on clean-up code, on helper classes that shared a name, and on tables of virtual
   functions one place off.
+- **A request cut at a size.** What a model is shown was everything its functions lead to, cut at
+  24 KB. All of one program's requests got the same 24 KB, and of three looked at, two had none of the
+  types their functions use. Every answer kept its casts, and nothing said why. Requests now go
+  nearest first, and nobody should trust one without reading it.
 - **Padding as `char` arrays** in a structure on the stack turned on the stack check (`/GS`).
 - **A name nobody holds to one address.** The score took any name a function used, so a wrong
   global in one function was exact too. The check that compares names never paired uses of variables
