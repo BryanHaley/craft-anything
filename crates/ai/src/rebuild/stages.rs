@@ -1669,7 +1669,8 @@ fn with_own_types<'a>(folder: &Path, shared: &str, of: impl IntoIterator<Item = 
     all
 }
 
-/// What a function has that needs a name: what its code uses, not all its declarations mention.
+/// What a function has that needs a name. Bytes its declarations know nothing of need none until the
+/// code uses them.
 fn asked_for(u: &st::Unnamed, shared: &str) -> Vec<String> {
     let Some(l) = lookup::language_of(&u.file, true) else { return u.left.clone() };
     let mut members = tidy::members_used(&[&u.source], shared, l);
@@ -1677,7 +1678,7 @@ fn asked_for(u: &st::Unnamed, shared: &str) -> Vec<String> {
     let code: String = items(&u.source).iter().filter(|i| i.kind == Kind::Definition).map(|i| &u.source[i.start..i.end]).collect();
     if !code.is_empty() {
         let said: BTreeSet<&str> = code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
-        members.retain(|(_, m)| said.contains(m.as_str()));
+        members.retain(|(_, m)| !m.starts_with("unknown_") || said.contains(m.as_str()));
     }
     let is_member = |n: &String| ["field_", "unknown_", "then_"].iter().any(|p| n.starts_with(p));
     // `T0` is another thing in each function that has one.
