@@ -1155,6 +1155,8 @@ toolchains as catalogue entries: C and C++ split and written back function by fu
 IL, Java and dex bytecode and VB P-code compared by units; Rust, Go and the rest rebuilt whole.
 Live so far, on a local model, short runs: ReactOS chkdsk.exe + fmifs.dll 52.7% then 60.3%;
 C# 80.6%, VB.NET 89.3%, Java 100% byte-identical.
+What's left of turning a whole program into source worth reading has its own list:
+[matching-roadmap.md](matching-roadmap.md).
 - [ ] Leave library code out of a whole rebuild's score. A Rust rebuild of tally.exe scored
       96.0% of all instructions (23,721 of 24,688, 333 of 401 functions exact), but most of
       them are Rust's standard library; the program's own functions match about 40% (321 of

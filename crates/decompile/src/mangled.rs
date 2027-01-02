@@ -1,6 +1,7 @@
 //! What Visual C++'s names say of a function: its convention, how much it takes, and what it gives.
 
 use crate::shape::{Convention, Gives, Proto};
+use crate::tree::Ty;
 
 /// What a function outside is known to take from its name in an object file; none when the name
 /// doesn't say.
@@ -44,6 +45,34 @@ impl Passed {
 pub fn addresses(name: &str) -> Option<Vec<Option<bool>>> {
     let (.., list, _) = parts(name)?;
     Some(list.into_iter().filter(|p| *p != Passed::Nothing).map(|p| if let Passed::Address(text) = p { Some(text) } else { None }).collect())
+}
+
+/// What a function of a 64-bit program takes and gives by its name: the object it's called on first,
+/// and then where to put an object it gives back. None where the name doesn't say how that's done.
+/// Last, whether it takes any number more.
+pub fn wide(name: &str) -> Option<(Vec<Ty>, Ty, bool)> {
+    // What makes an object with a virtual base is told whether to make that too, and no name says so.
+    if !name.starts_with('?') || name.starts_with("??0") {
+        return None;
+    }
+    let (member, _, gives, list, more) = parts(name)?;
+    let as_type = |p: Passed| match p {
+        Passed::Nothing => Ty::Void,
+        Passed::Int(n) => Ty::Int(n, true),
+        Passed::Float(n) => Ty::Float(n),
+        // One that doesn't fit in a register is passed by where it is.
+        Passed::Object | Passed::Address(_) => Ty::Int(8, true),
+    };
+    // A plain function gives a small one back in a register, and its name doesn't say how large it is.
+    if gives == Passed::Object && !member {
+        return None;
+    }
+    let first = usize::from(member) + usize::from(gives == Passed::Object);
+    let mut all = vec![Ty::Int(8, true); first];
+    all.extend(list.into_iter().filter(|p| *p != Passed::Nothing).map(as_type));
+    // What takes one apart and frees it gives back where that was.
+    let makes = name.starts_with("??_G") || name.starts_with("??_E");
+    Some((all, if makes { Ty::Int(8, true) } else { as_type(gives) }, more))
 }
 
 struct Reader<'a> {
@@ -298,7 +327,7 @@ impl Reader<'_> {
             }
             b'$' if self.eat(b'$') => match self.next()? {
                 b'Q' | b'R' => self.pointer()?,
-                b'T' => Passed::Int(4),
+                b'T' => Passed::Address(false),
                 b'C' => {
                     self.qualifiers()?;
                     self.passed()?
@@ -437,6 +466,10 @@ mod tests {
         assert_eq!(p("?each@@YAXPAHP6AXH@Z1@Z"), Some((Convention::Cdecl, 3, 0, Gives::Nothing)), "a digit for a type that came before");
         assert_eq!(p("?g@@YAXV?$P@H@@@Z"), None, "a structure of a size nobody says");
         assert_eq!(addresses("?Set@Thing@@QAEXPBDHPAV1@@Z"), Some(vec![Some(true), None, Some(false)]));
+        let w = wide("?putback@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z").unwrap();
+        assert_eq!(w, (vec![Ty::Int(8, true), Ty::Int(1, true)], Ty::Int(8, true), false));
+        let w = wide("?rdstr@A@@QEBA?AVB@@N@Z").unwrap();
+        assert_eq!(w.0, [Ty::Int(8, true), Ty::Int(8, true), Ty::Float(8)], "where to put an object it gives back");
         assert_eq!(p("@h@12"), Some((Convention::Fast, 1, 4, Gives::Nothing)));
         assert_eq!(p("_w@8"), Some((Convention::Stdcall, 2, 8, Gives::Nothing)));
     }

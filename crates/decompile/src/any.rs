@@ -109,9 +109,9 @@ impl Any {
                 let at = |v: &Varnode| matches!(v.space, Space::Ram | Space::Const).then_some(v.offset as u32);
                 let goes = |o: &Op| matches!(o.code, OpCode::CallIndirect | OpCode::BranchIndirect | OpCode::Load | OpCode::Copy);
                 let used = c.ops.iter().filter(|o| goes(o)).flat_map(|o| &o.ins).filter_map(at);
-                // A variable's name says it's one.
-                let function = |n: &String| !n.starts_with('?') || !["@@2", "@@3"].iter().any(|k| n.contains(k));
-                called.extend(used.filter(|a| laid.image.mapped(*a) && !laid.image.is_code(*a) && laid.missing.get(a).is_some_and(function)));
+                // A variable's name says it's one: a function's ends with what it throws.
+                let function = |n: &String| !n.starts_with('?') || n.ends_with('Z');
+                called.extend(used.filter(|a| laid.image.holds(*a) && laid.missing.get(a).is_some_and(function)));
             }
             // What's behind a jump through a table isn't read yet: its calls are found one instruction
             // after another.
@@ -753,6 +753,7 @@ impl Any {
             return Some(a.wrapping_add(x.add as u32));
         }
         if let Some(n) = made.missing.get(&x.symbol) {
+            let n = n.strip_prefix("__imp_").unwrap_or(n);
             let same = |b: &&String| b.trim_start_matches('_') == n.trim_start_matches('_');
             return self.laid.missing.iter().find(|m| same(&m.1)).map(|m| m.0.wrapping_add(x.add as u32));
         }

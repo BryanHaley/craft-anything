@@ -190,9 +190,14 @@ fn turned(s: &Ssa, id: Id) -> Option<Id> {
 }
 
 /// The two numbers a value is the upper half of the product of, and whether they have signs.
-fn upper(s: &mut Ssa, id: Id) -> Option<(Id, Id, bool)> {
+/// And whether it's the upper one, and how far into that half what's looked at is.
+fn upper(s: &mut Ssa, id: Id) -> Option<(Id, Id, bool, bool, u64)> {
     let n = s.node(id);
-    if n.kind != Kind::Op(OpCode::Subpiece) || n.size != 8 || s.constant(n.ins[1]) != Some(8) {
+    if n.kind != Kind::Op(OpCode::Subpiece) || n.size > 8 {
+        return None;
+    }
+    let (size, from) = (n.size, s.constant(n.ins[1])?);
+    if from + u64::from(size) > 8 && from < 8 {
         return None;
     }
     let m = s.node(n.ins[0]);
@@ -210,7 +215,7 @@ fn upper(s: &mut Ssa, id: Id) -> Option<(Id, Id, bool)> {
         _ => return None,
     };
     let mut eight = |x: Id| if s.node(x).size < 8 { s.derived(OpCode::Int(IntOp::Extension(g)), vec![x], 8, id) } else { x };
-    Some((eight(x), eight(y), g == IntSign::Signed))
+    Some((eight(x), eight(y), g == IntSign::Signed, from >= 8, from % 8))
 }
 
 /// Write bytes turned round and the upper half of a multiplication as what they are, where the
@@ -232,10 +237,19 @@ pub fn named(s: &mut Ssa) {
     }
     for id in 0..s.nodes.len() as Id {
         if s.resolve(id) == id
-            && let Some((x, y, signed)) = upper(s, id)
+            && let Some((x, y, signed, high, from)) = upper(s, id)
         {
-            let n = &mut s.nodes[id as usize];
-            (n.kind, n.ins) = (Kind::Math(HIGH[usize::from(!signed)]), vec![x, y]);
+            let kind = if high { Kind::Math(HIGH[usize::from(!signed)]) } else { Kind::Op(OpCode::Int(IntOp::Multiply)) };
+            let n = s.nodes[id as usize].clone();
+            if (n.size, from) == (8, 0) {
+                let n = &mut s.nodes[id as usize];
+                (n.kind, n.ins) = (kind, vec![x, y]);
+                continue;
+            }
+            let half = s.raw(kind, vec![x, y], 8, n.addr, n.block);
+            s.nodes[half as usize].at = n.at;
+            let from = s.number(from, 4, id);
+            s.nodes[id as usize].ins = vec![half, from];
         }
     }
     s.settle();

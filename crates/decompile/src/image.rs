@@ -37,6 +37,11 @@ pub struct Image {
     pub exports: BTreeMap<u32, String>,
     /// Places holding an address, where the file still says so.
     pub relocs: BTreeSet<u32>,
+    /// Where a 64-bit Windows program has the address of what calls a function by the address in
+    /// `rax`, once that's been checked (`/guard:cf`).
+    pub guard: Option<u32>,
+    /// Where its number for finding arrays that were written past is ([`crate::cookies`]).
+    pub cookie: Option<u32>,
     /// Numbers are kept highest byte first.
     pub big: bool,
     /// Its code is for 16-bit x86, and read as [`crate::short`] says.
@@ -191,6 +196,12 @@ impl Image {
     /// Whether a program can only look at what's there.
     pub fn is_constant(&self, va: u32) -> bool {
         self.section(va).is_some_and(|s| !s.writable && !s.code)
+    }
+
+    /// Whether the file has data of its own there. What an object file names and hasn't got is put
+    /// where there's nothing.
+    pub fn holds(&self, va: u32) -> bool {
+        self.section(va).is_some_and(|s| !s.code && va - s.va < s.raw)
     }
 
     pub fn is_code(&self, va: u32) -> bool {

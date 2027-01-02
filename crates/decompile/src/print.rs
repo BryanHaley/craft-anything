@@ -595,7 +595,9 @@ impl<'a> Printer<'a> {
         for a in &apart {
             let _ = writeln!(o, "{a}");
         }
-        for k in decls.keys().map(|d| d.0).chain(code.iter().copied()).collect::<BTreeSet<_>>().iter().filter_map(|a| self.known(a)) {
+        for k in decls.keys().map(|d| d.0).chain(code.iter().copied()).collect::<BTreeSet<_>>() {
+            let Some(k) = self.known(&k).map(|n| (n, self.slotted(k))) else { continue };
+            let (k, slotted) = k;
             if !KNOWN.iter().any(|n| n.0 == k.name && named.contains(n.0)) {
                 // One that never comes back has to say so where the compiler doesn't know it.
                 let never = decls.iter().any(|d| !d.1.returns && self.known(&d.0.0) == Some(k));
@@ -605,7 +607,8 @@ impl<'a> Printer<'a> {
                 if self.linked() {
                     o.push_str(self.quiet());
                 }
-                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, self.l.attributes));
+                let slotted = if slotted { "__declspec(dllimport) " } else { "" };
+                let _ = writeln!(o, "{slotted}{before}{}{after};", k.declared(self.l.size, self.l.long, self.l.attributes));
             }
         }
         // A class declares those itself.
@@ -813,9 +816,13 @@ impl<'a> Printer<'a> {
         self.p.known.get(a).filter(|_| !self.unlike.contains(a))
     }
 
+    /// Whether it's an import that's called by way of its slot.
+    fn slotted(&self, a: u32) -> bool {
+        self.p.image.holds(a) && self.l.never.0.contains("declspec") && self.p.names.contains_key(&a)
+    }
+
     fn owned(&self, a: u32) -> String {
-        // An import that's called by way of its slot.
-        if self.l.never.0.contains("declspec") && self.p.names.contains_key(&a) && self.p.image.mapped(a) && !self.p.image.is_code(a) {
+        if self.slotted(a) {
             return "__declspec(dllimport) ".into();
         }
         self.p.own.get(&a).map_or_else(String::new, |o| self.l.owned(o.0, o.1))
@@ -3766,6 +3773,17 @@ fn how(fast: bool, stdcall: bool) -> &'static str {
 }
 
 fn real(v: f64, size: u32) -> String {
+    if !v.is_finite() {
+        // As a compiler's own headers have them: a product that's too large, and nothing times that.
+        let whole = "(1e+300 * 1e+300)";
+        let s = match (v.is_nan(), v.is_sign_negative()) {
+            (false, false) => whole.to_string(),
+            (false, true) => format!("-{whole}"),
+            (true, true) => format!("({whole} * 0.0)"),
+            (true, false) => format!("-({whole} * 0.0)"),
+        };
+        return if size == 4 { format!("(float)({s})") } else { format!("({s})") };
+    }
     let mut s = if size == 4 { format!("{:?}", v as f32) } else { format!("{v:?}") };
     if !s.contains(['.', 'e']) {
         s.push_str(".0");

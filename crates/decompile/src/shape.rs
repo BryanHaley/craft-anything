@@ -77,6 +77,8 @@ pub struct Proto {
     /// How many of the registers for whole arguments can have one of its, when some call of it has
     /// nothing in the next and it only hands that on.
     pub within: Option<usize>,
+    /// How many bytes behind each address it's given it looks at or writes, by the argument's place.
+    pub reach: BTreeMap<i32, i32>,
     /// Set when it's known by name, not worked out from its code.
     pub name: Option<String>,
 }

@@ -203,6 +203,28 @@ local model (qwen3.8-flash-next). Before is the draft after its search.
 - It took several runs. The first ones finished didn't play: six rewrites were wrong and had passed
   (see below). Each became a rule, and the run was made again from the start.
 
+### A modern x64 library
+
+yaml-cpp.dll, built with Visual C++ 14.52 (`/O2 /MD /EHsc`), from program to drafts with no model
+and no search. Nothing was tuned on another x64 program yet.
+
+| | |
+|---|---|
+| Functions of its own | 680, all drafted |
+| Exact | 287 (42.2%) |
+| 80%+ | 357 (52.5%) |
+| Drafts that aren't exact, each tried alone in the original's place | 393, all with the same output |
+| All of them together, and with nothing of the original's code in it | the same output |
+
+The output is a small program's that reads nine files with it, six of them wrong on purpose. What
+those don't reach isn't tested.
+
+- **Measured with the wrong compiler.** The first runs used 14.38, and the library came from 14.52.
+  The same startup function had other code in the library files, which was the sign.
+- **A library's pieces look alike.** A dozen of the compiler's libraries share most of their source,
+  and short pieces fit in many places. What each piece names has to be where the others, and the
+  program's table of imports, say it is.
+
 ## What it cost to learn
 
 - **Callees in the same file.** The compiler knows what a function it has already compiled touches.

@@ -60,6 +60,8 @@ pub struct Finder<'a> {
     /// Bits of an address that aren't part of it.
     mask: u32,
     x86: bool,
+    /// What's between functions is traps.
+    traps: bool,
     /// Where functions start, and where they end if a table says.
     starts: BTreeMap<u32, u32>,
     bodies: BTreeMap<u32, Body>,
@@ -75,7 +77,21 @@ impl<'a> Finder<'a> {
         let never = stubs.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_'))).map(|n| *n.0).collect();
         let program = Program { image: image.clone(), wide: lifter.processor.word == 8, plain: true, never, ..Program::default() };
         let mask = if name == "arm" || name == "thumb" { !1 } else { !0 };
-        Self { lifter, front, program, stubs, mask, x86: name.starts_with('x'), starts, bodies: BTreeMap::new(), data: BTreeMap::new(), seen: HashMap::new() }
+        let ends = starts.values().filter(|e| !e.is_multiple_of(16)).filter_map(|e| image.read(*e, 1));
+        let (all, traps) = ends.fold((0, 0), |(n, k), b| (n + 1, k + usize::from(b == [0xcc])));
+        Self {
+            traps: name.starts_with('x') && traps * 2 > all,
+            lifter,
+            front,
+            program,
+            stubs,
+            mask,
+            x86: name.starts_with('x'),
+            starts,
+            bodies: BTreeMap::new(),
+            data: BTreeMap::new(),
+            seen: HashMap::new(),
+        }
     }
 
     /// Stretches that are known to be parts of functions, but not a start.
@@ -430,6 +446,10 @@ impl<'a> Finder<'a> {
             let mut end = at;
             while self.fills(end, limit) > 0 {
                 end += self.fills(end, limit);
+            }
+            // Where functions are lined up with traps, other filling lines up a loop.
+            if self.traps && end > at && self.program.image.read(end - 1, 1) != Some(&[0xcc]) {
+                return None;
             }
             if end > at && self.x86 && end.is_multiple_of(16) || at == from && self.enters(end) {
                 return Some(end);

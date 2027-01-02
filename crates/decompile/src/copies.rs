@@ -146,8 +146,16 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
                 Kind::Const(0) => Piece { store: k, load: None, to: apart(s, n.ins[0]), from: (From::Nothing, 0), size: i64::from(value.size) },
                 _ => continue,
             };
+            // Two things side by side on the stack aren't one.
+            let thing = |(from, k): (From, i64)| {
+                let held = |o: &(i32, i32)| (i64::from(o.0)..i64::from(o.1)).contains(&k);
+                if from == From::Stack && abi.vectors && abi.homes { s.objects.iter().position(held) } else { None }
+            };
             let fits = |l: &&mut Vec<Piece>| {
                 let p = &l[0];
+                if thing(p.to) != thing(piece.to) || thing(p.from) != thing(piece.from) {
+                    return false;
+                }
                 p.load.is_some() == piece.load.is_some()
                     && p.to.0 == piece.to.0
                     && p.from.0 == piece.from.0
@@ -466,6 +474,67 @@ fn sixteen(s: &mut Ssa, v: Id, image: &crate::image::Image) -> Option<(Id, Id)> 
         }
         _ => None,
     }
+}
+
+/// Work on sixteen bytes as on two numbers of eight where anything but a copy looks at part of them:
+/// a register that wide holds two of the source's numbers then. `all`: where nothing does, too.
+pub fn parts(s: &mut Ssa, all: bool) {
+    let wide = |s: &Ssa, id: Id| s.node(id).size == 16;
+    let taken = |n: &crate::ssa::Node| n.kind == Kind::Op(OpCode::Subpiece);
+    // Each part is part of a half.
+    for id in 0..s.nodes.len() as Id {
+        let n = s.nodes[id as usize].clone();
+        if !taken(&n) || n.size >= 8 || !wide(s, n.ins[0]) {
+            continue;
+        }
+        let Some(at) = s.constant(n.ins[1]).filter(|k| k / 8 == (k + u64::from(n.size) - 1) / 8) else { continue };
+        let half = s.number(at / 8 * 8, 4, id);
+        let half = s.derived(OpCode::Subpiece, vec![n.ins[0], half], 8, id);
+        let rest = s.number(at % 8, 4, id);
+        s.nodes[id as usize].ins = vec![half, rest];
+    }
+    let live = s.live();
+    let mut parted: std::collections::HashSet<Id> = std::collections::HashSet::new();
+    for (_, n) in s.nodes.iter().enumerate().filter(|(k, n)| live[*k] && (all || !matches!(n.kind, Kind::Store))) {
+        parted.extend(n.ins.iter().map(|i| s.resolve(*i)).filter(|i| wide(s, *i) && s.node(*i).kind == Kind::Load));
+    }
+    let mut new: HashMap<Id, Id> = HashMap::new();
+    for b in 0..s.blocks.len() {
+        let mut out = Vec::new();
+        for e in s.blocks[b].effects.clone() {
+            let n = s.node(e).clone();
+            if s.resolve(e) != e || !parted.contains(&e) {
+                out.push(e);
+                continue;
+            }
+            let word = s.node(n.ins[0]).size;
+            let eight = s.number(8, word, e);
+            let next = s.derived(OpCode::Int(IntOp::Add), vec![n.ins[0], eight], word, e);
+            let mut each = [n.ins[0], next].map(|from| s.raw(Kind::Load, vec![from], 8, n.addr, n.block));
+            each.iter().for_each(|id| s.nodes[*id as usize].at = n.at);
+            out.extend(each);
+            each.reverse();
+            let whole = s.raw(Kind::Op(OpCode::Piece), each.to_vec(), 16, n.addr, n.block);
+            s.nodes[whole as usize].at = n.at;
+            new.insert(e, whole);
+        }
+        s.blocks[b].effects = out;
+    }
+    for (old, whole) in new {
+        s.moved[old as usize] = whole;
+    }
+    // What's left of one moved down by eight bytes is its upper half.
+    for id in 0..s.nodes.len() as Id {
+        let n = s.nodes[id as usize].clone();
+        let down = n.kind == Kind::Op(OpCode::Int(IntOp::ShiftRight(crate::pcode::IntSign::Unsigned))) && n.size == 16;
+        if down && s.resolve(id) == id && s.constant(n.ins[1]) == Some(64) {
+            let half = s.number(8, 4, id);
+            let high = s.derived(OpCode::Subpiece, vec![n.ins[0], half], 8, id);
+            let n = &mut s.nodes[id as usize];
+            (n.kind, n.ins) = (Kind::Op(OpCode::Int(IntOp::Extension(crate::pcode::IntSign::Unsigned))), vec![high]);
+        }
+    }
+    s.settle();
 }
 
 /// Two numbers put in a wide register to be stored in one go are two of the source's stores.

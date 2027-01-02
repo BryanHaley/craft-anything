@@ -82,7 +82,9 @@ pub fn scalars(s: &mut Source) {
             continue;
         }
         let most = l.whole.iter().max_by_key(|(t, n)| (t.is_float(), **n, matches!(t, Ty::Int(_, true)))).map(|(t, _)| *t);
-        if let Some(t) = most {
+        // An argument that came as a fraction is one, whatever's done with its bits.
+        let given = matches!(s.vars[v].role, Role::Param(_)) && s.vars[v].ty.is_float();
+        if let Some(t) = most.map(|t| if given && !t.is_float() { s.vars[v].ty } else { t }) {
             to.insert(v, t);
         }
     }

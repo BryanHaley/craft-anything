@@ -5,8 +5,8 @@ use crate::field::{Form, Order, coff, elf};
 use crate::image::{Image, SLOTS, Section};
 use object::read::archive::ArchiveFile;
 use object::{
-    Architecture, BinaryFormat, FileFlags, FileKind, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind,
-    SymbolKind,
+    Architecture, BinaryFormat, FileFlags, FileKind, Object as _, ObjectComdat as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget,
+    SectionKind, SymbolKind,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -77,8 +77,14 @@ pub struct Laid {
     /// Functions that were found never to come back by what's after calls of them, and single
     /// calls that don't ([`crate::flow::site`]).
     pub never: BTreeSet<u32>,
+    /// What others know some of its functions as.
+    /// The pieces of code any file may hold its own copy of, as a template's: a linker keeps one.
+    pub copies: std::collections::BTreeSet<u32>,
+    pub exports: BTreeMap<u32, String>,
     /// Pieces of functions that the compiler made for when something is thrown ([`crate::cleanups`]).
     pub cleanups: BTreeMap<u32, (u32, crate::cleanups::Piece)>,
+    /// Where each of those that's in the code ends.
+    pub pieces: BTreeMap<u32, u32>,
 }
 
 pub(crate) fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
@@ -209,6 +215,14 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
         l.gp = first.wrapping_add(0x7ff0);
     }
     let described = descriptors(&f, &placed);
+    for c in f
+        .comdats()
+        .filter(|c| matches!(c.kind(), object::ComdatKind::Any | object::ComdatKind::SameSize | object::ComdatKind::ExactMatch | object::ComdatKind::Largest))
+    {
+        // Asking for its sections goes through the whole file each time.
+        let of = f.symbol_by_index(c.symbol()).ok().and_then(|s| s.section_index());
+        l.copies.extend(of.and_then(|s| placed.get(&s.0)));
+    }
     // Names it hasn't got, common ones too, one after another.
     let (mut at, mut where_is) = (first, HashMap::new());
     for s in f.symbols() {

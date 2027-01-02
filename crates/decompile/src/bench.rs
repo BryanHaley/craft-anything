@@ -93,6 +93,8 @@ impl Bench {
                     }
                     let spelled = mangled::neutral(n);
                     let spelled = spelled.as_deref().unwrap_or(n);
+                    // An import's slot is where its name is.
+                    let spelled = spelled.strip_prefix("__imp_").unwrap_or(spelled);
                     if let Some(a) = score::address_in(spelled) {
                         return Some(format!("sub_{a:08x}"));
                     }

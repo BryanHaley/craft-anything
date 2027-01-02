@@ -349,6 +349,8 @@ pub fn coff(machine: &str, kind: u32) -> Option<Form> {
         ("x86", 6) | ("x64", 2) => Form::Whole(4),
         ("x86", 0x14) => Form::Far(4, 4),
         ("x64", 1) => Form::Whole(8),
+        // How far it is from where the whole file is.
+        ("x64", 3) => Form::Base,
         ("powerpc64", 2) => Form::Whole(4),
         ("powerpc64", 6) => branch(4, 0x3ff_fffc, 2, 0),
         ("powerpc64", 16) => Form::High { word: 4, round: true },

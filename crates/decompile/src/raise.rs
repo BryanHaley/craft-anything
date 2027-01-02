@@ -2864,7 +2864,7 @@ impl<'a> Raise<'a> {
             return Expr::Func(a);
         }
         // What the linker fills in is an address, whatever it looks like.
-        let filled = self.p.wide && self.p.image.relocs.contains(&a);
+        let filled = self.p.wide && self.p.image.relocs.range(a..a.saturating_add(4)).next().is_some();
         let points = |s: &String| self.p.object && self.p.image.relocs.range(a.saturating_sub(3)..=a.saturating_add(s.len() as u32)).next().is_some();
         if let Some(s) = self
             .p
@@ -3090,6 +3090,17 @@ impl<'a> Raise<'a> {
         }
     }
 
+    /// Whether it's some bits of a small number without a sign, which a mask with one would say more of
+    /// than there is.
+    fn masked(&self, e: &Expr, size: u32) -> bool {
+        match e {
+            Expr::Bin(Bin::And | Bin::Or | Bin::Xor, x, m) if matches!(**m, Expr::Num(..)) => {
+                x.ty(&self.vars) == Ty::Int(size, false) && !matches!(**x, Expr::Bin(..)) || self.masked(x, size)
+            }
+            _ => false,
+        }
+    }
+
     fn unsigned(&self, e: Expr) -> Expr {
         let size = e.ty(&self.vars).size().max(1);
         match e {
@@ -3235,8 +3246,15 @@ impl<'a> Raise<'a> {
                         Expr::bin(o, self.signed(a()), self.signed(b()))
                     }
                 }
-                IntOp::Equal => two(Bin::Eq),
-                IntOp::NotEqual => two(Bin::Ne),
+                IntOp::Equal | IntOp::NotEqual => {
+                    let o = if o == IntOp::Equal { Bin::Eq } else { Bin::Ne };
+                    match (two(o), self.node(n.ins[0]).size) {
+                        (Expr::Bin(o, x, y), size @ (1 | 2)) if self.p.wide && self.masked(&x, size) && matches!(*y, Expr::Num(..)) => {
+                            Expr::bin(o, without(*x, size), without(*y, size))
+                        }
+                        (e, _) => e,
+                    }
+                }
                 IntOp::LessThan(s) => self.sided(n, Bin::Lt, s, self.ended(n, 0).unwrap_or_else(a), self.ended(n, 1).unwrap_or_else(b)),
                 IntOp::LessThanOrEqual(s) => self.sided(n, Bin::Le, s, self.ended(n, 0).unwrap_or_else(a), self.ended(n, 1).unwrap_or_else(b)),
                 // The upper byte of a word by itself is the word moved down.
@@ -4423,6 +4441,15 @@ pub fn add(e: Expr, c: i64) -> Expr {
         }
         e if c < 0 => Expr::bin(Bin::Sub, e, Expr::num(-c)),
         e => Expr::bin(Bin::Add, e, Expr::num(c)),
+    }
+}
+
+/// An expression with its numbers as they are without a sign, in so many bytes.
+fn without(e: Expr, size: u32) -> Expr {
+    match e {
+        Expr::Num(v, t) => Expr::Num(v & ((1 << (8 * size)) - 1), t),
+        Expr::Bin(o, x, m) => Expr::Bin(o, Box::new(without(*x, size)), Box::new(without(*m, size))),
+        e => e,
     }
 }
 

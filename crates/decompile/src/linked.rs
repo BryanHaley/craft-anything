@@ -290,6 +290,13 @@ fn windows(f: &object::File<'_>, bytes: &[u8], shift: u64, order: Order, out: &m
     if shift != 0 {
         relocate(l, base, shift, bytes, order, f.is_64());
     }
+    if f.is_64() {
+        l.gp = here(base);
+        // What's said of how it's loaded has the place among its later parts.
+        let said = table(bytes, order, true, 10).map(|t| here(base) + t.0);
+        let has = |far: u32| said.filter(|a| l.image.u32(*a).is_some_and(|n| n >= far + 8)).and_then(|a| l.image.u32(a + far)).filter(|a| *a != 0);
+        (l.image.cookie, l.image.guard) = (has(0x58), has(0x78));
+    }
     for i in imports(l, here(base), bytes, order, f.is_64()) {
         l.missing.insert(i.0, i.1);
     }
@@ -321,7 +328,8 @@ fn windows(f: &object::File<'_>, bytes: &[u8], shift: u64, order: Order, out: &m
         if out.laid.image.is_code(at) {
             out.starts.entry(at).or_insert(0);
             let name = String::from_utf8_lossy(e.name()).into_owned();
-            out.laid.functions.push(Named { at, size: 0, name, local: false, shared: false });
+            // What others can call is the program's own, whatever it's called.
+            out.laid.exports.insert(at, name);
         }
     }
     Ok(())
@@ -352,6 +360,7 @@ fn relocate(l: &mut Laid, base: u64, shift: u64, bytes: &[u8], order: Order, wid
             let Some(o) = l.image.section(place).map(|s| (place - s.va + s.offset) as usize) else { continue };
             if let Some(v) = order.get(&l.image.data, o, n) {
                 order.put(&mut l.image.data, o, n, v.wrapping_add(shift));
+                l.image.relocs.insert(place);
             }
         }
         p += n;
@@ -436,6 +445,7 @@ impl Linked {
         };
         let ways: Vec<(u32, String)> = found.iter().filter_map(|(at, end)| Some((*at, way(*at, *end)?))).filter(|_| l.processor == "x64").collect();
         l.missing.extend(ways.iter().cloned());
+        l.pieces = found.iter().filter(|f| l.cleanups.contains_key(f.0)).map(|f| (*f.0, *f.1)).collect();
         l.functions = found
             .into_iter()
             .filter(|(at, _)| !l.cleanups.contains_key(at) && !ways.iter().any(|w| w.0 == *at))
