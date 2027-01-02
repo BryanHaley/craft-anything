@@ -8,7 +8,7 @@ use crate::flow::Code;
 use crate::front::Front;
 use crate::laid::{Fix, Laid};
 use crate::language::{Language, Late};
-use crate::pcode::{Lifter, OpCode, processor};
+use crate::pcode::{Lifter, Op, OpCode, Space, Varnode, processor};
 use crate::program::{Function, Program};
 use crate::raise::{Choices, Out, Raised};
 use crate::score::address_in;
@@ -104,6 +104,15 @@ impl Any {
             }
             let to = |o: &crate::pcode::Op| Some(o.ins.first().filter(|_| matches!(o.code, OpCode::Call | OpCode::Branch))?.offset as u32 & !front.abi.odd);
             called.extend(c.ops.iter().filter_map(to));
+            if laid.coff {
+                // By way of the slot a Windows program has an import's address in.
+                let at = |v: &Varnode| matches!(v.space, Space::Ram | Space::Const).then_some(v.offset as u32);
+                let goes = |o: &Op| matches!(o.code, OpCode::CallIndirect | OpCode::BranchIndirect | OpCode::Load | OpCode::Copy);
+                let used = c.ops.iter().filter(|o| goes(o)).flat_map(|o| &o.ins).filter_map(at);
+                // A variable's name says it's one.
+                let function = |n: &String| !n.starts_with('?') || !["@@2", "@@3"].iter().any(|k| n.contains(k));
+                called.extend(used.filter(|a| laid.image.mapped(*a) && !laid.image.is_code(*a) && laid.missing.get(a).is_some_and(function)));
+            }
             // What's behind a jump through a table isn't read yet: its calls are found one instruction
             // after another.
             let least = match front.abi.processor {
@@ -621,6 +630,17 @@ impl Any {
         made.functions.iter().find(|f| self.address_of(&f.name, Some(entry)) == Some(entry)).map(|f| f.at)
     }
 
+    /// Each call in a function's code: where it is, and where it goes.
+    pub fn called(l: &Laid, at: u32, lifter: &Lifter) -> Option<Vec<(u32, u32)>> {
+        let c = Self::instructions(l, at, lifter)?;
+        let end = at + l.extent(at);
+        let out = |o: &&crate::pcode::Op| {
+            let to = o.ins.first().map(|v| v.offset as u32);
+            o.code == OpCode::Call || matches!(o.code, OpCode::Branch | OpCode::BranchConditional) && to.is_some_and(|t| !(at..end).contains(&t))
+        };
+        Some(c.ops.iter().filter(out).filter_map(|o| Some((o.addr as u32, o.ins.first()?.offset as u32))).collect())
+    }
+
     /// Compare what was made for a function with the original.
     pub fn compare(&self, entry: u32, made: &Laid, at: u32, lifter: &Lifter) -> Option<Near> {
         let (ours, theirs) = (Self::instructions(made, at, lifter)?, Self::instructions(&self.laid, entry, lifter)?);
@@ -728,7 +748,8 @@ impl Any {
     /// The place in the original that something the made code uses stands for.
     fn place(&self, made: &Laid, x: &Fix, (at, entry): (u32, u32), here: u32, ours: u32, theirs: u32) -> Option<u32> {
         let there = self.laid.fixes.get(&here).map(Fix::to);
-        if let Some(a) = x.name.as_deref().and_then(|n| self.address_of(n, there)) {
+        let name = x.name.as_deref().map(|n| n.strip_prefix("__imp_").unwrap_or(n));
+        if let Some(a) = name.and_then(|n| self.address_of(n, there)) {
             return Some(a.wrapping_add(x.add as u32));
         }
         if let Some(n) = made.missing.get(&x.symbol) {

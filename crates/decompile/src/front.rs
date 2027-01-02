@@ -751,9 +751,16 @@ impl Front {
                     out.odd.get_or_insert(format!("a value of more than eight bytes at {a:x}"));
                 }
                 // Said before some of it is taken for something nobody set: a callee may have left it alone.
+                if self.abi.vectors {
+                    self.without_upper(&mut out.ssa);
+                }
                 let open = self.rooms && self.missing(&out.ssa).is_some();
                 if self.rooms {
                     never_set(&mut out.ssa, &p.image);
+                }
+                if self.abi.vectors && self.abi.homes {
+                    let within = protos.get(&f.entry).and_then(|p| p.within);
+                    self.only_given(&mut out.ssa, within);
                 }
                 let missing = self.missing(&out.ssa);
                 out.unset = out.odd.is_none() && (spoilt || open || missing.is_some());
@@ -877,6 +884,7 @@ impl Front {
                 real: BTreeSet::new(),
                 differences: BTreeSet::new(),
                 whole: BTreeSet::new(),
+                few: BTreeMap::new(),
                 step: if self.abi.short { 2 } else { 1 },
                 fractions: code.fractions.clone(),
                 helped: BTreeSet::new(),
@@ -1096,6 +1104,45 @@ impl Front {
         used.chain(ends).find_map(|(i, at)| Some(format!("it uses {} at {at:x}", unknown(i)?))).or(order).or(bits)
     }
 
+    /// Leave out the last arguments of a call that nothing was put in: a linker keeps one of several
+    /// functions with the same code, which needn't take as many.
+    fn only_given(&self, s: &mut Ssa, within: Option<usize>) {
+        let over: Vec<i32> = (within.unwrap_or(self.ints.len())..self.ints.len()).map(|k| self.slot(k, false)).collect();
+        for k in 0..s.nodes.len() {
+            let Kind::Call(c) = &s.nodes[k].kind else { continue };
+            if c.proto.name.is_some() || c.proto.varargs || c.proto.params.len() + 1 != s.nodes[k].ins.len() {
+                continue;
+            }
+            let none = |id: &Id| match s.node(*id).kind {
+                Kind::Undef => true,
+                Kind::Entry(Loc::Slot(k)) => over.contains(&k),
+                _ => false,
+            };
+            let n = s.nodes[k].ins[1..].iter().rposition(|i| !none(i)).map_or(0, |n| n + 1);
+            s.nodes[k].ins.truncate(n + 1);
+            if let Kind::Call(c) = &mut s.nodes[k].kind {
+                c.proto.params.truncate(n);
+            }
+        }
+    }
+
+    /// Put what has nothing above its low bytes as a number of its own.
+    fn without_upper(&self, s: &mut Ssa) {
+        for k in 0..s.nodes.len() {
+            let n = &s.nodes[k];
+            if s.resolve(k as Id) != k as Id || n.kind != Kind::Op(OpCode::Piece) {
+                continue;
+            }
+            let high = s.node(n.ins[0]);
+            let empty = |n: &Node| n.kind == Kind::Undef;
+            if empty(high) || high.kind == Kind::Op(OpCode::Subpiece) && empty(s.node(high.ins[0])) {
+                let low = n.ins[1];
+                s.nodes[k].kind = Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned)));
+                s.nodes[k].ins = vec![low];
+            }
+        }
+    }
+
     /// Read every register argument as its slot.
     fn name_arguments(&self, s: &mut Ssa) {
         for n in &mut s.nodes {
@@ -1125,12 +1172,27 @@ impl Front {
                 // The unit's own number is wider than any the language has.
                 Gives::Real(n) if s.node(st0).size == 10 => (none, none, s.derived(OpCode::Float(FloatOp::FloatToFloat), vec![st0], n, st0)),
                 Gives::Real(n) => (none, none, low(s, st0, n)),
+                Gives::Int(n @ 1..4) if let Some(v) = self.lowest(s, eax, n) => {
+                    (s.derived(OpCode::Int(IntOp::Extension(IntSign::Unsigned)), vec![v], 4, v), none, none)
+                }
                 Gives::Int(n) => (low(s, eax, if self.abi.short { n } else { n.max(4) }), none, none),
                 Gives::Long if self.abi.word == 4 => (whole(s, eax, edx), none, none),
                 _ => (eax, edx, none),
             };
             s.blocks[k].end = End::Return { eax, edx, st0 };
         }
+    }
+
+    /// The low part of a result of so many bytes, where nothing was put in the register above it.
+    fn lowest(&self, s: &Ssa, id: Id, n: u32) -> Option<Id> {
+        let v = s.node(s.resolve(id));
+        let &[high, low] = &v.ins[..] else { return None };
+        let old = |id: Id| match s.node(s.resolve(id)).kind {
+            Kind::Entry(_) => true,
+            Kind::Op(OpCode::Subpiece) => s.constant(s.node(s.resolve(id)).ins[1]).is_some_and(|k| k > 0),
+            _ => false,
+        };
+        (self.abi.vectors && v.kind == Kind::Op(OpCode::Piece) && s.node(low).size == n && old(high)).then(|| s.resolve(low))
     }
 
     /// Registers for arguments that no instruction of a function looks at.
@@ -1412,6 +1474,8 @@ impl Front {
             // The code read it, though what was made of that no longer does.
             let read = |k: &usize| (self.abi.apart || self.abi.short) && !float && b.read.contains(k);
             let (mut some, mut size, mut seen) = (false, 0, BTreeSet::new());
+            // One way out that only sets the lowest bytes says there are no others.
+            let mut lowest = None;
             // What's handed on from a function nobody knows is as wide as what's given elsewhere.
             let mut unsure = 0;
             let wide = self.abi.vectors;
@@ -1440,6 +1504,7 @@ impl Front {
                     Kind::Op(OpCode::Piece) if wide && !float && self.above(s, n.ins[0]) => {
                         let low = s.resolve(n.ins[1]);
                         size = size.max(s.node(low).size);
+                        lowest = Some(s.node(low).size).max(lowest);
                         some |= matches!(s.node(low).kind, Kind::Const(_)) || !live[low as usize] || put;
                         continue;
                     }
@@ -1555,7 +1620,13 @@ impl Front {
                 }
                 some |= !live[id as usize] && !(wide && in_part(s, live, id)) && !read(&k) || put;
             }
-            some.then_some(if size == 0 { unsure.max(4) } else { size })
+            some.then_some(if let Some(n) = lowest.filter(|_| self.abi.homes) {
+                n
+            } else if size == 0 {
+                unsure.max(4)
+            } else {
+                size
+            })
         };
         if b.says == Some(false) {
             return Gives::Nothing;
@@ -2090,6 +2161,8 @@ struct Told {
     taken: Vec<(u32, Gives, bool)>,
     gives: Gives,
     params: Vec<Param>,
+    /// Which of the registers for whole arguments hold one it does something with itself.
+    works: Vec<bool>,
     rest: Option<i32>,
     sites: Vec<Site>,
 }
@@ -2106,7 +2179,9 @@ impl Front {
         let rest = self.rest(&b.ssa, &params);
         params.retain(|a| rest.is_none_or(|k| a.slot != k));
         let with = on.into_iter().map(|a| (a, before.get(&a).cloned())).collect();
-        Some(Told { with, taken: taken(&b.ssa).into_iter().collect(), gives: b.gives, params, rest, sites: b.sites })
+        let live = b.ssa.live();
+        let works = (0..self.ints.len()).map(|n| works(&b.ssa, &live, self.slot(n, false))).collect();
+        Some(Told { with, taken: taken(&b.ssa).into_iter().collect(), gives: b.gives, params, works, rest, sites: b.sites })
     }
 
     /// One more round of working out what every function takes and gives, from what each does and what
@@ -2169,6 +2244,18 @@ impl Front {
             pr.varargs =
                 unread.contains(t) && (l.iter().any(|s| s.cleaned) || pr.format.is_some() || 2 * l.iter().filter(|s| s.reals.is_some()).count() > l.len());
             pr.open = pr.varargs || unread.contains(t) && torn(l);
+            if self.abi.vectors && self.abi.homes && !unread.contains(t) {
+                let nothing =
+                    |k: usize| l.iter().any(|s| s.ints.get(k) == Some(&Seen::Lost)) && !l.iter().any(|s| matches!(s.ints.get(k), Some(Seen::Passed(_))));
+                let works = told.get(t).map_or(&[][..], |t| &t.works);
+                let last = works.iter().rposition(|w| *w).map_or(0, |k| k + 1);
+                let to = (last..works.len()).find(|k| nothing(*k));
+                pr.within = [pr.within, to].into_iter().flatten().min();
+                if let Some(n) = pr.within {
+                    let over: Vec<i32> = (n..self.ints.len()).map(|k| self.slot(k, false)).collect();
+                    pr.params.retain(|a| !over.contains(&a.slot));
+                }
+            }
             if !pr.open {
                 let read = if unread.contains(t) { Vec::new() } else { std::mem::take(&mut pr.params) };
                 pr.params = self.settled(l, read, unread.contains(t));
@@ -2974,7 +3061,10 @@ impl Build<'_> {
                         self.choices = true;
                     }
                     self.ends.push(Way { at: addr, to, stack: to, kept: Vec::new() });
-                    self.goes_on(Target::Pointer, Some(to), addr)
+                    match self.import(to) {
+                        Some(a) => self.goes_on(Target::Direct(a), None, addr),
+                        None => self.goes_on(Target::Pointer, Some(to), addr),
+                    }
                 }
             }
             Go::Table(t) => {
@@ -3117,6 +3207,13 @@ impl Build<'_> {
         End::Return { eax: self.result(r.eax), edx: self.result(r.edx), st0: self.result(r.st0) }
     }
 
+    /// By way of the slot that an import's address is in, it's the import that is called.
+    fn import(&self, to: Id) -> Option<u32> {
+        let n = self.weave.s.node(to);
+        let slot = self.weave.s.constant(*n.ins.first().filter(|_| n.kind == Kind::Load)?)? as u32;
+        self.protos.contains_key(&slot).then_some(slot)
+    }
+
     /// Going on in another function is calling it and giving back what it gives.
     fn goes_on(&mut self, target: Target, to: Option<Id>, addr: u32) -> End {
         self.call(target, to, addr, true);
@@ -3230,9 +3327,7 @@ impl Build<'_> {
             }
             OpCode::CallIndirect => {
                 let to = self.input(&o.ins[0], addr);
-                // By way of the slot that an import's address is in, it's the import that is called.
-                let slot = Some(self.weave.s.node(to)).filter(|n| n.kind == Kind::Load).and_then(|n| self.weave.s.constant(n.ins[0])).map(|a| a as u32);
-                if let Some(a) = slot.filter(|a| self.protos.contains_key(a)) {
+                if let Some(a) = self.import(to) {
                     self.call(Target::Direct(a), None, addr, false);
                     return;
                 }
@@ -3259,7 +3354,8 @@ impl Build<'_> {
             }
             _ => {}
         }
-        let known = !matches!(o.code, OpCode::Pseudo(_) | OpCode::Analysis(_));
+        let built = crate::built::of(o);
+        let known = built.is_some() || !matches!(o.code, OpCode::Pseudo(_) | OpCode::Analysis(_));
         // Compilers for PowerPC stop a division by nothing themselves.
         let trap = |w: u32| matches!(w >> 26, 2 | 3) || w >> 26 == 31 && matches!(w >> 1 & 0x3ff, 4 | 68);
         if !known && self.front.abi.processor.starts_with("powerpc") && self.image.u32(addr).is_some_and(trap) {
@@ -3270,6 +3366,20 @@ impl Build<'_> {
             self.odd = Some(format!("an instruction with no meaning in C: {:?} at {addr:x}", o.code));
         }
         let ins: Vec<Id> = o.ins.iter().map(|v| self.input(v, addr)).collect();
+        let gave = built.map(|(to, b)| {
+            if b.pure {
+                return self.weave.put(Kind::Math(b.name), ins[1..].to_vec(), b.gives, addr);
+            }
+            let gives = if b.gives == 0 { Gives::Nothing } else { Gives::Int(b.gives) };
+            let proto = Proto { returns: b.returns, gives, sure: true, ..Proto::default() };
+            let id = self.weave.effect(
+                Kind::Call(Box::new(Callee { target: Target::Direct(to), proto, slot: None, helper: None })),
+                ins.clone(),
+                self.front.abi.word,
+                addr,
+            );
+            self.weave.put(Kind::Gave(Loc::Reg(self.weave.s.regs.eax)), vec![id], b.gives.max(1), addr)
+        });
         let Some(out) = o.out else { return };
         self.changed(o, &out);
         if out.space == Space::Register && o.code == OpCode::Int(IntOp::Subtract) && self.front.abi.vectors {
@@ -3281,7 +3391,22 @@ impl Build<'_> {
                 self.weave.s.whole.insert(v);
             }
         }
+        if let (OpCode::Int(IntOp::Extension(_)), true) = (o.code, self.front.abi.vectors && self.front.abi.homes)
+            && o.ins[0].space == Space::Register
+            && o.ins[0].size < 4
+        {
+            let (l, k) = self.piece(o.ins[0].offset as u32, o.ins[0].size);
+            let v = self.weave.now(l);
+            if k == 0 {
+                self.weave.s.few.insert(v, o.ins[0].size);
+            }
+        }
         let v = match o.code {
+            OpCode::Pseudo(_) if let Some(v) = gave => v,
+            // Nothing, whatever was there.
+            OpCode::Int(IntOp::Bitwise(BoolOp::Xor) | IntOp::Subtract) if o.ins.len() == 2 && o.ins[0] == o.ins[1] && self.front.abi.vectors => {
+                self.weave.put(Kind::Const(0), Vec::new(), out.size, addr)
+            }
             OpCode::Load => {
                 let v = self.load(ins[0], out.size, addr);
                 if self.loads_fraction(addr, &out) {

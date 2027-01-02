@@ -36,7 +36,7 @@ impl Fix {
 }
 
 /// A function the file names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Named {
     pub at: u32,
     /// Zero when the file doesn't say.
@@ -77,6 +77,8 @@ pub struct Laid {
     /// Functions that were found never to come back by what's after calls of them, and single
     /// calls that don't ([`crate::flow::site`]).
     pub never: BTreeSet<u32>,
+    /// Pieces of functions that the compiler made for when something is thrown ([`crate::cleanups`]).
+    pub cleanups: BTreeMap<u32, (u32, crate::cleanups::Piece)>,
 }
 
 pub(crate) fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {

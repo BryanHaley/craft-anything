@@ -164,7 +164,8 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
         if words {
             groups = groups.into_iter().filter(|l| l[0].load.is_some()).flat_map(|l| grouped(s, &effects, l, through, loose, abi.address < abi.word)).collect();
         }
-        for (l, bytes) in groups.into_iter().flat_map(runs) {
+        let mut left: Vec<(Vec<Piece>, i64)> = groups.into_iter().flat_map(runs).rev().collect();
+        while let Some((l, bytes)) = left.pop() {
             if !words && !l.iter().any(|p| p.size >= 16) {
                 continue;
             }
@@ -184,6 +185,13 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
             };
             let early = !s.code.is_empty() && !quiet && l.len() == 1 && (first..=last).all(|k| ours(k) || gone[k] || apart_from(k));
             if !(quiet || early) || !once {
+                // No number is that wide, so it's one by itself.
+                if !words && l.len() > 1 {
+                    left.extend(l.into_iter().filter(|p| p.size >= 16).map(|p| {
+                        let n = p.size;
+                        (vec![p], n)
+                    }));
+                }
                 continue;
             }
             let last = if early { first } else { last };

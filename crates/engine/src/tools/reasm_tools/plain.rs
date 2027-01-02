@@ -8,7 +8,8 @@ use super::reads::{self, Reads};
 use super::stages::Rough;
 use super::{lookup, tidy};
 use craft_anything_evidence::ToolError;
-use std::collections::BTreeMap;
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// Times a function is gone over: one change makes another possible.
@@ -18,6 +19,9 @@ const AT_ONCE: usize = 3000;
 
 /// A change to a text: what's put in place of what.
 pub type Edit = Vec<(Range<usize>, String)>;
+
+/// One of a function's edits, by its place among them.
+type Numbered = (usize, Edit);
 
 fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
@@ -216,7 +220,7 @@ pub fn edits(text: &str, types: &tidy::Typing) -> Vec<Edit> {
         }
     }
     variables(t, &casts, &mut out);
-    brackets(t, &mut out);
+    brackets(t, &casts, &mut out);
     out
 }
 
@@ -276,13 +280,14 @@ fn variables(t: &str, casts: &[(usize, usize)], out: &mut Vec<Edit>) {
 }
 
 /// Brackets and addresses that say nothing.
-fn brackets(t: &str, out: &mut Vec<Edit>) {
+fn brackets(t: &str, casts: &[(usize, usize)], out: &mut Vec<Edit>) {
     for (i, c) in t.char_indices() {
         let rest = &t[i..];
         if c == '(' && !t[..i].ends_with(|c: char| is_word(c) || c == ')' || c == ']') {
             let Some(end) = closes(t, i) else { continue };
             let inner = &t[i + 1..end];
-            if inner.starts_with('(') && closes(t, i + 1) == Some(end - 1) || inner.chars().all(is_word) && !inner.is_empty() {
+            let cast = casts.iter().any(|c| c.0 == i);
+            if inner.starts_with('(') && closes(t, i + 1) == Some(end - 1) || inner.chars().all(is_word) && !inner.is_empty() && !cast {
                 out.push(vec![(i..i + 1, String::new()), (end..end + 1, String::new())]);
             }
             if let Some(v) = inner.strip_prefix('&').filter(|v| !v.is_empty())
@@ -321,6 +326,8 @@ struct Going {
     text: String,
     print: String,
     reads: Reads,
+    /// Lines of its file before it.
+    above: usize,
 }
 
 /// Each function of `all` said more plainly: those whose text changed, with what it is now. The
@@ -334,42 +341,69 @@ pub fn plainer(l: &Light, now: &Now, all: &[Rough], types: &tidy::Typing, stop: 
         .grade_these(now, &first)?
         .into_iter()
         .enumerate()
-        .filter_map(|(at, g)| Some(Going { at, text: mine[at].text.clone(), print: g.ok()?.print, reads: count(mine[at], &mine[at].text) }))
+        .filter_map(|(at, g)| {
+            Some(Going { at, text: mine[at].text.clone(), print: g.ok()?.print, reads: count(mine[at], &mine[at].text), above: mine[at].lines_before() })
+        })
         .collect();
     let mut out: BTreeMap<u64, String> = BTreeMap::new();
     for _ in 0..ROUNDS {
         if open.is_empty() || stop() {
             break;
         }
-        // Every change by itself.
-        let mut tried: Vec<(usize, Edit)> = Vec::new();
-        for (k, g) in open.iter().enumerate() {
+        // All that don't touch each other at once, then the halves of what doesn't go.
+        let found = |(k, g): (usize, &Going)| {
+            let mut groups: Vec<(usize, Vec<Numbered>)> = Vec::new();
             let better = |e: &Edit| {
                 let new = edited(&g.text, e);
                 let cost = count(mine[g.at], &new).cost();
                 cost < g.reads.cost() || cost == g.reads.cost() && new.len() < g.text.len()
             };
-            tried.extend(edits(&g.text, types).into_iter().filter(better).map(|e| (k, e)));
-        }
-        let texts: Vec<(u64, String)> = tried.iter().map(|(k, e)| (mine[open[*k].at].entry, edited(&open[*k].text, e))).collect();
-        let mut fine: Vec<Vec<Edit>> = open.iter().map(|_| Vec::new()).collect();
-        for (some, of) in texts.chunks(AT_ONCE).zip(tried.chunks(AT_ONCE)) {
-            if stop() {
-                break;
+            let mut left: Vec<Numbered> = edits(&g.text, types).into_iter().filter(better).enumerate().collect();
+            while !left.is_empty() {
+                let (some, rest) = apart(left);
+                groups.push((k, some));
+                left = rest;
             }
-            for (g, (k, e)) in l.grade_these(now, some)?.into_iter().zip(of) {
-                if g.is_ok_and(|g| g.print == open[*k].print) {
-                    fine[*k].push(e.clone());
+            groups
+        };
+        let mut groups: Vec<(usize, Vec<Numbered>)> = super::light::deep(|| open.par_iter().enumerate().flat_map_iter(found).collect());
+        let mut fine: Vec<Vec<Numbered>> = open.iter().map(|_| Vec::new()).collect();
+        while !groups.is_empty() && !stop() {
+            let mut next = Vec::new();
+            for some in groups.chunks(AT_ONCE) {
+                if stop() {
+                    break;
                 }
+                let texts: Vec<(u64, String)> = some.iter().map(|(k, e)| (mine[open[*k].at].entry, with(&open[*k].text, e))).collect();
+                for (g, (k, e)) in l.grade_these(now, &texts)?.into_iter().zip(some) {
+                    if g.as_ref().is_ok_and(|g| g.print == open[*k].print) {
+                        fine[*k].extend(e.iter().cloned());
+                        continue;
+                    }
+                    if e.len() == 1 {
+                        continue;
+                    }
+                    // Where the compiler says which lines it can't take, those are apart from the rest.
+                    let why = g.err().unwrap_or_default();
+                    let lines: BTreeSet<usize> = why.lines().filter_map(|l| l.strip_prefix("line ")?.split(':').next()?.parse().ok()).collect();
+                    let line = |e: &Edit| e.iter().map(|p| open[*k].text[..p.0.start].matches('\n').count() + 1 + open[*k].above).collect::<Vec<_>>();
+                    let (at, rest): (Vec<_>, Vec<_>) = e.iter().cloned().partition(|e| line(&e.1).iter().any(|l| lines.contains(l)));
+                    let (a, b) = if at.is_empty() || rest.is_empty() { (e[..e.len() / 2].to_vec(), e[e.len() / 2..].to_vec()) } else { (at, rest) };
+                    next.extend([(*k, a), (*k, b)]);
+                }
+                l.forget_tries();
             }
-            l.forget_tries();
+            groups = next;
         }
         // Then as many of them together as go together: all, or half by half.
-        let mut left: Vec<(usize, Vec<Edit>)> = fine.into_iter().enumerate().filter(|f| !f.1.is_empty()).map(|(k, e)| (k, apart(e))).collect();
+        let first = |mut e: Vec<Numbered>| {
+            e.sort_by_key(|e| e.0);
+            apart(e).0
+        };
+        let mut left: Vec<(usize, Vec<Numbered>)> = fine.into_iter().enumerate().filter(|f| !f.1.is_empty()).map(|(k, e)| (k, first(e))).collect();
         let mut changed: BTreeMap<usize, String> = BTreeMap::new();
         while !left.is_empty() && !stop() {
-            let with = |k: usize, e: &[Edit]| edited(&open[k].text, &e.concat());
-            let texts: Vec<(u64, String)> = left.iter().map(|(k, e)| (mine[open[*k].at].entry, with(*k, e))).collect();
+            let texts: Vec<(u64, String)> = left.iter().map(|(k, e)| (mine[open[*k].at].entry, with(&open[*k].text, e))).collect();
             let mut next = Vec::new();
             for (((k, e), g), (_, text)) in left.into_iter().zip(l.grade_these(now, &texts)?).zip(texts) {
                 if g.is_ok_and(|g| g.print == open[k].print) {
@@ -395,21 +429,28 @@ pub fn plainer(l: &Light, now: &Now, all: &[Rough], types: &tidy::Typing, stop: 
     Ok(out)
 }
 
-/// Those of `edits` that don't touch each other, the first of each that do.
-fn apart(edits: Vec<Edit>) -> Vec<Edit> {
+/// A text with several edits made, none of which touches another.
+fn with(text: &str, edits: &[Numbered]) -> String {
+    edited(text, &edits.iter().flat_map(|e| e.1.iter().cloned()).collect())
+}
+
+/// Those of `edits` that don't touch each other, the first of each that do; and the others.
+fn apart(edits: Vec<Numbered>) -> (Vec<Numbered>, Vec<Numbered>) {
     let mut taken: Vec<Range<usize>> = Vec::new();
-    let mut out = Vec::new();
-    for e in edits {
+    let (mut out, mut rest) = (Vec::new(), Vec::new());
+    for (n, e) in edits {
         let from = e.iter().map(|p| p.0.start).min().unwrap_or(0);
         let to = e.iter().map(|p| p.0.end).max().unwrap_or(0);
         // One with parts far from each other only has to leave those alone.
         let parts: Vec<Range<usize>> = if e.len() > 2 { e.iter().map(|p| p.0.clone()).collect() } else { std::iter::once(from..to).collect() };
         if parts.iter().all(|p| taken.iter().all(|t| p.end <= t.start || t.end <= p.start)) {
             taken.extend(parts);
-            out.push(e);
+            out.push((n, e));
+        } else {
+            rest.push((n, e));
         }
     }
-    out
+    (out, rest)
 }
 
 #[cfg(test)]
@@ -451,7 +492,8 @@ mod tests {
     #[test]
     fn changes_to_one_place_are_not_made_together() {
         let e = |a: usize, b: usize| vec![(a..b, String::new())];
-        assert_eq!(apart(vec![e(0, 5), e(3, 8), e(8, 9)]), vec![e(0, 5), e(8, 9)]);
+        let all = [e(0, 5), e(3, 8), e(8, 9)].into_iter().enumerate().collect();
+        assert_eq!(apart(all), (vec![(0, e(0, 5)), (2, e(8, 9))], vec![(1, e(3, 8))]));
         assert_eq!(edited("return (int)x;", &e(7, 12)), "return x;");
         assert_eq!(edited("return(int)x;", &e(6, 11)), "return x;");
     }

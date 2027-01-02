@@ -1,27 +1,22 @@
 //! A split's functions compiled by themselves and compared with the original's, without building the
 //! program: thousands take minutes, and after a change only what it touches is compiled again. For
-//! the programs the decompiler opens (32-bit Windows ones, from Visual C++); others go through
+//! the programs the decompiler opens, each in its own way ([`super::sides`]); others go through
 //! [`super::hybrid`].
 
-use super::beside;
 pub use super::beside::Verdict;
-use super::hybrid::{Declared, Function, Record, address_in_name, compiled_as_cpp, load_record, msvc_qualified, split_is_cpp, static_ones};
-use super::{first_pass, small_model, tidy};
-use craft_anything_decompile::compiler::{Failure, Header, Unit};
-use craft_anything_decompile::image::Image;
-use craft_anything_decompile::object::{Compiled, Object, Refers};
+use super::hybrid::{Declared, Function, Record, compiled_as_cpp, load_record, msvc_qualified, split_is_cpp, static_ones};
+use super::sides::{Came, Described, Made, Side, Visual};
+use super::{described, first_pass, small_model, tidy};
+use craft_anything_decompile::compiler::{Header, Unit};
+use craft_anything_decompile::object::Object;
 use craft_anything_decompile::split::Split;
-use craft_anything_decompile::{fractions, join, score, things, whole};
+use craft_anything_decompile::{fractions, score, things, whole};
 use craft_anything_evidence::{ToolError, sha256_hex};
 use craft_anything_platform::sync::Mutex;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, PoisonError};
-
-/// What a function's source came to: its object, with the original's address in each name that
-/// stands for something of the original's, or what the compiler said.
-type Came = Result<Arc<Object>, String>;
 
 /// How a function compares.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -37,11 +32,13 @@ pub struct Graded {
 
 pub struct Light {
     folder: PathBuf,
-    split: Split,
+    side: Box<dyn Side>,
     /// Functions whose compiler passed them arguments in registers it chose.
     chosen: BTreeSet<u64>,
     /// By a function and everything it's compiled from.
     kept: Mutex<HashMap<(u64, String), Came>>,
+    /// How each of those compares.
+    scored: Mutex<HashMap<(u64, String), Result<Graded, String>>>,
     /// By a function and its print: whether it does what the original's does.
     behaved: Mutex<HashMap<(u64, String), (Verdict, String)>>,
 }
@@ -127,7 +124,7 @@ impl Places {
 }
 
 /// `f` on threads with room for what big functions need, that leave the computer some processors.
-fn deep<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+pub(super) fn deep<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let most = std::thread::available_parallelism().map_or(4, |n| n.get() * 5 / 8).max(1);
@@ -181,21 +178,35 @@ impl Light {
     /// None for a split that has to be built to be compared.
     pub fn open(folder: &Path) -> Option<Self> {
         let rec = load_record(folder).ok()??;
+        if described::is(folder) {
+            let side = Box::new(Described(deep(|| described::open(folder)).map_err(|e| log::warn!("{}: {e}", folder.display())).ok()?));
+            return Some(Self {
+                folder: folder.to_path_buf(),
+                side,
+                chosen: BTreeSet::new(),
+                kept: Mutex::default(),
+                scored: Mutex::default(),
+                behaved: Mutex::default(),
+            });
+        }
         if rec.compiler.family != "msvc" || rec.compiler.runs_in != "host" {
             return None;
         }
         let split = deep(|| Split::open(folder)).ok()?;
         let whole = Record { functions: rec.functions.iter().map(|f| Function { source: String::new(), ..f.clone() }).collect(), ..rec };
         let chosen = static_ones(folder, &whole).into_keys().collect();
-        Some(Self { folder: folder.to_path_buf(), split, chosen, kept: Mutex::default(), behaved: Mutex::default() })
+        Some(Self {
+            folder: folder.to_path_buf(),
+            side: Box::new(Visual(split)),
+            chosen,
+            kept: Mutex::default(),
+            scored: Mutex::default(),
+            behaved: Mutex::default(),
+        })
     }
 
     pub fn folder(&self) -> &Path {
         &self.folder
-    }
-
-    pub fn split(&self) -> &Split {
-        &self.split
     }
 
     pub fn now(&self) -> Result<Now, ToolError> {
@@ -205,9 +216,11 @@ impl Light {
         let (header, mistakes) = if !first.is_file() {
             (None, Vec::new())
         } else {
-            match self.split.compiler.header(&format!("#include \"{}\"\n", first.display())) {
-                Ok(h) => (Some(h), Vec::new()),
-                Err(f) => {
+            let text = format!("#include \"{}\"\n", first.display());
+            match self.side.header(&text) {
+                None => (None, self.side.mistakes(&text)),
+                Some(Ok(h)) => (Some(h), Vec::new()),
+                Some(Err(f)) => {
                     let line = |n: u32, m: &str| {
                         let text = std::fs::read_to_string(first.with_file_name(m.split(':').next().unwrap_or_default())).unwrap_or_default();
                         text.lines().nth((n as usize).saturating_sub(1)).unwrap_or_default().trim().to_string()
@@ -273,7 +286,7 @@ impl Light {
                 let used = if shares { declared.print_of(&rest) } else { String::new() };
                 let key = sha256_hex(format!("{cpp}{used}{rest}").as_bytes());
                 let first = shares && cpp && now.header.is_some();
-                let text = if shares && !first { format!("{}\n{}", declared.used_by(&rest), rest) } else { rest };
+                let text = if shares && !first { format!("{}\n{}{rest}", declared.used_by(&rest), self.side.own_starts()) } else { rest };
                 Some((u32::try_from(f.entry).ok()?, key, first, Unit { text, cpp }))
             })
             .collect()
@@ -288,16 +301,9 @@ impl Light {
             keyed.iter().filter(|(e, k, ..)| !kept.contains_key(&(u64::from(*e), k.clone())) && seen.insert((*e, k.clone()))).collect()
         };
         let (first, plain): (Vec<_>, Vec<_>) = new.into_iter().partition(|n| n.2);
-        let read = |o: Result<Object, Failure>| match o {
-            Ok(o) => {
-                let bytes = whole::by_place(o.bytes(), &|n| now.places.find(n)).unwrap_or_else(|| o.bytes().to_vec());
-                Object::read(bytes).map(Arc::new).ok_or_else(|| "its object can't be read".to_string())
-            }
-            Err(f) => Err(f.errors.iter().take(6).map(|(l, m)| format!("line {l}: {m}")).collect::<Vec<_>>().join("\n")),
-        };
         let compiled = |all: &[&(u32, String, bool, Unit)], h: Option<&Header>| -> Vec<Came> {
-            let units: Vec<Unit> = all.iter().map(|n| n.3.clone()).collect();
-            if units.is_empty() { Vec::new() } else { self.split.compiler.compile_after(h, &units, &|_, o| read(o)) }
+            let units: Vec<(u32, Unit)> = all.iter().map(|n| (n.0, n.3.clone())).collect();
+            if units.is_empty() { Vec::new() } else { self.side.compile(h, &units, &|n| now.places.find(n)) }
         };
         let made = [compiled(&first, now.header.as_ref()), compiled(&plain, None)].concat();
         let new = [first, plain].concat();
@@ -313,18 +319,23 @@ impl Light {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if kept.len() > MOST_KEPT {
             kept.clear();
+            self.scored.lock().unwrap_or_else(PoisonError::into_inner).clear();
         }
     }
 
     /// How each function built from source compares, or why it doesn't compile.
     pub fn grade(&self) -> Result<BTreeMap<u64, Result<Graded, String>>, ToolError> {
-        deep(|| Ok(self.objects(&self.now()?, None)?.into_par_iter().map(|(e, _, o)| (u64::from(e), self.graded(e, o))).collect()))
+        deep(|| Ok(self.objects(&self.now()?, None)?.into_par_iter().map(|(e, k, o)| (u64::from(e), self.graded(e, k, o))).collect()))
     }
 
-    fn graded(&self, e: u32, o: Came) -> Result<Graded, String> {
-        let o = o?;
-        let (Some(c), Some(s)) = (self.split.compiled(e, &o), self.split.score(e, &o)) else { return Err("its source doesn't define it".to_string()) };
-        Ok(Graded { matched: u64::from(s.matched), out_of: u64::from(s.out_of), exact: s.exact, strict: u64::from(s.strict), print: print_of(&c) })
+    fn graded(&self, e: u32, key: String, o: Came) -> Result<Graded, String> {
+        let key = (u64::from(e), key);
+        if let Some(g) = self.scored.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return g.clone();
+        }
+        let g = o.and_then(|o| self.side.graded(e, &o).ok_or_else(|| "its source doesn't define it".to_string()));
+        self.scored.lock().unwrap_or_else(PoisonError::into_inner).insert(key, g.clone());
+        g
     }
 
     /// How each of `tried`, a function and another definition for it, compares: in the same order.
@@ -337,7 +348,7 @@ impl Light {
         let mut made = self.objects(now, Some(tried))?.into_iter().peekable();
         let one = |(e, _): &(u64, String)| {
             // One whose file has no place for it isn't there.
-            made.next_if(|m| u64::from(m.0) == *e).map_or_else(|| Err("its file doesn't have it".to_string()), |(e, _, o)| self.graded(e, o))
+            made.next_if(|m| u64::from(m.0) == *e).map_or_else(|| Err("its file doesn't have it".to_string()), |(e, k, o)| self.graded(e, k, o))
         };
         Ok(tried.iter().map(one).collect())
     }
@@ -354,73 +365,56 @@ impl Light {
 
     /// How many sums each of these works out in another order than the original.
     pub fn sums_apart(&self, all: &[(u32, Object)]) -> BTreeMap<u32, usize> {
-        let apart = |e: u32, o: &Object| {
-            let (a, b) = fractions::both(&self.split, e, &self.split.compiled(e, o)?)?;
-            let (a, b) = fractions::unlike(&a, &b);
-            Some(a.len() + b.len())
-        };
-        deep(|| all.par_iter().map(|(e, o)| (*e, apart(*e, o).unwrap_or(0))).collect())
+        let own: Vec<(u32, Arc<Made>)> = all.iter().filter_map(|(e, o)| Some((*e, Arc::new(Made::Visual(Object::read(o.bytes().to_vec())?))))).collect();
+        self.apart(&own)
+    }
+
+    fn apart(&self, all: &[(u32, Arc<Made>)]) -> BTreeMap<u32, usize> {
+        deep(|| all.par_iter().map(|(e, o)| (*e, self.side.sums(*e, o).map_or(0, |(a, b)| a.len() + b.len()))).collect())
     }
 
     /// The same for the functions as they are now.
     pub fn sums_apart_now(&self, of: &BTreeSet<u64>) -> Result<BTreeMap<u32, usize>, ToolError> {
         let now = deep(|| self.objects(&self.now()?, None))?;
-        let own: Vec<(u32, Object)> =
-            now.into_iter().filter(|o| of.contains(&u64::from(o.0))).filter_map(|(e, _, o)| Object::read(o.ok()?.bytes().to_vec()).map(|o| (e, o))).collect();
-        Ok(self.sums_apart(&own))
+        let own: Vec<(u32, Arc<Made>)> = now.into_iter().filter(|o| of.contains(&u64::from(o.0))).filter_map(|(e, _, o)| Some((e, o.ok()?))).collect();
+        Ok(self.apart(&own))
     }
 
     /// The same for objects from anywhere.
     pub fn objects_behave(&self, all: Vec<(u32, Object)>) -> Result<BTreeMap<u64, (Verdict, String)>, ToolError> {
-        deep(|| self.beside(all.into_iter().map(|(e, o)| (e, String::new(), Ok(Arc::new(o)))).collect()))
+        deep(|| self.beside(all.into_iter().map(|(e, o)| (e, String::new(), Ok(Arc::new(Made::Visual(o))))).collect()))
     }
 
     fn beside(&self, all: Vec<(u32, String, Came)>) -> Result<BTreeMap<u64, (Verdict, String)>, ToolError> {
         let mut out = BTreeMap::new();
-        let mut open: Vec<(u32, String, Vec<u8>)> = Vec::new();
+        let mut open: Vec<(u32, String, Arc<Made>)> = Vec::new();
         // The runs seldom reach a sum deep in a function, and what it rounds to may be a bit apart.
         let mut sums: BTreeMap<u32, String> = BTreeMap::new();
         {
             let known = self.behaved.lock().unwrap_or_else(PoisonError::into_inner);
             for (e, _, o) in all {
-                let Some((o, c)) = o.ok().and_then(|o| self.split.compiled(e, &o).map(|c| (o, c))) else { continue };
-                let print = print_of(&c);
+                let Some((o, print)) = o.ok().and_then(|o| self.side.print(e, &o).map(|p| (o, p))) else { continue };
                 match known.get(&(u64::from(e), print.clone())) {
                     Some(v) => _ = out.insert(u64::from(e), v.clone()),
                     None => {
-                        if let Some((a, b)) = fractions::both(&self.split, e, &c) {
-                            let (a, b) = fractions::unlike(&a, &b);
-                            if let Some(first) = a.first().or(b.first()) {
-                                sums.insert(e, format!("a sum is worked out in another order: {first}"));
-                            }
+                        if let Some((a, b)) = self.side.sums(e, &o)
+                            && let Some(first) = a.first().or(b.first())
+                        {
+                            sums.insert(e, format!("a sum is worked out in another order: {first}"));
                         }
-                        open.push((e, print, o.bytes().to_vec()));
+                        open.push((e, print, o));
                     }
                 }
             }
         }
-        let s = &self.split;
-        let objects: Vec<(u32, Vec<u8>)> = open.iter().map(|o| (o.0, o.2.clone())).collect();
-        if objects.is_empty() {
+        if open.is_empty() {
             return Ok(out);
         }
-        let joined =
-            join::join(s, &s.program.image.data, &objects).ok_or_else(|| ToolError::invalid("There's no room in the program for functions beside its own."))?;
-        let read = Image::pe(joined.program).ok_or_else(|| ToolError::internal("the program with functions beside its own can't be read"))?;
-        let Some(own) = read.sections.last() else { return Ok(out) };
-        let bytes = read.data.get(own.offset as usize..(own.offset + own.raw) as usize).unwrap_or_default().to_vec();
-        let known = Arc::new(beside::Known::new(s, (own.va, bytes), joined.doors));
-        let found: BTreeMap<u32, (Verdict, String)> = joined
-            .places
-            .into_par_iter()
-            .map(|(entry, (at, object))| {
-                let (v, _, why) = beside::compare(s, &known, &beside::Made { entry, at, object });
-                (entry, (v, why))
-            })
-            .collect();
+        let objects: Vec<(u32, Arc<Made>)> = open.iter().map(|o| (o.0, o.2.clone())).collect();
+        let found = self.side.beside(&objects)?;
         let mut kept = self.behaved.lock().unwrap_or_else(PoisonError::into_inner);
         for (e, print, _) in open {
-            let v = found.get(&e).cloned().unwrap_or_else(|| (Verdict::Unknown, joined.left.get(&e).cloned().unwrap_or_default()));
+            let v = found.get(&e).cloned().unwrap_or((Verdict::Unknown, String::new()));
             let v = match (v, sums.remove(&e)) {
                 ((Verdict::Same, _), Some(why)) => (Verdict::Doubt, why),
                 (v, _) => v,
@@ -434,68 +428,25 @@ impl Light {
     /// What scores don't show: names that stand for more than one thing across the program, other
     /// things used by functions that aren't exact, and fractions worked out in another order.
     pub fn check(&self) -> Result<Checked, ToolError> {
-        deep(|| self.checked())
-    }
-
-    fn checked(&self) -> Result<Checked, ToolError> {
-        let s = &self.split;
-        let (mut all, mut exact, mut made) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
-        for (e, _, o) in self.objects(&self.now()?, None)? {
-            let Some((o, c)) = o.ok().and_then(|o| s.compiled(e, &o).map(|c| (o, c))) else { continue };
-            if s.score(e, &o).is_some_and(|n| n.exact) {
-                exact.insert(e);
-            }
-            all.insert(e, things::uses(&s.target(e), &c));
-            made.insert(e, c);
-        }
-        let (settled, clashes) = things::settle(&all, &exact);
-        let mut out = Checked { names: settled.len(), clashes, ..Checked::default() };
-        for (e, c) in made.iter().filter(|m| !exact.contains(m.0)) {
-            let Some(f) = s.program.functions.get(e) else { continue };
-            let o = things::other(&s.program, f, &s.target(*e), c, &settled);
-            if !o.is_none() {
-                out.other.insert(*e, o);
-            }
-            if let Some((a, b)) = fractions::both(s, *e, c) {
-                let (mut a, mut b) = fractions::unlike(&a, &b);
-                if a.is_empty() && b.is_empty() {
-                    let known = |n: &str| settled.get(n).copied().or_else(|| craft_anything_decompile::score::address_in(n));
-                    if let Some((x, y)) = fractions::both_from(s, *e, c, &known) {
-                        (a, b) = fractions::unlike(&x, &y);
-                    }
-                }
-                if !a.is_empty() || !b.is_empty() {
-                    out.sums.insert(*e, (a, b));
-                }
-            }
-        }
-        Ok(out)
+        let all = self.all()?;
+        Ok(deep(|| self.side.check(all)))
     }
 
     /// A program linked from the functions' objects alone, with none of the original's code.
     pub fn link(&self, out: &Path, watch: bool) -> Result<whole::Linked, ToolError> {
-        let made = self.all_objects()?;
-        let done = deep(|| whole::link(&self.split, &made, out, watch)).map_err(ToolError::invalid)?;
-        let places = deep(|| whole::places(&self.split, &done, &made, out));
-        let at = out.with_extension("places");
-        craft_anything_platform::fs::write_atomic(&at, places.as_bytes())?;
-        Ok(done)
+        let made = self.all()?;
+        deep(|| self.side.link(&made, out, watch))
     }
 
     /// The original with every function taken from the source, exact or not, written to `out`.
     /// Gives how many are in it, and why others aren't.
     pub fn joined(&self, out: &Path) -> Result<(usize, BTreeMap<u32, String>), ToolError> {
-        let made = self.all_objects()?;
-        let s = &self.split;
-        let done = deep(|| join::join(s, &s.program.image.data, &made))
-            .ok_or_else(|| ToolError::invalid("There's no room in the program for functions beside its own."))?;
-        craft_anything_platform::fs::write_atomic(out, &done.program)?;
-        Ok((done.places.len(), done.left))
+        let made = self.all()?;
+        deep(|| self.side.joined(&made, out))
     }
 
-    /// The functions' objects, for a program linked from them alone.
-    pub fn all_objects(&self) -> Result<Vec<(u32, Vec<u8>)>, ToolError> {
-        Ok(deep(|| self.objects(&self.now()?, None))?.into_iter().filter_map(|(e, _, o)| Some((e, o.ok()?.bytes().to_vec()))).collect())
+    fn all(&self) -> Result<Vec<(u32, Arc<Made>)>, ToolError> {
+        Ok(deep(|| self.objects(&self.now()?, None))?.into_iter().filter_map(|(e, _, o)| Some((e, o.ok()?))).collect())
     }
 }
 
@@ -517,26 +468,6 @@ pub struct Checked {
     pub clashes: Vec<things::Clash>,
     pub other: BTreeMap<u32, things::Other>,
     pub sums: BTreeMap<u32, (Vec<fractions::Made>, Vec<fractions::Made>)>,
-}
-
-/// The same for the same instructions about the same things, whatever those are called.
-fn print_of(c: &Compiled) -> String {
-    let mut code = c.code.clone();
-    let mut said = String::new();
-    for (at, (r, relative)) in &c.refs {
-        if let Some(b) = code.get_mut(*at as usize..*at as usize + 4) {
-            b.fill(0);
-        }
-        said.push_str(&match r {
-            Refers::Inside(k) => format!("{at} in {k} {relative}\n"),
-            Refers::Symbol { content: Some(b), add, .. } => format!("{at} holds {b:x?}+{add}\n"),
-            Refers::Symbol { name, add, .. } => {
-                let to = score::address_in(name).map(u64::from).or_else(|| address_in_name(name));
-                format!("{at} {}+{add}\n", to.map_or_else(|| "?".to_string(), |a| format!("{a:x}")))
-            }
-        });
-    }
-    sha256_hex([code, said.into_bytes()].concat().as_slice())
 }
 
 #[cfg(test)]

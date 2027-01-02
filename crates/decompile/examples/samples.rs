@@ -2,15 +2,13 @@
 //! and flags, and compare: `samples <manifest.json> <out folder> "<flags>" <sample>...`.
 //! `-I` for the samples' own headers may be among the flags; the result is compiled without it.
 
-#[path = "running/mod.rs"]
-mod running;
-
 use craft_anything_decompile::any::{Any, Near, Written, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
 use craft_anything_decompile::linked;
 use craft_anything_decompile::maker::{Maker, Unit};
 use craft_anything_decompile::pcode::Lifter;
 use craft_anything_decompile::rest;
+use craft_anything_decompile::running;
 use craft_anything_platform::sync::{Mutex, MutexGuard};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
@@ -249,27 +247,7 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
 /// The functions of a finished program.
 fn program(path: &str) -> Result<Vec<Laid>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let file = craft_anything_decompile::linked::read(&bytes, true)?;
-    let l = lifter(mode(&file.laid)).ok_or("no processor definition")?;
-    let mut found = file.functions(&l);
-    // Those with names are its compiler's library, which is known by them as it is from outside.
-    let (library, own): (Vec<_>, Vec<_>) = found.functions.drain(..).partition(|f| !f.name.is_empty());
-    found.functions = own;
-    let known: Vec<(u32, String)> = library.into_iter().map(|f| (f.at, f.name)).collect();
-    // ARM code comes to Thumb code by way of `ldr ip, [pc, #4]; add ip, ip, pc; bx ip`.
-    let over = |a: u32| {
-        let w = |k: u32| found.image.u32(a + k);
-        (w(0) == Some(0xe59f_c004) && w(4) == Some(0xe08c_c00f) && w(8) == Some(0xe12f_ff1c)).then(|| w(12))?.map(|d| a.wrapping_add(12).wrapping_add(d) & !1)
-    };
-    let name = |a: u32| known.iter().find(|k| k.0 == a).map(|k| k.1.clone());
-    let by_way: Vec<(u32, String)> = found.functions.iter().filter_map(|f| Some((f.at, name(over(f.at)?)?))).collect();
-    found.functions.retain(|f| !by_way.iter().any(|b| b.0 == f.at));
-    println!("{} of the library, {} ways to it, {} others", known.len(), by_way.len(), found.functions.len());
-    found.missing.extend(known.iter().cloned().chain(by_way));
-    for f in found.functions.iter_mut().filter(|f| f.name.is_empty()) {
-        f.name = format!("at_{:08x}", f.at);
-    }
-    Ok(vec![found])
+    craft_anything_decompile::finished::read(&bytes, &[]).map(|l| vec![l])
 }
 
 /// Link the samples into one file with what they need of `others`, and read what came out with its

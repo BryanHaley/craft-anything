@@ -31,11 +31,14 @@ pub struct Linked {
 
 /// Whether a file is linked, and not an object or an archive.
 pub fn is_linked(bytes: &[u8]) -> bool {
-    object::File::parse(bytes).is_ok_and(|f| matches!(f.kind(), object::ObjectKind::Executable | object::ObjectKind::Dynamic))
+    crate::brew::is(bytes) || object::File::parse(bytes).is_ok_and(|f| matches!(f.kind(), object::ObjectKind::Executable | object::ObjectKind::Dynamic))
 }
 
 /// Read a program or shared library; `named` to use the names it has of its own functions.
 pub fn read(bytes: &[u8], named: bool) -> Result<Linked, String> {
+    if let Some(m) = crate::brew::Module::read(bytes) {
+        return Ok(Linked { laid: m.laid(), ..Linked::default() });
+    }
     let f = object::File::parse(bytes).map_err(|e| e.to_string())?;
     let processor = processor(&f, bytes).ok_or_else(|| format!("a processor that isn't known: {:?}", f.architecture()))?;
     let order = Order { big: !f.is_little_endian() };
@@ -293,6 +296,7 @@ fn windows(f: &object::File<'_>, bytes: &[u8], shift: u64, order: Order, out: &m
     if f.is_64()
         && let Some(s) = l.image.sections.iter().find(|s| s.name == ".pdata").cloned()
     {
+        let mut told = Vec::new();
         for k in 0..s.raw / 12 {
             let word = |o: u32| l.image.u32(s.va + 12 * k + o);
             let (Some(a), Some(z), Some(unwind)) = (word(0), word(4), word(8)) else { break };
@@ -302,6 +306,7 @@ fn windows(f: &object::File<'_>, bytes: &[u8], shift: u64, order: Order, out: &m
             // One that goes on from another entry is a piece of that function.
             let chained = l.image.read(here(base) + unwind, 1).is_some_and(|b| b[0] >> 3 & 4 != 0);
             let (a, z) = (here(base) + a, here(base) + z);
+            told.push((a, here(base) + unwind));
             // It's part of that one when it's right behind it.
             match out.starts.range_mut(..a).next_back().filter(|(_, end)| chained && **end == a) {
                 Some((_, end)) => *end = z,
@@ -309,6 +314,7 @@ fn windows(f: &object::File<'_>, bytes: &[u8], shift: u64, order: Order, out: &m
                 None => _ = out.starts.insert(a, z),
             }
         }
+        l.cleanups = crate::cleanups::find(&l.image, here(base), &told);
     }
     for e in f.exports().unwrap_or_default() {
         let at = here(e.address());
@@ -394,6 +400,20 @@ impl Linked {
         self
     }
 
+    /// The names of what is known to be a library's ([`crate::brought`]). It isn't read, so which of
+    /// ARM's two kinds of code it is says nothing of the program's own.
+    #[must_use]
+    pub fn with(mut self, known: &[crate::brought::Brought]) -> Self {
+        for k in known {
+            for f in &k.functions {
+                self.starts.insert(f.at, if f.size > 0 { f.at + f.size } else { 0 });
+                self.laid.functions.retain(|g| g.at != f.at);
+                self.laid.functions.push(f.clone());
+            }
+        }
+        self
+    }
+
     /// Find the functions ([`crate::starts`]).
     pub fn functions(mut self, lifter: &Lifter) -> Laid {
         let l = &mut self.laid;
@@ -408,8 +428,17 @@ impl Linked {
         let front = crate::abi::abi(usual).and_then(|a| Front::new(a, lifter, &|r| l.held(r)));
         let (found, never) = Finder::new(&l.image, front, lifter, &l.missing, starts).leaving_out(&self.pieces).find();
         l.never = never;
+        // A linker's way to a function of another file is that function.
+        let way = |at: u32, end: u32| {
+            let to = l.image.read(at, 6).filter(|b| l.coff && end - at == 6 && b[..2] == [0xff, 0x25])?;
+            let slot = at.wrapping_add(6).wrapping_add(u32::from_le_bytes(to[2..].try_into().ok()?));
+            l.missing.get(&slot).cloned()
+        };
+        let ways: Vec<(u32, String)> = found.iter().filter_map(|(at, end)| Some((*at, way(*at, *end)?))).filter(|_| l.processor == "x64").collect();
+        l.missing.extend(ways.iter().cloned());
         l.functions = found
             .into_iter()
+            .filter(|(at, _)| !l.cleanups.contains_key(at) && !ways.iter().any(|w| w.0 == *at))
             .map(|(at, end)| {
                 let known = names.get(&at);
                 Named { at, size: end - at, name: known.map_or(String::new(), |n| n.name.clone()), local: known.is_none_or(|n| n.local), shared: false }

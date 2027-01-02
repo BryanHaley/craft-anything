@@ -418,6 +418,20 @@ fn a_loop_to_the_zero_is_a_length() {
     assert!(s.contains("return strlen(") && !s.contains("while"), "{s}");
 }
 
+/// A structure's member that's called is declared as the function it is; one that's given something
+/// too stays a number.
+#[test]
+fn a_member_that_is_called_is_a_function() {
+    // push esi; mov esi, [esp+8]; mov eax, [esi+4]; push eax; call [esi+8]; push 3; call [esi+12]; add esp, 8; pop esi; ret
+    let code = [0x56, 0x8b, 0x74, 0x24, 8, 0x8b, 0x46, 4, 0x50, 0xff, 0x56, 8, 0x6a, 3, 0xff, 0x56, 12, 0x83, 0xc4, 8, 0x5e, 0xc3];
+    let s = visual(&code);
+    assert!(s.contains("(*field_8)(int)") && s.contains("->field_8(") && s.contains("->field_c(3)") && !s.contains("(*)("), "{s}");
+    // mov dword [esi+8], 0 after the calls
+    let put = [&code[..20], &[0xc7, 0x46, 8, 0, 0, 0, 0], &code[20..]].concat();
+    let s = visual(&put);
+    assert!(!s.contains("(*field_8)") && s.contains("(*field_c)(int)"), "{s}");
+}
+
 fn signs(code: &[u8]) -> craft_anything_decompile::signs::Signs {
     let l = lifter("x86").expect("a processor");
     Any::new(laid("x86", false, code), None, PLAIN, &l).expect("a convention").signs(AT, &l)

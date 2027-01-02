@@ -332,6 +332,98 @@ impl Reader<'_> {
     }
 }
 
+/// A name as Visual C++ would spell its function and class, whichever way its compiler spells them:
+/// `Draw__4FireFi` and `_ZN4Fire4DrawEi` are both `?Draw@Fire@@` with what they take after that. None
+/// for one that is spelled so already, or that is C's.
+pub fn neutral(name: &str) -> Option<String> {
+    if name.starts_with('?') {
+        return None;
+    }
+    name.strip_prefix("_Z").map_or_else(|| older(name), itanium)
+}
+
+/// Names with how long each is in front of it, one after another: `5Outer5Inner`.
+struct Lengths<'a>(&'a str);
+
+impl<'a> Lengths<'a> {
+    fn next(&mut self) -> Option<&'a str> {
+        let digits = self.0.bytes().take_while(u8::is_ascii_digit).count();
+        let n: usize = self.0.get(..digits)?.parse().ok()?;
+        let own = self.0.get(digits..digits + n).filter(|_| n > 0)?;
+        self.0 = &self.0[digits + n..];
+        Some(own)
+    }
+}
+
+/// What kind of member a name is of a class.
+fn spelled(own: &str, classes: &[&str], rest: &str) -> String {
+    let inside: String = classes.iter().rev().map(|c| format!("{c}@")).collect();
+    format!("{own}@{inside}@{rest}")
+}
+
+fn itanium(name: &str) -> Option<String> {
+    let (table, name) = name.strip_prefix("TV").map_or((false, name), |n| (true, n));
+    let nested = name.strip_prefix('N');
+    let mut rest = Lengths(nested.unwrap_or(name).trim_start_matches(['K', 'V', 'L']));
+    let mut all = Vec::new();
+    while let Some(n) = rest.next() {
+        all.push(n);
+        if nested.is_none() {
+            break;
+        }
+        rest.0 = rest.0.trim_start_matches('L');
+    }
+    let after = rest.0;
+    if table {
+        return (!all.is_empty()).then(|| format!("??_7{}6B@", spelled("", &all, "").trim_start_matches('@')));
+    }
+    let free = |w: &str| after.starts_with(w) && all.is_empty();
+    if free("nw") || free("dl") {
+        return Some(format!("{}{after}", if free("nw") { "??2@Y" } else { "??3@Y" }));
+    }
+    let end = |kinds: &[&str]| kinds.iter().find_map(|k| after.strip_prefix(k));
+    if let Some(r) = end(&["C1E", "C2E", "C3E"]) {
+        return Some(format!("??0{}", spelled("", &all, r).trim_start_matches('@')));
+    }
+    if let Some(r) = end(&["D0E", "D1E", "D2E"]) {
+        return Some(format!("??1{}", spelled("", &all, r).trim_start_matches('@')));
+    }
+    let own = all.pop()?;
+    Some(format!("?{}", spelled(own, &all, after.strip_prefix('E').unwrap_or(after))))
+}
+
+/// As the first C++ compiler did, and ARM's, CodeWarrior and old GCCs after it.
+fn older(name: &str) -> Option<String> {
+    let from = name.find(|c| c != '_')?;
+    let cut = name[from..].match_indices("__").map(|m| m.0 + from).find(|k| name[k + 2..].starts_with(|c: char| c.is_ascii_digit() || "FQ".contains(c)))?;
+    let (own, rest) = (&name[..cut], &name[cut + 2..]);
+    let mut classes = Vec::new();
+    let mut after = Lengths(rest);
+    if let Some(r) = rest.strip_prefix('Q') {
+        let n = r.chars().next()?.to_digit(10)?;
+        after = Lengths(r[1..].trim_start_matches('_'));
+        for _ in 0..n {
+            classes.push(after.next()?);
+        }
+    } else if !rest.starts_with('F') {
+        classes.push(after.next()?);
+    }
+    let after = after.0;
+    // A plain function's name may have two of them in it, with a number after.
+    if classes.is_empty() && !after.starts_with('F') || !(after.is_empty() || after.starts_with(['F', 'C', 'S', 'V', '_'])) {
+        return None;
+    }
+    let class = || spelled("", &classes, after).trim_start_matches('@').to_string();
+    Some(match own {
+        "__ct" => format!("??0{}", class()),
+        "__dt" => format!("??1{}", class()),
+        "__VTABLE" => format!("??_7{}6B@", spelled("", &classes, "").trim_start_matches('@')),
+        "__nw" => format!("??2@Y{after}"),
+        "__dl" => format!("??3@Y{after}"),
+        _ => format!("?{}", spelled(own, &classes, after)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

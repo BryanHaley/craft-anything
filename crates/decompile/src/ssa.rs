@@ -194,6 +194,8 @@ pub struct Ssa {
     pub differences: BTreeSet<u32>,
     /// Values copied from register to register whole: that's how wide they are, whatever's looked at.
     pub whole: BTreeSet<Id>,
+    /// Values that were made wider from so few of their bytes: nobody does that with a wider one.
+    pub few: BTreeMap<Id, u32>,
     /// How far apart two bytes of the stack are in its places here: two for 16-bit code
     /// ([`crate::short`]).
     pub step: i32,
@@ -437,6 +439,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             real: BTreeSet::new(),
             differences: BTreeSet::new(),
             whole: BTreeSet::new(),
+            few: BTreeMap::new(),
             step: 1,
             fractions: BTreeSet::new(),
             soft: 0,

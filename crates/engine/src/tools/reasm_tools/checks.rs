@@ -23,7 +23,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: CHECK_TOOL,
         title: "Check what scores don't show",
-        summary: "In instruction matching, for a split of a 32-bit Windows program built with Visual C++: find what a function's score can't show. Lists names that stand for more than one address across the program; calls, data and constants that differ in functions that aren't exact; floating-point sums added or rounded in another order; functions that do something else than the original's when both are run in an emulator from the same made-up inputs; and each source file's casts, raw offsets, made-up names, jumps and lines. link writes a program with none of the original's code in it, made by the toolchain's own linker and libraries: run the project's check on that one too, as exact functions beside it hide a wrong name elsewhere. watch writes the same with each function noting that it ran; run the check on it, then give the craft-seen.bin it leaves as seen, to list the functions no recording reaches. Compiles every function by itself, so nothing has to be built first.",
+        summary: "In instruction matching, for a split of a 32-bit Windows program built with Visual C++, or a project started from a compiler's description (native_match_start): find what a function's score can't show. Lists names that stand for more than one address across the program; calls, data and constants that differ in functions that aren't exact; floating-point sums added or rounded in another order; functions that do something else than the original's when both are run in an emulator from the same made-up inputs; and each source file's casts, raw offsets, made-up names, jumps and lines. link writes a program with none of the original's code in it, made by the toolchain's own linker and libraries: run the project's check on that one too, as exact functions beside it hide a wrong name elsewhere. watch writes the same with each function noting that it ran; run the check on it, then give the craft-seen.bin it leaves as seen, to list the functions no recording reaches. Compiles every function by itself, so nothing has to be built first.",
         beginner: "Looks for mistakes in the rebuilt program that a high matching score would hide.",
         toolset: Toolset::Native,
         effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM).union(Effects::LAUNCHES_PROCESS),
@@ -68,7 +68,7 @@ fn native_match_check(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let folder = tidy::folder_of(&p.folder)?;
     let l = light::of(&folder).ok_or_else(|| {
         ToolError::invalid(
-            "This split can't be checked this way: it takes a 32-bit Windows program built with Visual C++, a hybrid record and its compiler here.",
+            "This project can't be checked this way: it takes a hybrid record and its compiler here, for a 32-bit Windows program built with Visual C++ or one started from a compiler's description (native_match_start).",
         )
     })?;
     let graded = l.grade()?;

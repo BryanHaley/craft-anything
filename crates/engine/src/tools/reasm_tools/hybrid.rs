@@ -266,7 +266,7 @@ pub(super) fn load_manifest(folder: &Path) -> Result<Manifest, ToolError> {
     if m.version != MANIFEST_VERSION {
         return Err(ToolError::invalid(format!("{} is version {}, not {MANIFEST_VERSION}", mpath.display(), m.version)));
     }
-    if m.moved_units.is_empty() {
+    if m.moved_units.is_empty() && !super::described::is(folder) {
         return Err(ToolError::invalid("This split has no moved build, which a hybrid build is made from")
             .with_remediation("Split again with portable on (the default)."));
     }
@@ -278,12 +278,15 @@ pub(super) fn record_or_new(ctx: &Ctx<'_>, folder: &Path) -> Result<Record, Tool
     if let Some(r) = load_record(folder)? {
         return Ok(r);
     }
+    if super::described::is(folder) {
+        return super::described::record(folder);
+    }
     let (compiler, flags, flags_from, best_effort) = set_up(ctx, folder)?;
     Ok(Record { flags, flags_from, best_effort, ..Record::new(compiler) })
 }
 
 impl Record {
-    fn new(compiler: Compiler) -> Self {
+    pub(super) fn new(compiler: Compiler) -> Self {
         Self {
             version: RECORD_VERSION,
             compiler,

@@ -6,8 +6,9 @@ use super::beside::Verdict;
 use super::hybrid::{self, Record, symbol_ok};
 use super::hybrid::{RECORD, load_manifest};
 use super::roadmap::{self, Score};
-use super::write;
+use super::{described, write};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use craft_anything_decompile::drafts;
 use craft_anything_decompile::first::{self, Kind, Report};
 use craft_anything_decompile::split::Split;
 use craft_anything_evidence::ToolError;
@@ -72,6 +73,9 @@ fn native_match_first_pass(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     }
     let m = load_manifest(&folder)?;
     let mut rec = hybrid::record_or_new(ctx, &folder)?;
+    if described::is(&folder) {
+        return of_described(ctx, &p, &folder, rec);
+    }
     if rec.compiler.family != "msvc" || !m.processor.eq_ignore_ascii_case("x86") {
         return Err(ToolError::invalid(format!(
             "a first pass is only written for 32-bit x86 programs made by Visual C++; this one is {} code made by {}",
@@ -115,6 +119,20 @@ fn native_match_first_pass(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let mut out = told(&folder, &r, added, p.every);
     out["written_again"] = json!(righted);
     Ok(ToolOutput::Value(out))
+}
+
+/// The same for a program whose compiler is known by its description: every function as it's first
+/// written, with no search for a nearer form.
+fn of_described(ctx: &Ctx<'_>, p: &FirstPassParams, folder: &Path, mut rec: Record) -> Result<ToolOutput, ToolError> {
+    if !rec.functions.is_empty() {
+        return Ok(ToolOutput::Value(json!({"summary": "The program's functions have been written already.", "functions": 0})));
+    }
+    ctx.report(None, "Writing source for every function".to_string());
+    let r = super::light::deep(|| drafts::write(&described::open(folder)?, &folder.join(FOLDER))).map_err(ToolError::invalid)?;
+    ctx.cancel.check()?;
+    let added = add(folder, &mut rec, &r, p.every);
+    save(folder, &rec)?;
+    Ok(ToolOutput::Value(told(folder, &r, added, p.every)))
 }
 
 /// Write again each draft that does something else than the original's function when both are run

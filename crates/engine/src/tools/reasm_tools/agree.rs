@@ -897,7 +897,8 @@ pub fn agree(l: &Light, stop: &dyn Fn() -> bool) -> Result<Agreed, ToolError> {
                 for (e, why) in &why {
                     let own = mine.iter().find(|r| r.entry == *e).map_or("", |r| r.text.as_str());
                     let (text, uses) = touched.get(e).map_or((own, None), |t| (t.0.as_str(), Some(&t.1)));
-                    let lines: Vec<String> = why.lines().map(|w| format!("{w} {}", line_of(w, text))).collect();
+                    let above = mine.iter().find(|r| r.entry == *e).map_or(0, |r| r.lines_before());
+                    let lines: Vec<String> = why.lines().map(|w| format!("{w} {}", line_of(w, text, above))).collect();
                     let mut named = blamed(&lines, &changes);
                     match uses {
                         Some(u) => named.retain(|t| u.contains_key(t)),
@@ -905,6 +906,16 @@ pub fn agree(l: &Light, stop: &dyn Fn() -> bool) -> Result<Agreed, ToolError> {
                         None => {
                             let kinds: BTreeSet<String> = why.split('\'').skip(1).step_by(2).map(kind).collect();
                             named.retain(|t| changes.iter().any(|c| c.thing == *t && (kinds.contains(&c.is) || matches!(c.thing, Thing::Built(_)))));
+                        }
+                    }
+                    // A mistake in what everyone shares is its type's who has it, not everyone's.
+                    let shared: BTreeSet<String> =
+                        why.lines().filter(|w| !w.starts_with("line ") && w.contains('\'')).flat_map(|w| w.split('\'').skip(1).step_by(2)).map(kind).collect();
+                    if !shared.is_empty() {
+                        let by_type: BTreeSet<Thing> =
+                            changes.iter().filter(|c| shared.contains(c.is.trim_end_matches('*'))).map(|c| c.thing.clone()).collect();
+                        if !by_type.is_empty() {
+                            named = by_type;
                         }
                     }
                     if named.is_empty() {
@@ -1003,8 +1014,11 @@ fn by_name(changes: &[Change]) -> BTreeMap<&str, Vec<&Change>> {
 }
 
 /// The line a compiler's message is about.
-fn line_of<'a>(said: &str, text: &'a str) -> &'a str {
-    said.strip_prefix("line ").and_then(|s| number_of(s.split(':').next()?)).and_then(|n| text.lines().nth((n as usize).saturating_sub(1))).unwrap_or_default()
+fn line_of<'a>(said: &str, text: &'a str, before: usize) -> &'a str {
+    said.strip_prefix("line ")
+        .and_then(|s| number_of(s.split(':').next()?))
+        .and_then(|n| text.lines().nth((n as usize).checked_sub(1 + before)?))
+        .unwrap_or_default()
 }
 
 /// The changes to things that `said` names.

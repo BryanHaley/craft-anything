@@ -74,6 +74,9 @@ pub struct Proto {
     pub rest: Option<i32>,
     /// What it gives is what the code says, and there's nothing to guess.
     pub sure: bool,
+    /// How many of the registers for whole arguments can have one of its, when some call of it has
+    /// nothing in the next and it only hands that on.
+    pub within: Option<usize>,
     /// Set when it's known by name, not worked out from its code.
     pub name: Option<String>,
 }

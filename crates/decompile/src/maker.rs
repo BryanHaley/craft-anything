@@ -39,6 +39,10 @@ pub struct Maker {
     /// One command for many files, where starting it takes longer than compiling: their names go
     /// after it, and it makes each one's `.o` and `.log` itself. Linux only.
     pub batch: Option<Vec<String>>,
+    /// Given many sources and no name for an object, it compiles them all and calls each object
+    /// after its source: starting it takes longer than compiling.
+    #[serde(default)]
+    pub many: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -461,19 +465,48 @@ impl Maker {
     }
 
     /// Compile many files with few commands where the compiler takes more than one source: starting
-    /// it takes longer than compiling. What gave no object is compiled again by itself, for what's
-    /// said about it alone.
+    /// it takes longer than compiling. What gave no object and of which nothing is said is compiled
+    /// again by itself.
     fn in_one_go(&self, dir: &Path, commands: &[Vec<Vec<String>>]) -> Vec<String> {
-        let lines: Option<Vec<Vec<Vec<String>>>> = commands.chunks(100).enumerate().map(|(k, c)| Some(vec![joined(c, 100 * k)?])).collect();
-        let Some(lines) = lines.filter(|_| commands.len() > 1) else { return self.here(dir, commands) };
-        self.here(dir, &lines);
+        if commands.len() < 2 || joined(&commands[..1], &[0], self.many).is_none() {
+            return self.here(dir, commands);
+        }
         // Without a name for its object, a compiler calls it after its source.
-        let done = |k: &usize| std::fs::rename(dir.join(format!("u{k}.obj")), dir.join(format!("u{k}.o"))).is_ok();
-        let left: Vec<usize> = (0..commands.len()).filter(|k| !done(k)).collect();
-        let again: Vec<Vec<Vec<String>>> = left.iter().map(|k| commands[*k].clone()).collect();
+        let done = |k: &usize| {
+            let own = dir.join(format!("u{k}.o"));
+            own.is_file() || std::fs::rename(dir.join(format!("u{k}.obj")), own).is_ok()
+        };
         let mut said = vec![String::new(); commands.len()];
-        for (k, text) in left.into_iter().zip(self.here(dir, &again)) {
-            said[k] = text;
+        let mut groups: Vec<Vec<usize>> = (0..commands.len()).collect::<Vec<_>>().chunks(100).map(<[usize]>::to_vec).collect();
+        while !groups.is_empty() {
+            let line = |g: &Vec<usize>| -> Option<Vec<Vec<String>>> {
+                let all: Vec<Vec<Vec<String>>> = g.iter().map(|k| commands[*k].clone()).collect();
+                if g.len() == 1 { all.into_iter().next() } else { Some(vec![joined(&all, g, self.many)?]) }
+            };
+            let Some(lines) = groups.iter().map(line).collect::<Option<Vec<_>>>() else { return self.here(dir, commands) };
+            let texts = self.here(dir, &lines);
+            let mut next = Vec::new();
+            for (g, text) in groups.into_iter().zip(texts) {
+                if let [k] = g[..] {
+                    let _ = done(&k);
+                    said[k] = text;
+                    continue;
+                }
+                for (k, own) in of_each(&text) {
+                    if g.contains(&k) {
+                        said[k].push_str(&own);
+                    }
+                }
+                let left: Vec<usize> = g.iter().copied().filter(|k| !done(k) && !said[*k].contains("rror")).collect();
+                if left.len() == g.len() {
+                    next.extend(left.into_iter().map(|k| vec![k]));
+                    continue;
+                }
+                // One that breaks the compiler takes all after it along.
+                let (first, rest) = left.split_at(left.len().min(1));
+                next.extend([first, rest].into_iter().filter(|x| !x.is_empty()).map(<[usize]>::to_vec));
+            }
+            groups = next;
         }
         said
     }
@@ -568,16 +601,20 @@ fn optimises(flag: &str) -> bool {
     }
 }
 
-/// One command for what several do, the first of them for source `from`, when they're one of the
+/// One command for what several do, each for the source of its number, when they're one of the
 /// Windows compilers' that differ in nothing but their source and object.
-pub fn joined(commands: &[Vec<Vec<String>>], from: usize) -> Option<Vec<String>> {
+pub fn joined(commands: &[Vec<Vec<String>>], numbers: &[usize], many: bool) -> Option<Vec<String>> {
     let mut whole: Option<Vec<String>> = None;
     let mut sources = Vec::new();
-    for (k, c) in commands.iter().enumerate() {
+    for (c, number) in commands.iter().zip(numbers) {
         let [line] = c.as_slice() else { return None };
-        let stem = format!("u{}", from + k);
+        let stem = format!("u{number}");
         let (object, source) = (format!("/Fo{stem}.o"), [format!("{stem}.c"), format!("{stem}.cpp")]);
         let mut rest = line.clone();
+        let named = format!("{stem}.o");
+        if let Some(k) = rest.windows(2).position(|w| many && w[0] == "-o" && w[1] == named) {
+            rest.splice(k..k + 2, [object.clone()]);
+        }
         let count = rest.len();
         rest.retain(|a| *a != object && !source.contains(a));
         if rest.len() + 2 != count || whole.as_ref().is_some_and(|w| *w != rest) {
@@ -589,6 +626,47 @@ pub fn joined(commands: &[Vec<Vec<String>>], from: usize) -> Option<Vec<String>>
     let mut whole = whole?;
     whole.extend(sources);
     Some(whole)
+}
+
+/// What a compiler given several sources says of each, by its number: most lines name the one
+/// they're about. What doesn't is of the one named alone on a line before it, or after it with how
+/// many mistakes there were.
+pub fn of_each(said: &str) -> Vec<(usize, String)> {
+    // `u12.cpp` in a line, and what's around it.
+    let named = |l: &str| -> Option<(usize, bool, bool)> {
+        l.match_indices('u').find_map(|(at, _)| {
+            let apart = !l[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            let (stem, rest) = l[at + 1..].split_once('.').filter(|_| apart)?;
+            let rest = rest.strip_prefix("cpp").or_else(|| rest.strip_prefix('c'))?;
+            let first = l[..at].trim().is_empty();
+            Some((stem.parse().ok()?, first && rest.trim().is_empty(), first && rest.starts_with(": ") && rest.contains(" error")))
+        })
+    };
+    let mut out: BTreeMap<usize, String> = BTreeMap::new();
+    let mut open = String::new();
+    let mut of: Option<usize> = None;
+    for l in said.lines() {
+        let to = match named(l) {
+            Some((k, _, true)) => {
+                out.entry(k).or_default().push_str(&std::mem::take(&mut open));
+                of = None;
+                continue;
+            }
+            Some((k, true, _)) => {
+                of = Some(k);
+                out.entry(k).or_default();
+                continue;
+            }
+            Some((k, ..)) => {
+                of = Some(k);
+                out.entry(k).or_default()
+            }
+            None => of.map_or(&mut open, |k| out.entry(k).or_default()),
+        };
+        to.push_str(l);
+        to.push('\n');
+    }
+    out.into_iter().collect()
 }
 
 /// The same source for a compiler from before `//` started a comment in C.

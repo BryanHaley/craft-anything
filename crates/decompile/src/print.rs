@@ -510,7 +510,10 @@ impl<'a> Printer<'a> {
         if (named.remove(high) | named.remove(whole)) && !self.l.attributes {
             let _ = writeln!(o, "{0} __mulh({0}, {0});\nunsigned {0} __umulh(unsigned {0}, unsigned {0});", self.l.long);
         }
-        for n in named.iter().filter(|n| !KNOWN.iter().any(|k| k.0 == **n) && !n.starts_with("__builtin_")) {
+        for b in named.iter().filter_map(|n| crate::built::named(n)) {
+            let _ = writeln!(o, "{}{};\n#pragma intrinsic({})", self.l.linkage(), b.declared, b.name);
+        }
+        for n in named.iter().filter(|n| !KNOWN.iter().any(|k| k.0 == **n) && !n.starts_with("__builtin_") && crate::built::named(n).is_none()) {
             let two = matches!(*n, "pow" | "atan2" | "fmod");
             let _ = writeln!(o, "{}double {n}(double{});", self.l.linkage(), if two { ", double" } else { "" });
             if self.l.visual && !matches!(*n, "ceil" | "floor") {
@@ -597,9 +600,9 @@ impl<'a> Printer<'a> {
                 // One that never comes back has to say so where the compiler doesn't know it.
                 let never = decls.iter().any(|d| !d.1.returns && self.known(&d.0.0) == Some(k));
                 let (before, after) = if never { self.l.never } else { ("", "") };
+                // The library is C's, and says the same of what's thrown as a function of the program's.
+                o.push_str(self.l.linkage());
                 if self.linked() {
-                    // The library is C's, and says the same of what's thrown as a function of the program's.
-                    o.push_str(self.l.linkage());
                     o.push_str(self.quiet());
                 }
                 let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, self.l.attributes));
@@ -811,6 +814,10 @@ impl<'a> Printer<'a> {
     }
 
     fn owned(&self, a: u32) -> String {
+        // An import that's called by way of its slot.
+        if self.l.never.0.contains("declspec") && self.p.names.contains_key(&a) && self.p.image.mapped(a) && !self.p.image.is_code(a) {
+            return "__declspec(dllimport) ".into();
+        }
         self.p.own.get(&a).map_or_else(String::new, |o| self.l.owned(o.0, o.1))
     }
 
@@ -1140,6 +1147,7 @@ impl<'a> Printer<'a> {
             Expr::Cast(t, x) if self.l.wide && t.size() == 8 && x.is_address() => return self.ptr(x, l, rank),
             Expr::Call(c) if matches!(c.who, Who::At { at, .. } if self.gives(at, c.gives) == Some(l)) => return self.call(c),
             Expr::Call(c) if self.done_on(e).is_some_and(|s| s.1 == l) => return self.call(c),
+            Expr::Call(c) if self.signature(c).is_some_and(|s| s.gives.1 == Some(l)) => return self.call(c),
             Expr::Call(c) if let Some(new) = self.new_object(c, l) => return new,
             Expr::Made(k, c) if self.linked() && self.t.handed_by(*k, c) == Some(l) => {
                 let s = format!("&{}", self.calling(c, true));
@@ -1164,7 +1172,8 @@ impl<'a> Printer<'a> {
                     if to == l {
                         return s;
                     }
-                    let s = format!("({}){s}", self.star(l));
+                    // No pointer to a function is made one to anything else at once.
+                    let s = format!("({}){}{s}", self.star(l), if self.is_function(a) { "(int)" } else { "" });
                     return if rank > 11 { format!("({s})") } else { s };
                 }
             }
@@ -1354,6 +1363,17 @@ impl<'a> Printer<'a> {
         Some(format!("&{}->field_{k:x}", self.ptr(from, l, 20)))
     }
 
+    /// Whether a place is a member that's a function.
+    fn is_function(&self, a: &Expr) -> bool {
+        let Some((vars, more)) = self.vars.get(&self.s.entry) else { return false };
+        self.t.within(a, self.s, vars, more).and_then(|(l, k)| self.t.field(l, more, k)).is_some_and(|f| f.call.is_some())
+    }
+
+    /// What a member points to: a function is an address of anything.
+    fn kept_in(&self, f: &crate::types::Field) -> Option<usize> {
+        f.to.or_else(|| f.call.as_ref().and_then(|_| self.t.plain_of(Ty::Void)))
+    }
+
     /// Memory at an address as a field: how it's written, its type, and what it points to.
     fn lvalue(&self, a: &Expr) -> Option<(String, Ty, Option<usize>)> {
         // A structure's name says nothing of the segment, and an array has no fields.
@@ -1375,7 +1395,7 @@ impl<'a> Printer<'a> {
         {
             let f = self.t.field(*l, &[], 0)?;
             self.full(*l);
-            return Some((format!("{}.{}", self.var(*v), self.t.path(*l, &[], 0)), f.ty, f.to));
+            return Some((format!("{}.{}", self.var(*v), self.t.path(*l, &[], 0)), f.ty, self.kept_in(f)));
         }
         if let Expr::Local(v, 0) = a
             && self.is_param(*v)
@@ -1391,6 +1411,11 @@ impl<'a> Printer<'a> {
         }
         let (vars, more) = self.vars.get(&self.s.entry)?;
         let (l, k) = self.t.within(a, self.s, vars, more)?;
+        if let (Expr::Func(f), at @ ..=-1) = crate::types::apart(a) {
+            let f = self.name_of(*f);
+            let to = self.t.field(l, more, k)?.to.filter(|_| at % 4 == 0)?;
+            return Some((format!("(({}*){f})[{}]", self.star(to), at / 4), self.l.word(), Some(to)));
+        }
         let layout = self.layout(l)?;
         let f = match self.t.field(l, more, k).filter(|_| layout.plain != Some(Ty::Void)) {
             Some(f) => f,
@@ -1404,20 +1429,20 @@ impl<'a> Printer<'a> {
             if self.making && !(self.linked() && self.within.contains(v)) {
                 self.outer_type(*v).filter(|x| *x == l)?;
                 self.full(l);
-                return Some((format!("p{v}->{}", self.t.path(l, more, k)), f.ty, f.to));
+                return Some((format!("p{v}->{}", self.t.path(l, more, k)), f.ty, self.kept_in(f)));
             }
             let Role::Object(b) = self.s.vars.get(*v)?.role else { return None };
             Some(()).filter(|()| self.is_object(*v, l) && k + f.ty.bytes(self.l.short) as i32 <= b as i32 && self.t.among(l, more, k, b as i32))?;
-            return Some((format!("{}.{}", self.var(*v), self.t.path(l, more, k)), f.ty, f.to));
+            return Some((format!("{}.{}", self.var(*v), self.t.path(l, more, k)), f.ty, self.kept_in(f)));
         }
         self.full(l);
         if *from == Expr::This
             && let Some((part, on, at)) = self.in_part(l, k)
             && let Some(f) = self.t.field(on, more, at)
         {
-            return Some((format!("{part}{}", self.t.path(on, more, at)), f.ty, f.to));
+            return Some((format!("{part}{}", self.t.path(on, more, at)), f.ty, self.kept_in(f)));
         }
-        Some((self.member(from, l, k, &self.t.path(l, more, k)), f.ty, f.to))
+        Some((self.member(from, l, k, &self.t.path(l, more, k)), f.ty, self.kept_in(f)))
     }
 
     /// One of several values in a row, the first of which has a name.
@@ -3391,6 +3416,9 @@ impl<'a> Printer<'a> {
                 Who::At { at, .. } if self.known(at).is_some_and(|k| k.gives_pointer()) || self.gives(*at, c.gives).is_some() => {
                     wrap(format!("({word}){}", self.call(c)), 11)
                 }
+                Who::Pointer { .. } if self.signature(c).is_some_and(|s| s.gives.1.is_some() || s.gives.0 == Ty::Far) => {
+                    wrap(format!("({word}){}", self.call(c)), 11)
+                }
                 // Used as a number, as everything is here.
                 Who::Named("memcpy" | "memset") => wrap(format!("({word}){}", self.call(c)), 11),
                 _ => self.call(c),
@@ -3477,6 +3505,7 @@ impl<'a> Printer<'a> {
                     a if self.l.visual && self.points(a).is_some_and(|l| self.star(l) == "char*") => self.ptr(a, self.points(a).unwrap_or(0), 0),
                     a => format!("(char *){}", self.loose(a)),
                 },
+                Who::Named(n) if let Some(to) = crate::built::named(n).and_then(|b| b.pointer).filter(|_| k == 0) => format!("({to}){}", self.loose(a)),
                 Who::Named("memcpy" | "memcmp") if k < 2 => self.any_pointer(a),
                 Who::Named("memset") if k == 0 => self.any_pointer(a),
                 _ => self.e(a, 0),
@@ -3493,6 +3522,21 @@ impl<'a> Printer<'a> {
             Some(x) => x.to_string(),
             None => format!("(void *){s}"),
         }
+    }
+
+    /// How what's called through a structure's member is declared there.
+    fn signature(&self, c: &Call) -> Option<&crate::types::Signature> {
+        if self.making || self.ending || !matches!(c.who, Who::Pointer { .. }) {
+            return None;
+        }
+        let (vars, more) = self.vars.get(&self.s.entry)?;
+        self.t.signature(c, self.s, vars, more)
+    }
+
+    /// That member, as it's reached.
+    fn function_at(&self, at: &Expr) -> Option<String> {
+        let Expr::At(_, a) = at else { return None };
+        self.lvalue(a).map(|l| l.0).filter(|s| s.contains("field_"))
     }
 
     fn calling(&self, c: &Call, made: bool) -> String {
@@ -3544,6 +3588,14 @@ impl<'a> Printer<'a> {
                 let types = self.slot_types(c, 1);
                 let n = self.tables.iter().position(|t| *t == (*k, types.clone(), c.gives)).unwrap_or(0);
                 format!("{}call({})", me(format!("V{n}")), args(1))
+            }
+            Who::Pointer { at, .. } if let Some((t, f)) = self.signature(c).zip(self.function_at(at)) => {
+                let one = |(a, (t, to)): (&Expr, &(Ty, Option<usize>))| match to {
+                    Some(l) => self.ptr(a, *l, 0),
+                    None if *t == Ty::Far && !self.l.far => self.any_pointer(a),
+                    None => self.as_type(a, *t),
+                };
+                format!("{f}({})", c.args.iter().zip(&t.takes).map(one).collect::<Vec<_>>().join(", "))
             }
             Who::Pointer { at, stdcall } => {
                 let types = self.slot_types(c, 0);

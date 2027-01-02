@@ -4,8 +4,10 @@
 //! read back) point to the same kind of thing. What's read and written through all of them are that
 //! thing's fields, and the member functions called on them are its members.
 
+mod called;
 mod parts;
 
+pub use called::Signature;
 pub use parts::Objects;
 
 use crate::classes::Classes;
@@ -243,11 +245,15 @@ impl Graph {
             }
             Expr::Call(c) => match &c.who {
                 Who::At { at, .. } if own.contains(at) => (self.id(Term::Gives(*at)), 0),
+                Who::Pointer { .. } => (self.called(c, s, own)?, 0),
                 _ => return None,
             },
             // One of an array of them is what the array's start points to.
             Expr::Bin(Bin::Add, x, y) if scaled(y) => return self.of(x, s, own),
             Expr::Bin(..) => {
+                if let Some((a, k)) = called::before(e) {
+                    return Some((self.id(Term::Global(a.wrapping_add_signed(k))), 0));
+                }
                 let (x, k) = apart(e);
                 if k == 0 {
                     return None;
@@ -329,6 +335,8 @@ pub struct Field {
     pub ty: Ty,
     /// The layout it points to.
     pub to: Option<usize>,
+    /// It's a function: what its calls say of it.
+    pub call: Option<Box<Signature>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -351,7 +359,12 @@ pub struct Layout {
 impl Layout {
     /// What's at an address nothing looks at.
     fn bytes() -> Self {
-        Self { name: String::new(), fields: BTreeMap::from([(0, Field { ty: Ty::Int(1, true), to: None })]), plain: Some(Ty::Int(1, true)), ..Self::default() }
+        Self {
+            name: String::new(),
+            fields: BTreeMap::from([(0, Field { ty: Ty::Int(1, true), to: None, call: None })]),
+            plain: Some(Ty::Int(1, true)),
+            ..Self::default()
+        }
     }
 
     /// How a pointer to it is declared.
@@ -395,20 +408,31 @@ impl Layout {
             out
         };
         let most = most.or(self.room);
+        let one = |(t, to): &(Ty, Option<usize>)| to.map_or_else(|| l.named(*t), layouts);
+        let declared = |k: i32, f: &Field| match &f.call {
+            Some(c) => {
+                // What's anything may be something that stays as it is.
+                let takes: Vec<String> =
+                    c.takes.iter().map(|t| if *t == (Ty::Far, None) && !self.short { "const void *".to_string() } else { one(t) }).collect();
+                let takes = if takes.is_empty() && !l.plus { "void".to_string() } else { takes.join(", ") };
+                format!("{} ({}*field_{k:x})({takes}); ", one(&c.gives), if c.stdcall { "__stdcall " } else { "" })
+            }
+            None => format!("{} field_{k:x}; ", f.to.map_or_else(|| l.name(f.ty).to_string(), layouts)),
+        };
         let mut all: Vec<(i32, i32, String)> = self
             .fields
             .range(from..)
-            .map(|(k, f)| (*k, k + f.ty.bytes(self.short) as i32, f.to.map_or_else(|| l.name(f.ty).to_string(), layouts)))
-            .chain(self.parts.range(from..).map(|(k, (to, size))| (*k, k + size, whole(*to))))
+            .map(|(k, f)| (*k, k + f.ty.bytes(self.short) as i32, declared(*k, f)))
+            .chain(self.parts.range(from..).map(|(k, (to, size))| (*k, k + size, format!("{} field_{k:x}; ", whole(*to)))))
             .collect();
         all.sort_by_key(|x| x.0);
-        for (k, end, ty) in &all {
+        for (k, end, text) in &all {
             let end = *end;
             if most.is_some_and(|m| end > m) {
                 break;
             }
             out.push_str(&gap(at, *k));
-            out.push_str(&format!("{ty} field_{k:x}; "));
+            out.push_str(text);
             at = end;
         }
         if let Some(m) = most {
@@ -434,7 +458,7 @@ impl Layout {
             let end = k + ty.bytes(short) as i32;
             let free = fields.range(..end).next_back().is_none_or(|(j, f)| j + f.ty.bytes(short) as i32 <= k);
             if free {
-                fields.insert(k, Field { ty, to: None });
+                fields.insert(k, Field { ty, to: None, call: None });
             }
         }
         let plain = match fields.first_key_value() {
@@ -461,6 +485,8 @@ pub struct Types {
     /// Functions that give back a structure in room their caller made, and its size.
     pub handed: BTreeMap<u32, u32>,
     globals: HashMap<u32, usize>,
+    /// What's given back by the functions kept in structures, by the structure and the place.
+    given_by: BTreeMap<(usize, i32), usize>,
     /// What each variable that holds an address points to.
     plain: HashMap<(u32, Var), usize>,
     /// How many bytes an address has.
@@ -608,6 +634,7 @@ impl Types {
                     same(&mut inside, x, y);
                 }
                 Expr::Call(c) => {
+                    g.taken(c, s, &own, &mut inside);
                     let Some(at) = callee(c) else { return };
                     if linked && matches!(c.who, Who::At { member: true, .. }) {
                         let i = g.id(Term::Arg(at, 0));
@@ -779,6 +806,7 @@ impl Types {
             out.passed(p, sources);
             out.members_hold(sources);
         }
+        out.say_called(sources);
         if given.values().any(|g| *g) {
             let l = out.layouts.len();
             out.layouts.push(Layout::bytes());
@@ -1028,6 +1056,7 @@ impl Types {
                 }
             }
         }
+        out.given_by = Self::given_by(g, &index);
         for (t, i) in order {
             let Some(l) = index.get(&i).copied() else { continue };
             match t {
@@ -1121,6 +1150,7 @@ impl Types {
             }
         }
         self.classes = Some(c);
+        self.say_called(sources);
         self
     }
 
@@ -1282,6 +1312,7 @@ impl Types {
                 (at == &k).then_some(*to)
             }
             Expr::Made(k, c) => self.handed_by(*k, c),
+            Expr::Call(c) if matches!(c.who, Who::Pointer { .. }) => self.signature(c, s, vars, more)?.gives.1,
             Expr::Call(c) => self.gives.get(&callee(c)?).copied().filter(|_| self.word == 4 || c.gives.size() == self.word),
             Expr::At(t, a) if t.size() == self.word && !t.is_float() => {
                 if let Some(v) = parameter(a, s) {
@@ -1316,6 +1347,9 @@ impl Types {
     }
 
     pub fn within(&self, a: &Expr, s: &Source, vars: &BTreeMap<Var, usize>, more: &[Layout]) -> Option<(usize, i32)> {
+        if let Some((a, k)) = called::before(a) {
+            return Some((self.globals.get(&a.wrapping_add_signed(k)).copied()?, 0));
+        }
         let (x, k) = apart(a);
         if let Expr::Local(v, j) = x {
             return Some((self.points(&Expr::Local(*v, 0), s, vars, more)?, j + k));

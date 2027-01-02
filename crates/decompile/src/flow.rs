@@ -93,8 +93,10 @@ impl Code {
         let mut comes = false;
         for (r, g) in &self.blocks {
             comes |= matches!(g, Go::Return | Go::Out(_));
+            // By way of the slot an import's address is in, it's the import.
             if let (Go::Stop, Some(o)) = (g, self.ops.get(r.end - 1))
-                && let (OpCode::Call, Some(v)) = (o.code, o.ins.first())
+                && let (OpCode::Call | OpCode::CallIndirect, Some(v)) = (o.code, o.ins.first())
+                && v.space == Space::Ram
             {
                 last.push(v.offset as u32);
             }
@@ -140,6 +142,7 @@ impl Code {
         let (x86, long) = (lifter.processor.name.starts_with('x'), lifter.processor.word == 8);
         let mut text = BTreeMap::new();
         let mut loose = BTreeSet::new();
+        let mut never = std::borrow::Cow::Borrowed(never);
         let (mut fractions, mut moves, mut states) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         while let Some(mut at) = todo.pop() {
             while f.holds(at) && !lifted.contains_key(&at) {
@@ -150,6 +153,12 @@ impl Code {
                     ops.clear();
                 }
                 let n = n.max(1);
+                if x86
+                    && !image.short
+                    && let Some(own) = crate::built::instead(bytes, at, &ops, lifter)
+                {
+                    ops = own;
+                }
                 let mut n = n;
                 if image.short {
                     if let Some((all, long)) = crate::short::searched(image, lifter, at).or_else(|| crate::short::shifted(image, at)) {
@@ -196,7 +205,14 @@ impl Code {
                             on = maybe;
                         }
                         OpCode::BranchIndirect | OpCode::Return => on = maybe,
-                        OpCode::Call | OpCode::CallIndirect if stops(o, never) => on = maybe,
+                        OpCode::Pseudo(_) if crate::built::of(o).is_some_and(|b| !b.1.returns) => on = maybe,
+                        // Later versions of Visual C++ put a trap where nothing comes back to.
+                        OpCode::Call | OpCode::CallIndirect if stops(o, &never) || x86 && !image.short && bytes.get(n as usize) == Some(&0xcc) => {
+                            if !stops(o, &never) {
+                                never.to_mut().insert(site(o));
+                            }
+                            on = maybe;
+                        }
                         _ => {}
                     }
                 }
@@ -218,7 +234,7 @@ impl Code {
         } else {
             lifted.into_iter().map(|(at, (ops, n))| Step { at, ops, next: at + n }).collect()
         };
-        let mut c = Self::cut(f, steps, tables, never)?;
+        let mut c = Self::cut(f, steps, tables, &never)?;
         c.strings = text;
         c.instructions = instructions;
         c.loose = loose;
@@ -297,6 +313,7 @@ impl Code {
                 OpCode::Return if tables.contains_key(&(o.addr as u32)) => first.get(tables[&(o.addr as u32)].first()?).copied().map(Go::To)?,
                 OpCode::Return => Go::Return,
                 OpCode::Call | OpCode::CallIndirect if stops(o, never) => Go::Stop,
+                OpCode::Pseudo(_) if crate::built::of(o).is_some_and(|b| !b.1.returns) => Go::Stop,
                 _ => match next(k) {
                     Some(n) if n == k + 1 => continue,
                     Some(n) => Go::To(n),

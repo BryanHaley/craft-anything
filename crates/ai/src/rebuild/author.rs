@@ -522,6 +522,10 @@ struct Params {
     /// Time after which no other round is started (default 240 minutes).
     #[serde(default)]
     minutes: Option<u64>,
+    /// Do no more than this many parts of the work, and stop: the first three (types shared, things
+    /// declared as they're used, the same said more plainly) ask no model.
+    #[serde(default)]
+    parts: Option<usize>,
 }
 
 fn native_match_readable(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -535,7 +539,7 @@ fn native_match_readable(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     }
     let Some(l) = light::of(&p.folder) else {
         return Err(ToolError::invalid(
-            "This split's functions can't be compared without building the program: only 32-bit Windows programs from Visual C++ can.",
+            "This project's functions can't be compared without building the program: only those of Visual C++'s 32-bit programs can, and those started from a compiler's description (native_match_start).",
         ));
     };
     let mut s = st::read(&p.folder).unwrap_or_default();
@@ -575,7 +579,7 @@ fn native_match_readable(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     };
     let mut said: Vec<String> = Vec::new();
     let mut stopped = None;
-    while started.elapsed().as_secs() < minutes * 60 && !worker.stop.is_cancelled() {
+    while started.elapsed().as_secs() < minutes * 60 && p.parts.is_none_or(|n| said.len() < n) && !worker.stop.is_cancelled() {
         ctx.report(None, said.last().cloned().unwrap_or_else(|| "Sharing the types".into()));
         match worker.tidy_part(&ws, &mut small, &split, &mut s) {
             Ok(Some(line)) => {

@@ -2968,7 +2968,7 @@ impl<'a> Raise<'a> {
             }
             Kind::Math(name) => {
                 let args: Vec<Expr> = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
-                if *name == crate::sums::SWAP || crate::sums::HIGH.contains(name) {
+                if *name == crate::sums::SWAP || crate::sums::HIGH.contains(name) || crate::built::named(name).is_some() {
                     let gives = Ty::Int(n.size, *name == crate::sums::HIGH[0]);
                     return Expr::Call(Box::new(Call { who: Who::Named(name), args, gives, varargs: false, returns: true, addr: n.addr }));
                 }
@@ -3735,6 +3735,7 @@ impl<'a> Raise<'a> {
         }
         let stdcall = c.proto.convention == Convention::Stdcall;
         let who = match c.target {
+            Target::Direct(at) if let Some(b) = crate::built::at(at) => Who::Named(b.name),
             Target::Direct(at) => Who::At { at, member: c.proto.convention == Convention::This, fast: c.proto.convention == Convention::Fast, stdcall },
             Target::Import(at) => Who::Import { at, fast: c.proto.convention == Convention::Fast, stdcall },
             Target::Pointer => match c.slot {

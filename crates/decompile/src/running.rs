@@ -2,11 +2,11 @@
 //! from the same registers and memory, and what they call, write and give back is compared. Other
 //! functions aren't run; each call gives a number back that depends only on how many there were.
 
-use craft_anything_decompile::any::Any;
-use craft_anything_decompile::front::Taken;
-use craft_anything_decompile::helpers::{before_rules, helper};
-use craft_anything_decompile::laid::Laid;
-use craft_anything_decompile::shape::Gives;
+use crate::any::Any;
+use crate::front::Taken;
+use crate::helpers::{before_rules, helper};
+use crate::laid::Laid;
+use crate::shape::Gives;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use unicorn_engine::{Arch, HookType, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};

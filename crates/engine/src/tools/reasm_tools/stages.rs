@@ -344,6 +344,16 @@ pub struct Rough {
     pub text: String,
 }
 
+impl Rough {
+    /// How many lines its file has before it: what a compiler says of a line counts from there.
+    pub fn lines_before(&self) -> usize {
+        let file = std::fs::read_to_string(&self.source).unwrap_or_default();
+        // How it starts stays, whatever is done to what's in it.
+        let start = self.text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+        file.find(&self.text).or_else(|| file.find(start)).map_or(0, |at| file[..at].matches('\n').count())
+    }
+}
+
 /// Lines of a function from which it should say what it does.
 const LONG: usize = 30;
 

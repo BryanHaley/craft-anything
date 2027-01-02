@@ -48,6 +48,11 @@ fn wanted(s: &Ssa) -> Vec<u32> {
                     vec![own.saturating_sub(low), own.min(low)]
                 }
                 OpCode::Copy | OpCode::Int(IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Extension(_)) => vec![own; n.ins.len()],
+                // What's masked away matters to nobody.
+                OpCode::Int(IntOp::Bitwise(BoolOp::And)) if n.ins.len() == 2 => {
+                    let of = |k: usize| s.constant(n.ins[1 - k]).map_or(own, |c| own.min((64 - c.leading_zeros()).div_ceil(8)));
+                    vec![of(0), of(1)]
+                }
                 OpCode::Int(IntOp::Bitwise(_)) => vec![own; n.ins.len()],
                 OpCode::Int(IntOp::ShiftLeft) => vec![own, u32::MAX],
                 _ => vec![u32::MAX; n.ins.len()],
@@ -72,6 +77,7 @@ pub fn narrow(s: &mut Ssa) {
             want[w as usize] = s.node(w).size;
         }
     }
+    let few: std::collections::BTreeMap<Id, u32> = s.few.iter().map(|(v, n)| (s.resolve(*v), *n)).collect();
     let mut done: Vec<(Id, u32)> = Vec::new();
     for (id, w) in want.iter().enumerate() {
         let id = id as Id;
@@ -79,7 +85,8 @@ pub fn narrow(s: &mut Ssa) {
             continue;
         }
         let n = s.node(id);
-        let to = w.max(&4).next_power_of_two();
+        let few = few.get(&id).filter(|f| *w <= **f && matches!(n.kind, Kind::Entry(_)));
+        let to = few.copied().unwrap_or(w.max(&4).next_power_of_two());
         if to < n.size && matches!(n.kind, Kind::Phi | Kind::Entry(_) | Kind::Gave(_) | Kind::Undef) {
             done.push((id, n.size));
             s.nodes[id as usize].size = to;
